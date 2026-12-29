@@ -1,0 +1,654 @@
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+use crate::{checksum, destination, links, names, quality};
+
+// Match the editor in extension/themes.js. Persist plain RGB values only. Switching
+// back to a preset leaves the user's last custom palette available.
+pub(crate) const PALETTE_KEYS: [&str; 14] = [
+    "base",
+    "surface",
+    "text",
+    "accent",
+    "panel",
+    "hover",
+    "hairline",
+    "border",
+    "muted",
+    "subtle",
+    "accentText",
+    "success",
+    "caution",
+    "error",
+];
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// The native window and tray also exist when there's no WebView.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeColors {
+    pub base: [u8; 3],
+    pub accent: [u8; 3],
+    pub ink: [u8; 3],
+}
+
+impl ThemeColors {
+    fn new(base: u32, accent: u32, ink: u32) -> Self {
+        let rgb = |n: u32| [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        Self {
+            base: rgb(base),
+            accent: rgb(accent),
+            ink: rgb(ink),
+        }
+    }
+
+    pub fn from_hex(base: &str, accent: &str, ink: &str) -> Option<Self> {
+        fn parse(s: &str) -> Option<u32> {
+            let hex = s.strip_prefix('#')?;
+            if hex.len() != 6 || !hex.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            u32::from_str_radix(hex, 16).ok()
+        }
+        Some(Self::new(parse(base)?, parse(accent)?, parse(ink)?))
+    }
+
+    pub fn background(self) -> (u8, u8, u8, u8) {
+        let [r, g, b] = self.base;
+        (r, g, b, 255)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub folder: PathBuf,
+    pub concurrent: usize,
+    pub connections: usize,
+    pub retries: u32,
+    /// Bytes per second for the shared HTTP pool. Zero is unlimited.
+    pub limit: u64,
+    pub auto_resume: bool,
+    pub tray: bool,
+    pub keep_awake: bool,
+    pub torrent_upload: bool,
+    pub torrent_limit: u64,
+    pub theme: String,
+    pub palette: BTreeMap<String, String>,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            folder: destination::default_folder(),
+            concurrent: 3,
+            connections: 8,
+            retries: 3,
+            limit: 0,
+            auto_resume: true,
+            tray: true,
+            keep_awake: false,
+            torrent_upload: false,
+            torrent_limit: 256 * 1024,
+            theme: "dark".into(),
+            palette: BTreeMap::new(),
+        }
+    }
+}
+impl Settings {
+    pub(crate) fn valid_palette(&self) -> bool {
+        self.palette.is_empty()
+            || (self.palette.len() == PALETTE_KEYS.len()
+                && PALETTE_KEYS.iter().all(|&key| {
+                    self.palette.get(key).is_some_and(|hex| {
+                        hex.len() == 7
+                            && hex.starts_with('#')
+                            && hex.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+                    })
+                }))
+    }
+
+    /// Base, accent and accent text from extension/themes.js, including tray-only startup.
+    pub fn theme_colors(&self, system_light: bool) -> Option<ThemeColors> {
+        let theme = match self.theme.as_str() {
+            "system" if system_light => "light",
+            "system" => "dark",
+            name => name,
+        };
+        Some(match theme {
+            "dark" => ThemeColors::new(0x090d15, 0x4bd6ff, 0x04141e),
+            "light" => ThemeColors::new(0xffffff, 0x0b5bd8, 0xffffff),
+            "blurple" => ThemeColors::new(0x1e1f26, 0x5762ec, 0xffffff),
+            "harbor" => ThemeColors::new(0x131a24, 0x62b8ee, 0x06182a),
+            "vice" => ThemeColors::new(0x0c0814, 0xff4f93, 0x24020f),
+            "inlet" => ThemeColors::new(0x081512, 0xf0ab3f, 0x1f1302),
+            "ember" => ThemeColors::new(0x100e0c, 0xff7a1f, 0x1f0d00),
+            "paper" => ThemeColors::new(0xfaf6ee, 0x9c4221, 0xfffaf2),
+            "obsidian" => ThemeColors::new(0x0b0b0c, 0xe6e6ea, 0x111113),
+            "ocean" => ThemeColors::new(0x06131c, 0x1fe0cc, 0x02201d),
+            "custom" => ThemeColors::from_hex(
+                self.palette.get("base")?,
+                self.palette.get("accent")?,
+                self.palette.get("accentText")?,
+            )?,
+            _ => return None,
+        })
+    }
+
+    /// Use only when opening a saved queue. New settings remain strictly validated.
+    pub(crate) fn restore(value: serde_json::Value) -> (Self, bool) {
+        let mut settings = Self::default();
+        let mut adjusted = !value.is_object();
+        macro_rules! read {
+            ($field:ident) => {
+                if let Some(raw) = value.get(stringify!($field)) {
+                    match serde_json::from_value(raw.clone()) {
+                        Ok(v) => settings.$field = v,
+                        Err(_) => adjusted = true,
+                    }
+                }
+            };
+        }
+        read!(folder);
+        read!(concurrent);
+        read!(connections);
+        read!(retries);
+        read!(limit);
+        read!(auto_resume);
+        read!(tray);
+        read!(keep_awake);
+        read!(torrent_upload);
+        read!(torrent_limit);
+        read!(theme);
+        read!(palette);
+        if destination::check_syntax(&settings.folder).is_err() {
+            settings.folder = destination::default_folder();
+            adjusted = true;
+        }
+        if settings.validate_limits().is_err() {
+            settings.concurrent = settings.concurrent.clamp(1, 12);
+            settings.connections = settings.connections.clamp(1, 16);
+            settings.retries = settings.retries.min(10);
+            if settings.torrent_limit != 0
+                && !(16_384..=1_073_741_824).contains(&settings.torrent_limit)
+            {
+                settings.torrent_upload = false;
+                settings.torrent_limit = 256 * 1024;
+            }
+            if settings.limit > 0 {
+                settings.limit = settings.limit.clamp(1024, 10_737_418_240);
+            }
+            if !settings.valid_palette() {
+                settings.palette.clear();
+            }
+            if settings.theme_colors(false).is_none() {
+                settings.theme = "dark".into();
+            }
+            adjusted = true;
+        }
+        (settings, adjusted)
+    }
+    pub fn validate(&self) -> Result<()> {
+        self.validate_limits()?;
+        destination::validate(&self.folder)
+    }
+    pub fn validate_limits(&self) -> Result<()> {
+        ensure!(
+            (1..=12).contains(&self.concurrent),
+            "Choose 1–12 simultaneous downloads"
+        );
+        ensure!(
+            (1..=16).contains(&self.connections),
+            "Choose 1–16 connections per download"
+        );
+        ensure!(self.retries <= 10, "Choose at most 10 retries");
+        ensure!(
+            self.torrent_limit == 0 || (16_384..=1_073_741_824).contains(&self.torrent_limit),
+            "Choose at least 16 KB/s and at most 1 GB/s for torrent uploads, or zero for unlimited"
+        );
+        ensure!(
+            self.limit == 0 || (1024..=10_737_418_240).contains(&self.limit),
+            "Use a speed limit between 1 KB/s and 10 GB/s"
+        );
+        ensure!(
+            self.valid_palette(),
+            "Choose all fourteen palette colors as #RRGGBB"
+        );
+        ensure!(
+            self.theme_colors(false).is_some(),
+            "Choose a theme or complete the custom palette"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Queued,
+    Scheduled,
+    Connecting,
+    Downloading,
+    Retrying,
+    Verifying,
+    Pausing,
+    Paused,
+    Failed,
+    Completed,
+}
+impl Status {
+    pub fn active(self) -> bool {
+        matches!(
+            self,
+            Self::Connecting | Self::Downloading | Self::Retrying | Self::Verifying | Self::Pausing
+        )
+    }
+}
+
+#[derive(Default, Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Add {
+    pub urls: String,
+    pub torrent_ticket: Option<Uuid>,
+    pub torrent_upload: Option<bool>,
+    pub folder: Option<PathBuf>,
+    pub filename: Option<String>,
+    pub sha256: Option<String>,
+    pub scheduled: Option<u64>,
+    pub paused: bool,
+    pub quality: Option<String>,
+    #[serde(skip)]
+    pub capture: Option<Capture>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Capture {
+    pub size: Option<u64>,
+}
+impl Capture {
+    pub fn check(&self, mime: Option<&str>, total: Option<u64>) -> Result<()> {
+        ensure!(
+            !mime.is_some_and(|s| s.eq_ignore_ascii_case("text/html")
+                || s.eq_ignore_ascii_case("application/xhtml+xml")),
+            "This download returned a web page. Try the original link in your browser."
+        );
+        ensure!(
+            self.size.zip(total).is_none_or(|(a, b)| a == b),
+            "The file size no longer matches the browser download"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Job {
+    pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torrent: Option<crate::torrent::Info>,
+    pub url: String,
+    pub folder: PathBuf,
+    pub name: String,
+    pub custom_name: bool,
+    pub category: String,
+    pub status: Status,
+    pub created: u64,
+    pub scheduled: Option<u64>,
+    pub finished: Option<u64>,
+    pub done: u64,
+    pub total: Option<u64>,
+    pub speed: u64,
+    pub eta: Option<u64>,
+    pub error: Option<String>,
+    pub note: Option<String>,
+    pub quality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<Capture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_height: Option<u32>,
+    pub expected: Option<String>,
+    pub sha256: Option<String>,
+    pub connections: usize,
+    pub resumable: bool,
+    #[serde(default)]
+    pub parts: Vec<f32>,
+}
+impl Job {
+    pub(crate) fn validate_saved(&mut self) -> Result<()> {
+        if let Some(info) = &mut self.torrent {
+            let (url, hash, _) = crate::torrent::magnet(&self.url)?;
+            ensure!(
+                hash == info.hash
+                    && self.expected.is_none()
+                    && self.capture.is_none()
+                    && self.quality.is_none()
+                    && !self.custom_name,
+                "Invalid saved torrent"
+            );
+            self.url = url;
+            info.up_speed = 0;
+        } else {
+            self.url = links::normalize(&self.url)?;
+        }
+        destination::check_syntax(&self.folder)?;
+        ensure!(
+            !self.id.is_nil() && names::sanitize(&self.name) == self.name,
+            "Invalid stored file name or ID"
+        );
+        if let Some(q) = &self.quality {
+            ensure!(quality::supported(&self.url), "Invalid saved video page");
+            quality::parse_quality(q)?;
+        }
+        if let Some(hash) = &self.expected {
+            self.expected = Some(checksum::normalize(hash)?);
+        }
+        Ok(())
+    }
+    pub fn path(&self) -> PathBuf {
+        self.folder.join(names::sanitize(&self.name))
+    }
+    pub fn temp(&self) -> PathBuf {
+        crate::work::staging_path(&self.folder, self.id)
+    }
+    pub fn set_name(&mut self, name: String) {
+        self.category = names::category(&name).into();
+        self.name = name;
+    }
+    pub fn stop(&mut self, status: Status) {
+        self.status = status;
+        if let Some(info) = &mut self.torrent {
+            info.up_speed = 0;
+        }
+        self.eta = None;
+        self.speed = 0;
+        self.connections = 0;
+        self.note = None;
+    }
+}
+impl Add {
+    pub fn prepare(self, settings: &Settings) -> Result<Vec<Job>> {
+        let torrent = crate::torrent::draft(&self.urls, self.torrent_ticket)?;
+        let urls = if let Some(item) = &torrent {
+            ensure!(
+                self.quality.is_none()
+                    && self.capture.is_none()
+                    && self.sha256.as_ref().is_none_or(|s| s.trim().is_empty())
+                    && self.filename.as_ref().is_none_or(|s| s.trim().is_empty()),
+                "Torrents use names and piece checksums from their metadata"
+            );
+            vec![item.url.clone()]
+        } else {
+            ensure!(
+                self.torrent_upload.is_none(),
+                "Only a torrent can change upload permission"
+            );
+            links::parse_batch(&self.urls)?
+        };
+        ensure!(!urls.is_empty(), "Enter a download link");
+        let folder = self.folder.unwrap_or_else(|| settings.folder.clone());
+        destination::validate(&folder)?;
+        let custom = self
+            .filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(name) = custom {
+            ensure!(
+                name == names::sanitize(name),
+                "Choose a valid Windows file name without a path"
+            );
+        }
+        let expected = self
+            .sha256
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(checksum::normalize)
+            .transpose()?;
+        ensure!(
+            urls.len() == 1 || (expected.is_none() && custom.is_none()),
+            "Custom names and checksums need a single link"
+        );
+        let created = now();
+        let scheduled = self.scheduled.filter(|&time| time > created);
+        let status = if self.paused {
+            Status::Paused
+        } else if scheduled.is_some() {
+            Status::Scheduled
+        } else {
+            Status::Queued
+        };
+        urls.into_iter()
+            .map(|url| {
+                let quality = match (quality::supported(&url), self.quality.as_deref()) {
+                    (true, q) => {
+                        let q = q.unwrap_or("best");
+                        quality::parse_quality(q)?;
+                        ensure!(
+                            expected.is_none(),
+                            "SHA-256 comparison is available for direct downloads"
+                        );
+                        Some(q.to_owned())
+                    }
+                    (false, Some(_)) => {
+                        anyhow::bail!("A video quality needs a YouTube or X post URL")
+                    }
+                    (false, None) => None,
+                };
+                let name = torrent
+                    .as_ref()
+                    .map(|t| t.name.clone())
+                    .or_else(|| custom.map(String::from))
+                    .unwrap_or_else(|| {
+                        if let Some(q) = &quality {
+                            let ext = match q.as_str() {
+                                "gif" => "gif",
+                                "audio" => "m4a",
+                                _ => "mp4",
+                            };
+                            let source = if url::Url::parse(&url)
+                                .ok()
+                                .and_then(|v| v.host_str().map(|h| h.contains("youtu")))
+                                .unwrap_or(false)
+                            {
+                                "YouTube"
+                            } else {
+                                "X"
+                            };
+                            format!("{source} clip.{ext}")
+                        } else {
+                            names::from_url(&url)
+                        }
+                    });
+                Ok(Job {
+                    id: Uuid::new_v4(),
+                    torrent: torrent.as_ref().map(|item| item.info.clone()),
+                    url,
+                    folder: folder.clone(),
+                    category: names::category(&name).into(),
+                    name,
+                    custom_name: custom.is_some(),
+                    created,
+                    scheduled,
+                    status,
+                    finished: None,
+                    done: 0,
+                    total: torrent.as_ref().and_then(|t| t.size),
+                    speed: 0,
+                    eta: None,
+                    error: None,
+                    note: None,
+                    quality,
+                    capture: self.capture,
+                    media_height: None,
+                    expected: expected.clone(),
+                    sha256: None,
+                    connections: 0,
+                    resumable: false,
+                    parts: vec![],
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Queue {
+    pub settings: Settings,
+    #[serde(serialize_with = "crate::privacy::jobs::serialize")]
+    pub jobs: Vec<Job>,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::privacy::jobs::serialize"
+    )]
+    pub(crate) cleanup: Vec<crate::work::Cleanup>,
+    #[serde(skip)]
+    pub(crate) recovery: Recovery,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Recovery {
+    pub legacy: bool,
+    pub adjusted: bool,
+    pub skipped: usize,
+    pub cleanup_invalid: bool,
+}
+
+/// The transfer task owns updates. The queue actor takes brief snapshots and
+/// never holds this lock during disk or network I/O.
+#[derive(Clone)]
+pub struct Live(Arc<Mutex<Job>>);
+impl Live {
+    pub fn new(job: Job) -> Self {
+        Self(Arc::new(Mutex::new(job)))
+    }
+    pub fn get(&self) -> Job {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub fn update(&self, f: impl FnOnce(&mut Job)) {
+        f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn themes_preserve_saved_colors_and_existing_download_preferences() {
+        for id in [
+            "dark", "light", "system", "blurple", "harbor", "vice", "inlet", "ember", "paper",
+            "obsidian", "ocean",
+        ] {
+            let (settings, repaired) =
+                Settings::restore(serde_json::json!({"theme": id, "connections":16}));
+            assert!(!repaired);
+            assert_eq!(settings.theme, id);
+            assert!(settings.palette.is_empty());
+            settings.validate_limits().unwrap();
+        }
+        let mut settings = Settings {
+            theme: "custom".into(),
+            connections: 16,
+            torrent_limit: 512 * 1024,
+            palette: PALETTE_KEYS
+                .into_iter()
+                .map(|key| (key.to_string(), "#00aAfF".into()))
+                .collect(),
+            ..Default::default()
+        };
+        for id in ["custom", "paper", "system", "custom"] {
+            settings.theme = id.to_owned();
+            let (restored, repaired) = Settings::restore(serde_json::to_value(&settings).unwrap());
+            assert!(!repaired);
+            assert_eq!(restored.theme, id);
+            assert_eq!(restored.palette, settings.palette);
+            assert_eq!(
+                (restored.connections, restored.torrent_limit),
+                (16, 512 * 1024)
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_appearance_is_repaired_only_on_restore() {
+        let mut settings = Settings {
+            theme: "custom".into(),
+            connections: 13,
+            ..Default::default()
+        };
+        assert!(settings.validate_limits().is_err());
+        let colors = PALETTE_KEYS
+            .into_iter()
+            .map(|k| (k.to_owned(), "#122334".to_owned()))
+            .collect::<BTreeMap<_, _>>();
+        for value in [
+            "",
+            "#fff",
+            "#00ff88ff",
+            "000000",
+            "#abcXYZ",
+            " #122334",
+            "#123456\n",
+            "var(--bg)",
+        ] {
+            settings.palette = colors.clone();
+            settings.palette.insert("base".into(), value.into());
+            assert!(settings.validate_limits().is_err());
+            let (fixed, repaired) = Settings::restore(serde_json::to_value(&settings).unwrap());
+            assert!(repaired && fixed.palette.is_empty());
+            assert_eq!(fixed.theme, "dark");
+            assert_eq!(fixed.connections, 13);
+            fixed.validate_limits().unwrap();
+        }
+        settings.palette = colors;
+        settings.palette.remove("accent");
+        assert!(settings.validate_limits().is_err());
+        settings.palette.insert("unknown".into(), "#ffffff".into());
+        settings.theme = "blurple".into();
+        assert!(settings.validate_limits().is_err());
+        let (fixed, repaired) = Settings::restore(serde_json::to_value(&settings).unwrap());
+        assert!(repaired && fixed.palette.is_empty());
+        assert_eq!(fixed.theme, "blurple");
+        let (fixed, repaired) =
+            Settings::restore(serde_json::json!({"theme":"unrecognized", "palette":[]}));
+        assert!(repaired && fixed.palette.is_empty());
+        assert_eq!(fixed.theme, "dark");
+    }
+    fn args(s: &str) -> Add {
+        Add {
+            urls: s.into(),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn explicit_names_are_leaf_names_only() {
+        let mut a = args("https://example.org/old");
+        let settings = Settings::default();
+        for s in ["../escape", r"C:\file", "AUX", "test:stream"] {
+            a.filename = Some(s.into());
+            assert!(a.clone().prepare(&settings).is_err());
+        }
+        a.filename = Some("new.zip".into());
+        assert_eq!(a.prepare(&settings).unwrap()[0].category, "archives");
+    }
+    #[test]
+    fn batch_can_mix_media_and_regular_links() {
+        let a = args(
+            "https://example.org/p.bin\nhttps://youtu.be/abcdefghijk\nhttps://example.org/p.bin",
+        );
+        let jobs = a.prepare(&Settings::default()).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs[0].quality.is_none());
+        assert_eq!(jobs[1].quality.as_deref(), Some("best"));
+    }
+}

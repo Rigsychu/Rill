@@ -1,0 +1,1229 @@
+//! A single owner orders scheduling decisions, persistence and cancellation.
+//! Worker tasks never edit the queue. This keeps rapid commands predictable.
+use crate::{
+    client, destination,
+    http::Pool,
+    model::{Add, Job, Live, Queue, Settings, Status, now},
+    speed::{self, Speed},
+    storage, transfer,
+    work::{self, Published},
+};
+use anyhow::{Context, Result, anyhow, ensure};
+use futures_util::FutureExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    panic::AssertUnwindSafe,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "cmd", deny_unknown_fields)]
+pub enum Command {
+    #[serde(deserialize_with = "crate::wire::empty_fields")]
+    Snapshot,
+    #[serde(skip)]
+    KeepRunning,
+    #[serde(skip)]
+    Poll {
+        revision: u64,
+    },
+    /// Tray and power state only. Hidden windows don't need history or links.
+    #[serde(skip)]
+    Activity {
+        revision: u64,
+    },
+    #[serde(skip)]
+    Receipt {
+        id: Uuid,
+    },
+    Add {
+        input: Add,
+        #[serde(skip)]
+        ticket: Option<Uuid>,
+    },
+    Action {
+        action: Action,
+        #[serde(default)]
+        ids: Vec<Uuid>,
+    },
+    Settings {
+        settings: Settings,
+    },
+    TemporaryLimit {
+        seconds: u32,
+        limit: u64,
+    },
+    Target {
+        id: Uuid,
+    },
+    #[serde(deserialize_with = "crate::wire::empty_fields")]
+    Shutdown,
+}
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Pause,
+    Resume,
+    PauseAll,
+    ResumeAll,
+    Remove,
+    ClearCompleted,
+    Top,
+    Up,
+    Down,
+    Prioritize,
+    Restore,
+}
+
+type Reply = oneshot::Sender<Result<Value>>;
+type Outcome = (Uuid, Result<Option<Published>>);
+#[derive(Clone)]
+pub struct Service(mpsc::Sender<(Command, Reply)>);
+impl Service {
+    pub fn start(dir: PathBuf) -> Result<Self> {
+        Self::start_with_settings(dir).map(|(service, _)| service)
+    }
+    pub fn start_with_settings(dir: PathBuf) -> Result<(Self, Settings)> {
+        let (sender, receiver) = mpsc::channel(256);
+        let manager = Manager::new(dir)?;
+        let settings = manager.queue.settings.clone();
+        crate::appearance::publish(&manager.path, &settings);
+        tokio::spawn(manager.run(receiver));
+        Ok((Self(sender), settings))
+    }
+    pub async fn call(&self, cmd: Command) -> Result<Value> {
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .send((cmd, tx))
+            .await
+            .map_err(|_| anyhow!("Rill is closing"))?;
+        rx.await.context("The download engine stopped")?
+    }
+}
+
+struct Active {
+    live: Live,
+    cancel: CancellationToken,
+    meter: Speed,
+}
+struct Manager {
+    path: PathBuf,
+    queue: Queue,
+    pool: Pool,
+    torrents: crate::torrent::Control,
+    active: HashMap<Uuid, Active>,
+    tasks: JoinSet<Outcome>,
+    removing: HashSet<Uuid>,
+    last_cleanup: Instant,
+    cleanup_warning: Option<String>,
+    focus: Option<Uuid>,
+    held: HashSet<Uuid>,
+    revision: u64,
+    next_due: Option<u64>,
+    limit_until: Option<u64>,
+    shutdown: Option<Reply>,
+    warning: Option<String>,
+    recovery: Option<String>,
+    space: (Option<u64>, Instant),
+    dirty: bool,
+    last_saved: Instant,
+}
+
+fn complete(job: &mut Job, record: Published) {
+    job.stop(Status::Completed);
+    job.set_name(record.name);
+    job.done = record.size;
+    job.total = Some(record.size);
+    job.finished = Some(now());
+    job.note = record.warning;
+    job.sha256 = record.hash;
+    job.error = None;
+    job.parts.clear();
+}
+impl Manager {
+    fn new(dir: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("queue.json");
+        let (mut queue, backup) = storage::load_with_recovery::<Queue>(&path)?;
+        let mut notices = Vec::new();
+        if backup {
+            notices
+                .push("Recovered the queue from its backup. Check recent downloads.".to_string());
+        }
+        let mut recovery = std::mem::take(&mut queue.recovery);
+        if recovery.adjusted {
+            notices.push("Adjusted invalid saved settings.".into());
+        }
+        if recovery.legacy {
+            notices.push("Upgraded an older queue. Review paused links before resuming.".into());
+        }
+        let pool = Pool::new(
+            client::build()?,
+            queue.settings.limit,
+            queue.settings.connections,
+        );
+        let mut recovered = false;
+        let mut ids = HashSet::new();
+        queue.jobs.retain_mut(|job| {
+            if job.validate_saved().is_err() || !ids.insert(job.id) {
+                recovery.skipped += 1;
+                return false;
+            }
+            if recovery.legacy && job.status != Status::Completed {
+                // An old, unprotected list is never allowed to initiate requests.
+                job.stop(Status::Paused);
+                job.scheduled = None;
+            }
+            true
+        });
+        if recovery.skipped != 0 {
+            storage::preserve(&path)?;
+            notices.push(format!("{} invalid or duplicate entries skipped. A protected recovery copy is in the Rill data folder.", recovery.skipped));
+        }
+        for job in &mut queue.jobs {
+            if job.status != Status::Completed
+                && let Some(record) = work::receipt(job)
+            {
+                complete(job, record);
+                queue.cleanup.push(work::Cleanup::from(&*job));
+                recovered = true;
+            } else if job.status == Status::Pausing {
+                job.stop(Status::Paused);
+            } else if job.status.active() || job.status == Status::Queued {
+                job.stop(if queue.settings.auto_resume {
+                    Status::Queued
+                } else {
+                    Status::Paused
+                });
+            }
+        }
+        // The job list wins if an old cleanup record is restored alongside an
+        // unfinished transfer. Never delete data that can still be resumed.
+        if !queue.cleanup.is_empty() {
+            let unfinished: HashSet<_> = queue
+                .jobs
+                .iter()
+                .filter(|job| job.status != Status::Completed)
+                .map(|job| job.id)
+                .collect();
+            let mut seen = HashSet::new();
+            queue.cleanup.retain(|item| {
+                if !item.valid() || unfinished.contains(&item.id) {
+                    recovery.cleanup_invalid = true;
+                    return false;
+                }
+                seen.insert(item.id)
+            });
+        }
+        if recovery.cleanup_invalid {
+            notices.push(
+                "Skipped an invalid cleanup record. Your download files were left in place.".into(),
+            );
+        }
+        if recovery.legacy || recovery.skipped != 0 {
+            storage::replace_both(&path, &queue)?;
+        } else if recovered || recovery.adjusted || recovery.cleanup_invalid {
+            storage::save(&path, &queue)?;
+        }
+        let space = (
+            destination::free_space(&queue.settings.folder),
+            Instant::now(),
+        );
+        let mut manager = Self {
+            path,
+            torrents: crate::torrent::Control::new(&queue.settings),
+            queue,
+            pool,
+            space,
+            active: HashMap::new(),
+            tasks: JoinSet::new(),
+            removing: HashSet::new(),
+            last_cleanup: Instant::now(),
+            cleanup_warning: None,
+            focus: None,
+            held: HashSet::new(),
+            revision: 1,
+            next_due: None,
+            limit_until: None,
+            shutdown: None,
+            warning: None,
+            recovery: (!notices.is_empty()).then(|| notices.join(" ")),
+            dirty: false,
+            last_saved: Instant::now(),
+        };
+        manager.retry_cleanup();
+        Ok(manager)
+    }
+    fn save(&mut self) -> Result<()> {
+        self.revision += 1;
+        match storage::save(&self.path, &self.queue) {
+            Ok(()) => {
+                self.dirty = false;
+                self.last_saved = Instant::now();
+                self.warning = None;
+                self.retry_cleanup();
+                Ok(())
+            }
+            Err(e) => {
+                self.dirty = true;
+                self.warning = Some(format!("Could not save your queue. {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    fn dispatch(&mut self, cmd: Command) -> Result<Value> {
+        match cmd {
+            // Check on the queue actor so closing right after Add or a tray
+            // preference change never relies on the previous UI snapshot.
+            Command::KeepRunning => Ok(Value::Bool(
+                self.queue.settings.tray
+                    && self.queue.jobs.iter().any(|job| {
+                        job.status.active()
+                            || matches!(job.status, Status::Scheduled | Status::Queued)
+                    }),
+            )),
+            Command::Activity { revision } => {
+                if self.active.is_empty() && revision == self.revision {
+                    return Ok(Value::Null);
+                }
+                let updates: Vec<_> = self.queue.jobs.iter()
+                    .filter(|job| self.active.contains_key(&job.id))
+                    .map(|job| json!({"id":job.id, "name":job.name, "status":job.status, "speed":job.speed, "done":job.done, "total":job.total}))
+                    .collect();
+                Ok(
+                    json!({"updates":updates, "revision":self.revision, "activity":true,
+                    "settings":{"keep_awake":self.queue.settings.keep_awake}}),
+                )
+            }
+            Command::Snapshot | Command::Poll { .. } => {
+                let update_space = self.space.1.elapsed()
+                    > Duration::from_secs(if self.active.is_empty() { 30 } else { 5 });
+                let previous = self.space.0;
+                if update_space {
+                    self.space = (
+                        destination::free_space(&self.queue.settings.folder),
+                        Instant::now(),
+                    );
+                }
+                if let Command::Poll { revision } = cmd
+                    && revision == self.revision
+                {
+                    if self.active.is_empty() && previous == self.space.0 {
+                        return Ok(Value::Null);
+                    }
+                    let changes: Vec<_> = self
+                        .queue
+                        .jobs
+                        .iter()
+                        .filter(|job| self.active.contains_key(&job.id))
+                        .collect();
+                    return Ok(
+                        json!({"updates":changes,"revision":self.revision,"free":self.space.0}),
+                    );
+                }
+                Ok(
+                    json!({"jobs":self.queue.jobs,"settings":self.queue.settings,"free":self.space.0,
+                    "focus":self.focus,"revision":self.revision,"warning":self.warning.as_ref().or(self.cleanup_warning.as_ref()).or(self.recovery.as_ref()),"version":env!("CARGO_PKG_VERSION"),
+                    "limit_until":self.limit_until,"effective_limit":self.pool.limiter.rate()}),
+                )
+            }
+            Command::Receipt { id } => {
+                Ok(Value::Bool(self.queue.jobs.iter().any(|job| job.id == id)))
+            }
+            Command::Target { id } => {
+                let job = self
+                    .queue
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == id)
+                    .context("This download was removed")?;
+                Ok(serde_json::to_value(job)?)
+            }
+            Command::Add { input, ticket } => {
+                let source = input.torrent_ticket;
+                let share = input.torrent_upload;
+                let mut jobs = input.prepare(&self.queue.settings)?;
+                if let Some(id) = ticket {
+                    ensure!(
+                        jobs.len() == 1,
+                        "A browser message must contain a single link"
+                    );
+                    if let Some(saved) = self.queue.jobs.iter().find(|j| j.id == id) {
+                        ensure!(
+                            saved.url == jobs[0].url && saved.quality == jobs[0].quality,
+                            "This delivery already belongs to another download"
+                        );
+                        return Ok(json!([id]));
+                    }
+                    jobs[0].id = id;
+                }
+                if let Some(info) = jobs.first().and_then(|job| job.torrent.as_ref()) {
+                    ensure!(ticket.is_none(), "Confirm torrents in Rill");
+                    ensure!(
+                        !self
+                            .queue
+                            .jobs
+                            .iter()
+                            .any(|old| old.status != Status::Completed
+                                && old.torrent.as_ref().is_some_and(|t| t.hash == info.hash)),
+                        "This torrent is already in the queue. Resume the existing download."
+                    );
+                }
+                if let Some(key) = source {
+                    crate::torrent::stage_input(&jobs[0], key).inspect_err(|_| {
+                        let _ = work::cleanup(&jobs[0]);
+                    })?;
+                }
+                let ids: Vec<_> = jobs.iter().map(|j| j.id).collect();
+                let length = self.queue.jobs.len();
+                self.queue.jobs.append(&mut jobs);
+                // Consent in the Add dialog belongs to this submission. An
+                // unsuccessful add must never change other peers' permissions.
+                let previous = self.queue.settings.torrent_upload;
+                if let Some(enabled) = share {
+                    self.queue.settings.torrent_upload = enabled;
+                }
+                if let Err(e) = self.save() {
+                    self.queue.settings.torrent_upload = previous;
+                    if source.is_some() {
+                        let _ = work::cleanup(&self.queue.jobs[length]);
+                    }
+                    self.queue.jobs.truncate(length);
+                    return Err(e);
+                }
+                if previous != self.queue.settings.torrent_upload {
+                    self.torrents
+                        .update(&self.queue.settings, self.pool.limiter.rate());
+                }
+                if let Some(key) = source {
+                    crate::torrent::consume(key);
+                }
+                Ok(json!(ids))
+            }
+            Command::Settings { settings } => {
+                if settings.folder == self.queue.settings.folder {
+                    settings.validate_limits()?;
+                } else {
+                    settings.validate()?;
+                }
+                let old = std::mem::replace(&mut self.queue.settings, settings);
+                if let Err(e) = self.save() {
+                    self.queue.settings = old;
+                    return Err(e);
+                }
+                if old.connections != self.queue.settings.connections {
+                    self.pool.set_connections(self.queue.settings.connections);
+                }
+                if old.theme != self.queue.settings.theme
+                    || old.palette != self.queue.settings.palette
+                {
+                    crate::appearance::publish(&self.path, &self.queue.settings);
+                }
+                if old.limit != self.queue.settings.limit {
+                    self.temporary_limit(0, 0)?;
+                }
+                self.torrents
+                    .update(&self.queue.settings, self.pool.limiter.rate());
+                self.space = (
+                    destination::free_space(&self.queue.settings.folder),
+                    Instant::now(),
+                );
+                Ok(Value::Null)
+            }
+            Command::TemporaryLimit { seconds, limit } => self.temporary_limit(seconds, limit),
+            Command::Action { action, ids } => self.act(action, ids),
+            Command::Shutdown => unreachable!(),
+        }
+    }
+
+    fn temporary_limit(&mut self, seconds: u32, limit: u64) -> Result<Value> {
+        let normal = self.queue.settings.limit;
+        let current = if seconds == 0 {
+            self.limit_until = None;
+            normal
+        } else {
+            ensure!(
+                seconds <= 86400 && (1024..=10_737_418_240).contains(&limit),
+                "Invalid temporary speed limit"
+            );
+            ensure!(
+                normal == 0 || limit < normal,
+                "Choose a temporary limit below your usual speed"
+            );
+            self.limit_until = Some(now() + u64::from(seconds) * 1000);
+            limit
+        };
+        self.pool.limiter.set_limit(current);
+        self.torrents.update(&self.queue.settings, current);
+        self.revision += 1;
+        Ok(Value::Null)
+    }
+
+    fn act(&mut self, action: Action, ids: Vec<Uuid>) -> Result<Value> {
+        use Action::*;
+        if action == Restore {
+            self.focus = None;
+            self.revision += 1;
+            return Ok(json!(1));
+        }
+        if action == Prioritize {
+            ensure!(ids.len() == 1, "Choose one download to finish first");
+            return self.prioritize(ids[0]);
+        }
+        let all = matches!(action, PauseAll | ResumeAll | ClearCompleted);
+        let ids: HashSet<_> = ids.into_iter().collect();
+        ensure!(all || !ids.is_empty(), "Select a download first");
+        let old = self.queue.jobs.clone();
+        let jobs = &mut self.queue.jobs;
+        let mut remove = Vec::new();
+        let mut interrupt = Vec::new();
+        let mut resume_after_pause = Vec::new();
+        let mut affected = 0;
+        match action {
+            Top | Up | Down => {
+                let chosen = |j: &Job| ids.contains(&j.id);
+                match action {
+                    Top => jobs.sort_by_key(|j| !chosen(j)),
+                    Up => {
+                        for i in 1..jobs.len() {
+                            if chosen(&jobs[i]) && !chosen(&jobs[i - 1]) {
+                                jobs.swap(i, i - 1);
+                            }
+                        }
+                    }
+                    Down => {
+                        for i in (1..jobs.len()).rev() {
+                            if chosen(&jobs[i - 1]) && !chosen(&jobs[i]) {
+                                jobs.swap(i - 1, i);
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                affected = ids.len();
+            }
+            _ => jobs.retain_mut(|j| {
+                if !(all || ids.contains(&j.id)) || self.removing.contains(&j.id) {
+                    return true;
+                }
+                if j.status == Status::Pausing {
+                    match action {
+                        Resume | ResumeAll => {
+                            j.stop(Status::Queued);
+                            j.error = None;
+                            j.scheduled = None;
+                            resume_after_pause.push(j.id);
+                        }
+                        Remove => interrupt.push(j.id),
+                        _ => return true,
+                    }
+                    affected += 1;
+                    return true;
+                }
+                match action {
+                    Pause | PauseAll
+                        if j.status.active()
+                            || j.status == Status::Queued
+                            || (action == Pause && j.status == Status::Scheduled) =>
+                    {
+                        if self.active.contains_key(&j.id) {
+                            j.stop(Status::Pausing);
+                            interrupt.push(j.id);
+                        } else {
+                            j.stop(Status::Paused);
+                        }
+                    }
+                    Resume | ResumeAll
+                        if j.status == Status::Paused
+                            || (action == Resume
+                                && matches!(j.status, Status::Scheduled | Status::Failed)) =>
+                    {
+                        j.stop(Status::Queued);
+                        j.error = None;
+                        j.scheduled = None;
+                    }
+                    Remove | ClearCompleted
+                        if action == Remove || j.status == Status::Completed =>
+                    {
+                        if self.active.contains_key(&j.id) {
+                            j.stop(Status::Pausing);
+                            interrupt.push(j.id);
+                        } else {
+                            if j.status != Status::Completed {
+                                remove.push(work::Cleanup::from(&*j));
+                            }
+                            affected += 1;
+                            return false;
+                        }
+                    }
+                    _ => return true,
+                }
+                affected += 1;
+                true
+            }),
+        }
+        let restore = action == PauseAll
+            || action == ResumeAll
+            || (matches!(action, Pause | Remove) && self.focus.is_some_and(|id| ids.contains(&id)));
+        if affected == 0 && !restore {
+            return Ok(json!(0));
+        }
+        let before = self.queue.cleanup.len();
+        self.queue.cleanup.extend(remove);
+        if let Err(e) = self.save() {
+            self.queue.jobs = old;
+            self.queue.cleanup.truncate(before);
+            return Err(e);
+        }
+        if restore {
+            self.focus = None;
+        }
+        if action == PauseAll {
+            self.held.clear();
+        }
+        if matches!(action, Pause | Remove) {
+            self.held.retain(|id| !ids.contains(id));
+        }
+        self.held.extend(resume_after_pause);
+        for id in interrupt {
+            if action == Remove {
+                self.removing.insert(id);
+            }
+            if let Some(a) = self.active.get(&id) {
+                a.cancel.cancel();
+            }
+        }
+        Ok(json!(affected))
+    }
+
+    /// Only yield transfers with a resumable segment plan. A stream or a
+    /// media conversion may be unable to resume, so let it finish in place.
+    fn prioritize(&mut self, id: Uuid) -> Result<Value> {
+        let job = self
+            .queue
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == id)
+            .context("This download was removed")?;
+        ensure!(
+            !matches!(
+                job.status,
+                Status::Completed | Status::Pausing | Status::Verifying
+            ),
+            "Choose an unfinished download"
+        );
+        if matches!(
+            job.status,
+            Status::Paused | Status::Failed | Status::Scheduled
+        ) {
+            let old = job.clone();
+            job.stop(Status::Queued);
+            job.scheduled = None;
+            job.error = None;
+            if let Err(e) = self.save() {
+                if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
+                    *job = old;
+                }
+                return Err(e);
+            }
+        }
+        self.focus = Some(id);
+        self.revision += 1;
+        self.yield_others();
+        Ok(json!(1))
+    }
+
+    fn yield_others(&mut self) {
+        let Some(first) = self.focus else { return };
+        for job in &mut self.queue.jobs {
+            if job.id != first
+                && job.resumable
+                && job.quality.is_none()
+                && job.status == Status::Downloading
+                && let Some(a) = self.active.get(&job.id)
+                && !a.cancel.is_cancelled()
+            {
+                self.held.insert(job.id);
+                a.cancel.cancel();
+                // Leave the on-disk state resumable even on a sudden exit.
+                job.stop(Status::Queued);
+                self.revision += 1;
+            }
+        }
+    }
+
+    /// Only drain tickets that were committed with the queue. A crash between
+    /// deletion and the next save just replays an idempotent ownership check.
+    fn retry_cleanup(&mut self) {
+        if self.dirty || self.queue.cleanup.is_empty() {
+            return;
+        }
+        self.last_cleanup = Instant::now();
+        let mut first_error = None;
+        self.queue.cleanup.retain(|item| match item.run() {
+            Ok(()) => false,
+            Err(e) => {
+                first_error.get_or_insert(e);
+                true
+            }
+        });
+        let warning = first_error
+            .map(|e| format!("Some temporary files could not be cleared. Rill will retry. {e}"));
+        if self.cleanup_warning != warning {
+            self.cleanup_warning = warning;
+            self.revision += 1;
+        }
+    }
+
+    fn synchronize(&mut self) {
+        if self.active.is_empty() {
+            return;
+        }
+        let t = Instant::now();
+        for job in &mut self.queue.jobs {
+            if let Some(a) = self.active.get_mut(&job.id) {
+                if job.status == Status::Pausing || self.held.contains(&job.id) {
+                    continue;
+                }
+                let mut latest = a.live.get();
+                let speed = a.meter.sample(t, latest.done);
+                latest.speed = if latest.status == Status::Downloading {
+                    speed
+                } else {
+                    0
+                };
+                latest.eta = latest
+                    .total
+                    .and_then(|n| speed::eta(n.saturating_sub(latest.done), latest.speed));
+                *job = latest;
+            }
+        }
+        self.yield_others();
+    }
+
+    fn schedule(&mut self) {
+        let settings = &self.queue.settings;
+        let mut room = settings.concurrent.saturating_sub(self.active.len());
+        let now = now();
+        self.next_due = None;
+        for job in &mut self.queue.jobs {
+            if job.status == Status::Scheduled && job.scheduled.is_none_or(|t| t <= now) {
+                job.status = Status::Queued;
+                job.scheduled = None;
+                self.dirty = true;
+                self.revision += 1;
+            }
+            if let (Status::Scheduled, Some(due)) = (job.status, job.scheduled) {
+                self.next_due = Some(self.next_due.map_or(due, |t| t.min(due)));
+            }
+            if room == 0
+                || job.status != Status::Queued
+                || self.active.contains_key(&job.id)
+                || self.focus.is_some_and(|f| f != job.id)
+            {
+                continue;
+            }
+            let id = job.id;
+            job.stop(Status::Connecting);
+            job.error = None;
+            job.sha256 = None;
+            job.media_height = None;
+            job.resumable = false;
+            let cancel = CancellationToken::new();
+            let live = Live::new(job.clone());
+            self.active.insert(
+                id,
+                Active {
+                    live: live.clone(),
+                    cancel: cancel.clone(),
+                    meter: Speed::default(),
+                },
+            );
+            let (pool, job, mut settings) = (self.pool.clone(), job.clone(), settings.clone());
+            let torrents = self.torrents.clone();
+            settings.limit = self.pool.limiter.rate();
+            self.tasks.spawn(async move {
+                let run = transfer::run(pool, &job, &live, settings, torrents, cancel);
+                let result = AssertUnwindSafe(run)
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(anyhow!("Transfer stopped unexpectedly. You can retry it."))
+                    });
+                if !matches!(result, Ok(Some(_))) {
+                    let stopped = live.get();
+                    if stopped.torrent.is_none() && stopped.quality.is_none() && !stopped.resumable
+                    {
+                        match work::discard_stream(&stopped) {
+                            Ok(true) => live.update(|job| {
+                                job.done = 0;
+                                job.parts.clear();
+                            }),
+                            Ok(false) => {}
+                            Err(_) => live.update(|job| {
+                                job.note = Some("Partial data is still in use.".into());
+                            }),
+                        }
+                    }
+                }
+                (id, result)
+            });
+            room -= 1;
+            self.revision += 1;
+        }
+    }
+
+    fn finish(&mut self, (id, result): Outcome) {
+        let Some(a) = self.active.remove(&id) else {
+            return;
+        };
+        let mut job = a.live.get();
+        let Some(index) = self.queue.jobs.iter().position(|j| j.id == id) else {
+            return;
+        };
+        let paused = self.queue.jobs[index].status == Status::Pausing;
+        let removed = self.removing.remove(&id);
+        let hold = self.held.remove(&id);
+        if self.focus == Some(id) {
+            self.focus = None;
+        }
+        match result {
+            Ok(Some(saved)) => complete(&mut job, saved),
+            Ok(None) => job.stop(
+                if hold || (self.shutdown.is_some() && !paused && self.queue.settings.auto_resume) {
+                    Status::Queued
+                } else {
+                    Status::Paused
+                },
+            ),
+            Err(e) => {
+                job.stop(Status::Failed);
+                job.error = Some(format!("{e:#}"));
+            }
+        }
+        if removed {
+            self.queue.jobs.remove(index);
+        } else {
+            self.queue.jobs[index] = job.clone();
+        }
+        if removed || job.status == Status::Completed {
+            self.queue.cleanup.push(work::Cleanup::from(&job));
+        }
+        let _ = self.save();
+    }
+
+    async fn run(mut self, mut rx: mpsc::Receiver<(Command, Reply)>) {
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        self.schedule();
+        loop {
+            let revision = self.revision;
+            let needs_tick = !self.active.is_empty()
+                || self.next_due.is_some()
+                || self.limit_until.is_some()
+                || self.dirty
+                || !self.queue.cleanup.is_empty();
+            tokio::select! {
+                req = rx.recv(), if self.shutdown.is_none() => {
+                    match req {
+                        Some((Command::Shutdown, tx)) => self.shutdown = Some(tx),
+                        None => self.shutdown = Some(oneshot::channel().0),
+                        Some((cmd, tx)) => {
+                            let _ = tx.send(self.dispatch(cmd));
+                        }
+                    }
+                    if self.shutdown.is_some() {
+                        rx.close();
+                        for active in self.active.values() {
+                            active.cancel.cancel();
+                        }
+                    }
+                }
+                Some(result) = self.tasks.join_next(), if !self.tasks.is_empty() => {
+                    match result {
+                        Ok(outcome) => self.finish(outcome),
+                        Err(e) => self.warning = Some(format!("A worker stopped unexpectedly. {e}")),
+                    }
+                }
+                _ = tick.tick(), if needs_tick => {
+                    if self.limit_until.is_some_and(|t| t <= now()) {
+                        let _ = self.temporary_limit(0, 0);
+                    }
+                    self.synchronize();
+                    if self.dirty && self.last_saved.elapsed() >= Duration::from_secs(4) {
+                        self.last_saved = Instant::now();
+                        let _ = self.save();
+                    } else if !self.queue.cleanup.is_empty()
+                        && self.last_cleanup.elapsed() >= Duration::from_secs(10) {
+                        self.retry_cleanup();
+                    }
+                }
+            }
+            if self.shutdown.is_none() {
+                if self.revision != revision || self.next_due.is_some_and(|t| t <= now()) {
+                    self.schedule();
+                }
+            } else if self.tasks.is_empty() {
+                let result = self.save().map(|_| Value::Null);
+                if let Some(tx) = self.shutdown.take() {
+                    let _ = tx.send(result);
+                }
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_commands_only_accept_their_tag() {
+        for cmd in ["snapshot", "shutdown"] {
+            assert!(serde_json::from_value::<Command>(json!({"cmd":cmd})).is_ok());
+            assert!(serde_json::from_value::<Command>(json!({"cmd":cmd,"extra":1})).is_err());
+        }
+    }
+
+    #[test]
+    fn a_browser_delivery_is_saved_once_even_after_a_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = Uuid::new_v4();
+        let mut engine = Manager::new(root.path().into())?;
+        let send = |quality: &str| Command::Add {
+            input: Add {
+                urls: "https://x.com/demo/status/123".into(),
+                quality: Some(quality.to_owned()),
+                folder: Some(root.path().into()),
+                paused: true,
+                ..Add::default()
+            },
+            ticket: Some(id),
+        };
+        assert_eq!(engine.dispatch(Command::Receipt { id })?, false);
+        assert_eq!(engine.dispatch(send("best"))?, json!([id]));
+        assert_eq!(engine.dispatch(Command::Receipt { id })?, true);
+        assert_eq!(engine.dispatch(send("best"))?, json!([id]));
+        assert_eq!(engine.queue.jobs.len(), 1);
+        drop(engine);
+        let mut engine = Manager::new(root.path().into())?;
+        assert_eq!(engine.dispatch(Command::Receipt { id })?, true);
+        assert_eq!(engine.dispatch(send("best"))?, json!([id]));
+        assert!(engine.dispatch(send("gif")).is_err());
+        assert_eq!(engine.queue.jobs.len(), 1);
+        assert!(serde_json::from_value::<Command>(json!({"cmd":"receipt","id":id})).is_err());
+        assert!(
+            serde_json::from_value::<Command>(
+                json!({"cmd":"add","input":{"urls":"https://example.org"},"ticket":id})
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_successful_torrent_add_can_change_upload_consent() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir()?;
+        let mut engine = Manager::new(root.path().into())?;
+        let make = |urls: &str, enable| Command::Add {
+            input: Add {
+                urls: urls.into(),
+                folder: Some(root.path().into()),
+                paused: true,
+                torrent_upload: Some(enable),
+                ..Add::default()
+            },
+            ticket: None,
+        };
+        let magnet = "magnet:?xt=urn:btih:0123456789012345678901234567890123456789";
+        assert!(
+            engine
+                .dispatch(make("https://example.invalid/file", true))
+                .is_err()
+        );
+        assert!(!engine.queue.settings.torrent_upload);
+        engine.save()?;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&engine.path)?;
+        assert!(engine.dispatch(make(magnet, true)).is_err());
+        assert!(engine.queue.jobs.is_empty());
+        assert!(!engine.queue.settings.torrent_upload);
+        drop(lock);
+        engine.dispatch(make(magnet, true))?;
+        assert!(engine.queue.settings.torrent_upload);
+        assert!(engine.dispatch(make(magnet, false)).is_err());
+        assert!(engine.queue.settings.torrent_upload);
+        drop(engine);
+        let restored = Manager::new(root.path().into())?;
+        assert!(restored.queue.settings.torrent_upload);
+        assert_eq!(restored.queue.jobs.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_poll_does_not_resend_history_and_close_reads_current_queue() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut engine = Manager::new(root.path().into())?;
+        let revision = engine.revision;
+        assert!(engine.dispatch(Command::Poll { revision })?.is_null());
+        assert_eq!(engine.dispatch(Command::KeepRunning)?, false);
+        let input = Add {
+            urls: "https://example.invalid/upcoming".into(),
+            folder: Some(root.path().into()),
+            scheduled: Some(now() + 60_000),
+            ..Add::default()
+        };
+        engine.dispatch(Command::Add {
+            input,
+            ticket: None,
+        })?;
+        assert_eq!(engine.dispatch(Command::KeepRunning)?, true);
+        let update = engine.dispatch(Command::Poll { revision })?;
+        assert_eq!(update["jobs"].as_array().unwrap().len(), 1);
+        let tray = engine.dispatch(Command::Activity { revision })?;
+        assert_eq!(tray["updates"], json!([]));
+        assert_eq!(tray["settings"]["keep_awake"], false);
+        assert!(!tray.to_string().contains("upcoming"));
+        assert!(
+            engine
+                .dispatch(Command::Activity {
+                    revision: engine.revision
+                })?
+                .is_null()
+        );
+        assert!(
+            engine
+                .dispatch(Command::Poll {
+                    revision: engine.revision
+                })?
+                .is_null()
+        );
+        let settings = Settings {
+            tray: false,
+            ..engine.queue.settings.clone()
+        };
+        engine.dispatch(Command::Settings { settings })?;
+        assert_eq!(engine.dispatch(Command::KeepRunning)?, false);
+        engine.queue.settings.tray = true;
+        let id = engine.queue.jobs[0].id;
+        engine.act(Action::Pause, vec![id])?;
+        assert_eq!(engine.dispatch(Command::KeepRunning)?, false);
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_legacy_jobs_and_isolate_invalid_records() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("queue.json");
+        let job = Add {
+            urls: "https://example.invalid/test.zip?signature=secret".into(),
+            folder: Some(root.path().into()),
+            ..Add::default()
+        }
+        .prepare(&Settings::default())?
+        .remove(0);
+        let saved = json!({
+            "settings":{"folder":root.path(),"limit":1,"retries":40,"concurrent":0,"connections":90,"newField":true},
+            "jobs":[job,job,{"broken":true}]
+        });
+        std::fs::write(&file, serde_json::to_vec(&saved)?)?;
+        let mut manager = Manager::new(root.path().into())?;
+        assert_eq!(manager.queue.jobs.len(), 1);
+        assert_eq!(manager.queue.jobs[0].status, Status::Paused);
+        let settings = &manager.queue.settings;
+        assert_eq!(
+            (
+                settings.limit,
+                settings.retries,
+                settings.concurrent,
+                settings.connections
+            ),
+            (1024, 10, 1, 16)
+        );
+        assert!(
+            manager.dispatch(Command::Snapshot)?["warning"]
+                .as_str()
+                .unwrap()
+                .contains("2 invalid")
+        );
+        for path in [file.clone(), root.path().join("queue.json.bak")] {
+            assert!(!std::fs::read_to_string(path)?.contains("secret"));
+        }
+        let archive = std::fs::read_dir(root.path())?
+            .flatten()
+            .find(|e| e.path().extension().is_some_and(|x| x == "dpapi"))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&crate::privacy::unprotect(&std::fs::read(
+                archive.path()
+            )?)?)?,
+            saved
+        );
+        assert!(Manager::new(root.path().into())?.recovery.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_entry_does_not_hide_other_encrypted_downloads() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut job = Add {
+            urls: "https://example.invalid/archive.zip".into(),
+            folder: Some(root.path().into()),
+            paused: true,
+            ..Add::default()
+        }
+        .prepare(&Settings::default())?
+        .remove(0);
+        let mut entries = vec![json!(job), json!({"invalid":"entry"})];
+        job.id = Uuid::new_v4();
+        job.url = "invalid".into();
+        entries.push(json!(job));
+        let disk = json!({"settings":{"future":true},"jobs":crate::privacy::encode(&entries)?});
+        std::fs::write(root.path().join("queue.json"), serde_json::to_vec(&disk)?)?;
+        let mut engine = Manager::new(root.path().into())?;
+        assert_eq!(engine.queue.jobs.len(), 1);
+        engine.queue.settings.folder = PathBuf::from(r"?:\missing");
+        let settings = Settings {
+            limit: 2048,
+            ..engine.queue.settings.clone()
+        };
+        engine.dispatch(Command::Settings { settings })?;
+        let snap = engine.dispatch(Command::Snapshot)?;
+        assert_eq!(snap["effective_limit"], 2048);
+        assert!(snap["warning"].as_str().unwrap().contains("2 invalid"));
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_from_backup_is_visible_after_the_next_save() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("queue.json");
+        storage::save(&file, &Queue::default())?;
+        std::fs::write(&file, b"{")?;
+        let mut engine = Manager::new(root.path().into())?;
+        engine.save()?;
+        assert!(
+            engine.dispatch(Command::Snapshot)?["warning"]
+                .as_str()
+                .unwrap()
+                .contains("backup")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resume_and_remove_while_pausing_are_honored() -> Result<()> {
+        for action in [Action::Resume, Action::Remove] {
+            let root = tempfile::tempdir()?;
+            let mut engine = Manager::new(root.path().into())?;
+            let mut job = Add {
+                urls: "https://example.invalid/a.bin".into(),
+                folder: Some(root.path().into()),
+                ..Add::default()
+            }
+            .prepare(&Settings::default())?
+            .remove(0);
+            job.status = Status::Downloading;
+            let id = job.id;
+            engine.active.insert(
+                id,
+                Active {
+                    live: Live::new(job.clone()),
+                    cancel: CancellationToken::new(),
+                    meter: Speed::default(),
+                },
+            );
+            engine.queue.jobs.push(job);
+            engine.act(Action::Pause, vec![id])?;
+            assert_eq!(engine.act(action, vec![id])?, 1);
+            engine.synchronize();
+            engine.finish((id, Ok(None)));
+            if action == Action::Remove {
+                assert!(engine.queue.jobs.is_empty());
+            } else {
+                assert_eq!(engine.queue.jobs[0].status, Status::Queued);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_never_consumes_a_restored_transfer_or_a_plaintext_ticket() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("queue.json");
+        let mut queue = Queue::default();
+        let job = Add {
+            urls: "https://example.invalid/partial".into(),
+            folder: Some(root.path().into()),
+            paused: true,
+            ..Add::default()
+        }
+        .prepare(&queue.settings)?
+        .remove(0);
+        let dir = work::prepare(&job)?;
+        let part = dir.join("download.part");
+        std::fs::write(&part, b"keep my data")?;
+        let ticket = work::Cleanup::from(&job);
+        queue.cleanup.push(ticket.clone());
+        queue.jobs.push(job.clone());
+        storage::save(&path, &queue)?;
+        let engine = Manager::new(root.path().into())?;
+        assert_eq!(engine.queue.jobs.len(), 1);
+        assert!(engine.queue.cleanup.is_empty());
+        assert!(engine.recovery.is_some());
+        assert_eq!(std::fs::read(&part)?, b"keep my data");
+        let forged = json!({"settings":{}, "jobs":[], "cleanup":[ticket]});
+        storage::save(&path, &forged)?;
+        let engine = Manager::new(root.path().into())?;
+        assert!(engine.recovery.is_some());
+        assert!(engine.queue.cleanup.is_empty());
+        assert_eq!(std::fs::read(&part)?, b"keep my data");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_save_defers_partial_cleanup_until_a_successful_retry() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir()?;
+        let mut engine = Manager::new(root.path().into())?;
+        let input = Add {
+            urls: "https://example.invalid/partial".into(),
+            folder: Some(root.path().into()),
+            paused: true,
+            ..Add::default()
+        };
+        engine.dispatch(Command::Add {
+            input,
+            ticket: None,
+        })?;
+        let job = engine.queue.jobs.pop().unwrap();
+        let staging = work::prepare(&job)?;
+        engine.queue.cleanup.push(work::Cleanup::from(&job));
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&engine.path)?;
+        assert!(engine.save().is_err());
+        assert!(staging.is_dir());
+        assert_eq!(engine.queue.cleanup.len(), 1);
+        drop(lock);
+        engine.save()?;
+        assert!(!staging.exists());
+        assert!(engine.queue.cleanup.is_empty());
+        Ok(())
+    }
+}

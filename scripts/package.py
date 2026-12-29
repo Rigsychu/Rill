@@ -1,0 +1,195 @@
+"""Build self-contained portable archives from a locked Windows release build."""
+
+from __future__ import annotations
+import argparse
+from collections import defaultdict
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import zipfile
+
+from fetch_media import DEST, RELEASES, check, sha256
+from pair_store import PAIR, extension_id
+
+ROOT = Path(__file__).resolve().parents[1]
+DIST = ROOT / "dist"
+TARGET = "x86_64-pc-windows-msvc"
+LICENSE_DIR = ROOT / "assets" / "licenses"
+LICENSE_NAMES = ("LICENSE", "LICENCE", "COPYING", "UNLICENSE")
+
+# These releases omit the license from their crate tarballs. The originals are
+# from the repository roots at the commits recorded in .cargo_vcs_info.json.
+# Match exact releases so a new crate or version cannot inherit an attribution.
+LICENSE_FALLBACKS = {
+    # rodrimati1992/assert_cfg @ 4799cdc4e5e1a94ef6bdb24d8c5e7a71c72e2601 / LICENSE-ZLIB.md
+    "assert_cfg 0.1.0": "assert_cfg.txt",
+    "clipboard-win 5.5.1": "clipboard-win.txt",
+    # boinkor-net/governor @ 9f3a79dd47dd32acd589c562b8d4fefe99b93372 / LICENSE
+    "governor 0.10.4": "governor.txt",
+    "webview2-com 0.39.1": "webview2-rs.txt",
+    "webview2-com-macros 0.8.1": "webview2-rs.txt",
+    "webview2-com-sys 0.39.1": "webview2-rs.txt",
+    # ikatson/rqbit @ 4309d38769ef93f6ee4f01a1ab147009a197fa8f / LICENSE
+    **{f"{name} 9.1.0": "librqbit.txt" for name in (
+        "librqbit", "librqbit-bencode", "librqbit-buffers", "librqbit-clone-to-owned",
+        "librqbit-core", "librqbit-dht", "librqbit-lsd", "librqbit-peer-protocol",
+        "librqbit-sha1-wrapper", "librqbit-tracker-comms", "librqbit-upnp",
+    )},
+}
+
+
+def crate_notices(package, key):
+    directory = Path(package["manifest_path"]).parent
+    # Include vendored code's notices, but only use crate-relative names in the output.
+    files = {f.relative_to(directory).as_posix(): f for f in directory.rglob("*")
+             if f.name.upper().startswith(LICENSE_NAMES + ("NOTICE", "COPYRIGHT")) and f.is_file()}
+    if declared := package.get("license_file"):
+        path = (directory / declared).resolve()
+        files[path.relative_to(directory.resolve()).as_posix()] = path
+    elif not any(f.parent == directory and f.name.upper().startswith(LICENSE_NAMES) for f in files.values()):
+        # A nested license or a copyright notice alone does not cover the crate.
+        fallback = LICENSE_FALLBACKS.get(key)
+        if not fallback:
+            raise ValueError(f"Missing license text for {key}")
+        files[fallback] = LICENSE_DIR / fallback
+    # The rqbit repositories supply short notices linking to the full terms.
+    # https://www.apache.org/licenses/LICENSE-2.0.txt
+    if package["name"].startswith("librqbit") and package["license"] == "Apache-2.0":
+        files["Apache-2.0.txt"] = LICENSE_DIR / "Apache-2.0.txt"
+    for name, path in sorted(files.items()):
+        notice = path.read_text("utf-8-sig").strip()
+        if not notice:
+            raise ValueError(f"Missing license text for {key} ({name})")
+        yield name, notice
+
+
+def rust_notices():
+    args = ["cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", TARGET]
+    packages = json.loads(subprocess.check_output(args, cwd=ROOT))["packages"]
+    groups = defaultdict(list)
+    lines = ["Rill — Rust dependencies for Windows x64",
+             "Licenses and notices from crates and their upstream projects are grouped by identical text.", ""]
+    for p in sorted(packages, key=lambda e: (e["name"], e["version"])):
+        if p["source"] is None:
+            continue
+        crate = p["name"]
+        key = f"{crate} {p['version']}"
+        source = f"https://crates.io/crates/{crate}/{p['version']}"
+        lines.append(f"{key} | {p['license']} | {source}")
+        if p["license"] == "MPL-2.0":
+            lines.append(f"Unmodified source: https://crates.io/api/v1/crates/{crate}/{p['version']}/download")
+        for name, notice in crate_notices(p, key):
+            groups[notice].append(f"{key} ({name})")
+    for notice, keys in groups.items():
+        lines.extend(["", "=" * 72, *keys, "", notice])
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def tree(root: Path):
+    return {p.relative_to(root).as_posix(): p for p in sorted(root.rglob("*"))
+            if p.is_file() and not p.is_symlink() and "__pycache__" not in p.parts and p.suffix != ".pyc"}
+
+
+def directory_files(name: str):
+    return {name + "/" + base: src for base, src in tree(ROOT / name).items()}
+
+
+def write_zip(name, prefix, members):
+    # Build and validate a new file before replacing an earlier successful package.
+    with tempfile.TemporaryDirectory(dir=DIST) as tmp:
+        temp = Path(tmp) / name
+        with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for relative, data in sorted(members.items()):
+                key = prefix + "/" + relative if prefix else relative
+                if isinstance(data, bytes):
+                    # Generated notices and the key-free manifest don't have
+                    # a file mtime. Repacking the same inputs must retain the
+                    # full ZIP digest used by the installer.
+                    archive.writestr(zipfile.ZipInfo(key), data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
+                else:
+                    archive.write(data, key)
+        with zipfile.ZipFile(temp) as archive:
+            invalid = archive.testzip()
+            if invalid or len(archive.namelist()) != len(members):
+                raise ValueError(f"Incomplete package or bad CRC in {invalid}")
+        path = DIST / name
+        temp.replace(path)
+    print(f"{name}   {path.stat().st_size:,} bytes   {len(members)} files", flush=True)
+    return path
+
+
+def extension_files():
+    files = directory_files("extension")
+    manifest = json.loads((ROOT/"extension"/"manifest.json").read_text("utf-8"))
+    identity = extension_id(manifest["key"])
+    if (ROOT/"assets"/"extension-id.txt").read_text("ascii") != identity:
+        raise ValueError("Extension key and native allowlist disagree")
+    paired = PAIR.read_text("ascii").strip()
+    if paired and (not re.fullmatch("[a-p]{32}", paired) or paired == identity):
+        raise ValueError("Invalid Web Store pairing")
+    required = {"manifest.json","worker.js","capture.js","delivery.js","page-media.js","page-controls.js","hover.js",
+              "themes.js", "theme-sync.js", "appearance.js", "mark.rgba",
+              "routes.js","popup.html","popup.css","popup.js","handoff.html","handoff.css",
+              "handoff.js", "icon16.png", "icon32.png", "icon48.png", "icon128.png","README.md"}
+    if set(files) != {"extension/" + f for f in required}:
+        raise ValueError("Unexpected or missing extension resource")
+    return files
+
+
+def web_store(files):
+    # The Web Store creates its own public identity. Keep the development key
+    # in the bundled directory so unpacked installations retain their settings.
+    resources = {name.removeprefix("extension/"): path for name, path in files.items()
+                 if name != "extension/README.md"}
+    manifest = json.loads(resources["manifest.json"].read_text("utf-8"))
+    del manifest["key"]
+    resources["manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+    resources["LICENSE"] = ROOT / "LICENSE"
+    return write_zip("Rill-Chrome-Web-Store.zip", "", resources)
+
+
+def media_files():
+    files = directory_files("media-notices")
+    pins = {(filename, checksum) for release in RELEASES for filename, checksum in release.outputs()}
+    checksums = (ROOT/"media-notices"/"SHA256SUMS.txt").read_text("utf-8").splitlines()
+    listed = {(filename, sha) for sha, filename in (line.split() for line in checksums if line.strip())}
+    if pins != listed:
+        raise ValueError("The pinned builds and media notices disagree")
+    for filename, checksum in pins:
+        path = DEST / filename
+        check(path, checksum)
+        files["media/" + filename] = path
+    return files
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--core-only", action="store_true", help="Skip the optional media helpers.")
+    args = parser.parse_args()
+    DIST.mkdir(exist_ok=True)
+    core = {f: ROOT / "target/release" / f for f in ("Rill.exe","rill-bridge.exe")}
+    extension = extension_files()
+    core.update(extension)
+    core["THIRD-PARTY-NOTICES.txt"] = rust_notices()
+    core["README.md"] = ROOT / "docs" / "GUIDE.md"
+    core["LICENSE"] = ROOT / "LICENSE"
+    outputs = [write_zip("Rill-Core-Windows-x64.zip","Rill",core)]
+    if not args.core_only:
+        outputs.append(write_zip("Rill-Windows-x64.zip","Rill",{**core, **media_files()}))
+    outputs.append(web_store(extension))
+    kit = DIST / "Store-Kit"
+    kit.mkdir(exist_ok=True)
+    for doc in ("README.md", "privacy.html", "01-Download-button.png", "02-Toolbar.png"):
+        (kit / doc).write_bytes((ROOT / "scripts/store" / doc).read_bytes())
+    (kit / "icon-128.png").write_bytes(extension["extension/icon128.png"].read_bytes())
+    sources = {f: ROOT / f for f in (".gitignore",".gitattributes","LICENSE","CHANGELOG.md","Cargo.toml","Cargo.lock","README.md","build.rs","package.json","package-lock.json")}
+    for name in ("assets","docs","examples","extension","media-notices","scripts","src","tests","ui"):
+        sources.update(directory_files(name))
+    outputs.append(write_zip("Rill-Source.zip","Rill-Source",sources))
+    (DIST/"SHA256SUMS.txt").write_text("".join(f"{sha256(p)}  {p.name}\n" for p in outputs),"ascii")
+
+
+if __name__ == "__main__":
+    main()

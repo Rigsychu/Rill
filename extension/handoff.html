@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>Send to Rill</title>
+    <script src="appearance.js"></script>
+    <link rel="stylesheet" href="handoff.css">
+    <script defer src="handoff.js"></script>
+  </head>
+  <body>
+    <header>
+      <svg class="brand-icon" aria-hidden="true" width="33" height="33" viewBox="0 0 64 64">
+        <defs>
+          <linearGradient id="mark-shine" x2=".9" y2="1">
+            <stop stop-color="white" stop-opacity=".32"/>
+            <stop offset=".50" stop-color="white" stop-opacity="0"/>
+            <stop offset=".50" stop-color="black" stop-opacity="0"/>
+            <stop offset="1" stop-color="black" stop-opacity=".20"/>
+          </linearGradient>
+        </defs>
+        <rect x="1" y="1" width="62" height="62" rx="16" fill="var(--button)"/>
+        <rect x="1" y="1" width="62" height="62" rx="16" fill="url(#mark-shine)"/>
+        <rect x="1.5" y="1.5" width="61" height="61" rx="15.5" fill="none" stroke="white" stroke-opacity=".24"/>
+        <path fill="var(--button-text)" d="M27 15 Q27 13 29 13 H37 V34 L46 25 Q47.5 23.5 49 25 L54 30 35 49 Q32 52 29 49 L10 30 15 25 Q16.5 23.5 18 25 L27 34Z"/>
+        <path fill="var(--button)" fill-opacity=".22" d="M27 34L32 39L37 34V22Z"/>
+      </svg>
+      <strong>Rill</strong>
+      <button id="close">Close <kbd>Esc</kbd></button>
+    </header>
+    <main>
+      <h1 id="heading">Getting the link…</h1>
+      <p id="detail"></p>
+      <section id="options" aria-label="Send link" hidden>
+        <textarea id="address" aria-label="Selected address" dir="ltr" rows="3" readonly spellcheck="false"></textarea>
+        <div class="actions">
+          <button id="open">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+            Open Rill
+          </button>
+          <button id="copy">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="8" y="8" width="13" height="13" rx="2"/>
+              <path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/>
+            </svg>
+            Copy link
+          </button>
+        </div>
+        <p id="status" role="status">To use Open Rill, enable <b>rill://</b> in Rill’s Browser extension panel.</p>
+      </section>
+    </main>
+  </body>
+</html>

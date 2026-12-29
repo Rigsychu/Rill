@@ -1,0 +1,232 @@
+//! User-confirmed BitTorrent jobs share the ordinary Rill queue. The native
+//! picker retains the source bytes until confirmation. The WebView receives
+//! only a short-lived ticket and a summary, never a local file-read primitive.
+mod metadata;
+mod runner;
+pub(crate) use runner::{Control, download};
+
+use crate::{destination, links, model::Job, privacy, storage, work};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const MAX_META: u64 = 8 * 1024 * 1024;
+const TICKET_AGE: Duration = Duration::from_secs(30 * 60);
+const TICKET_LIMIT: usize = 8;
+const SOURCE: &str = "source.torrent.dpapi";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Info {
+    pub hash: String,
+    pub files: usize,
+    pub multi: bool,
+    pub private: bool,
+    pub uploaded: u64,
+    pub up_speed: u64,
+    pub from_file: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct Draft {
+    pub(crate) info: Info,
+    pub(crate) url: String,
+    pub(crate) name: String,
+    pub(crate) size: Option<u64>,
+}
+
+struct Input {
+    ticket: Uuid,
+    created: Instant,
+    data: Arc<Vec<u8>>,
+    draft: Draft,
+}
+
+static INPUTS: Mutex<VecDeque<Input>> = Mutex::new(VecDeque::new());
+
+fn inputs() -> std::sync::MutexGuard<'static, VecDeque<Input>> {
+    let mut items = INPUTS.lock().unwrap_or_else(|p| p.into_inner());
+    items.retain(|item| item.created.elapsed() < TICKET_AGE);
+    items
+}
+
+pub(crate) fn magnet(value: &str) -> Result<(String, String, String)> {
+    metadata::magnet(value)
+}
+
+fn is_magnet(value: &str) -> bool {
+    value
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
+}
+
+/// Only the app's confirmation route accepts magnet URIs. Capture, direct
+/// transfers and media extraction keep their original HTTP(S)-only contract.
+pub fn confirmation(value: &str) -> Result<String> {
+    let value = value.trim();
+    if is_magnet(value) {
+        return Ok(magnet(value)?.0);
+    }
+    links::normalize(value)
+}
+
+/// File activation is restricted to local .torrent files passed by Windows.
+/// Browser requests and arbitrary WebView strings never take this route.
+pub fn launch_file(raw: &str) -> Result<String> {
+    let path = PathBuf::from(raw);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    validate_path(&path)?;
+    let text = path
+        .to_str()
+        .context("This torrent path isn't valid Unicode")?;
+    ensure!(text.len() <= 16000, "Torrent path is too long");
+    Ok(format!("torrent-file:{text}"))
+}
+
+fn validate_path(path: &Path) -> Result<()> {
+    destination::check_syntax(path.parent().context("Choose a local .torrent file")?)?;
+    ensure!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("torrent"))
+            && path
+                .file_name()
+                .and_then(|e| e.to_str())
+                .is_some_and(|s| !s.contains(':'))
+            && work::regular(path)?,
+        "Choose a regular .torrent file"
+    );
+    Ok(())
+}
+
+pub fn preview(path: &Path) -> Result<Value> {
+    validate_path(path)?;
+    let data = read_limited(path, MAX_META)?;
+    let meta = metadata::parse(&data)?;
+    let ticket = Uuid::new_v4();
+    let size = meta.files.iter().map(|(_, size)| *size).sum::<u64>();
+    let result = json!({"name":meta.name, "size":size, "files":meta.files.len(), "ticket":ticket});
+    let draft = Draft {
+        url: format!("magnet:?xt=urn:btih:{}", meta.hash),
+        name: meta.name,
+        size: Some(size),
+        info: Info {
+            hash: meta.hash,
+            multi: meta.multi,
+            files: meta.files.len(),
+            from_file: true,
+            private: meta.private,
+            ..Info::default()
+        },
+    };
+    let mut queue = inputs();
+    if queue.len() == TICKET_LIMIT {
+        queue.pop_front();
+    }
+    queue.push_back(Input {
+        ticket,
+        created: Instant::now(),
+        data: Arc::new(data),
+        draft,
+    });
+    Ok(result)
+}
+
+pub(crate) fn draft(raw: &str, ticket: Option<Uuid>) -> Result<Option<Draft>> {
+    let input = raw.trim();
+    if let Some(ticket) = ticket {
+        ensure!(input.is_empty(), "Choose either a torrent file or a link");
+        return inputs()
+            .iter()
+            .find(|item| item.ticket == ticket)
+            .map(|item| Some(item.draft.clone()))
+            .context("Choose the torrent file again");
+    }
+    if !is_magnet(input) {
+        return Ok(None);
+    }
+    let (url, hash, name) = magnet(input)?;
+    Ok(Some(Draft {
+        info: Info {
+            hash,
+            ..Info::default()
+        },
+        name,
+        size: None,
+        url,
+    }))
+}
+
+pub(crate) fn stage_input(job: &Job, ticket: Uuid) -> Result<()> {
+    let data = inputs()
+        .iter()
+        .find(|item| item.ticket == ticket)
+        .map(|item| item.data.clone())
+        .context("Choose the torrent file again")?;
+    work::prepare(job)?;
+    write_source(job, &data)
+}
+
+pub(crate) fn consume(ticket: Uuid) {
+    inputs().retain(|item| item.ticket != ticket);
+}
+
+fn read_limited(path: &Path, maximum: u64) -> Result<Vec<u8>> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
+    let mut bytes = Vec::new();
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .context("Couldn’t open the torrent file")?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "Choose a regular torrent file"
+    );
+    ensure!(metadata.len() <= maximum, "Torrent metadata exceeds 8 MB");
+    file.take(maximum + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() as u64 <= maximum,
+        "Invalid torrent file size"
+    );
+    Ok(bytes)
+}
+
+fn write_source(job: &Job, data: &[u8]) -> Result<()> {
+    ensure!(
+        data.len() as u64 <= MAX_META,
+        "Torrent metadata exceeds 8 MB"
+    );
+    let path = job.temp().join(SOURCE);
+    ensure!(!work::regular(&path)?, "Torrent metadata already exists");
+    storage::write_atomic(&path, &privacy::protect(data)?)
+}
+
+fn cached_source(job: &Job) -> Result<Option<Vec<u8>>> {
+    let path = job.temp().join(SOURCE);
+    if !work::regular(&path)? {
+        return Ok(None);
+    }
+    let bytes = read_limited(&path, MAX_META + 65536)?;
+    Ok(Some(
+        privacy::unprotect(&bytes).context("Couldn’t restore the torrent metadata")?,
+    ))
+}

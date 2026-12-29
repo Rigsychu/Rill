@@ -1,0 +1,528 @@
+"use strict";
+
+const byId = (id) => document.getElementById(id);
+const address = byId("url");
+const quality = byId("quality");
+const capture = byId("capture");
+const submit = byId("submit");
+const presets = [4320, 2160, 1440, 1080, 720, 480, 360, 240, 144];
+const icons = {
+  open: "M5 12h14m-6-6 6 6-6 6",
+  download: "M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
+  copy: "M9 9h11v12H9zM15 6V3H4v12h2",
+  done: "m4 12 5 5L20 6",
+};
+
+let tab = null;
+let source = null;
+let connection = "checking";
+let hasMedia = false;
+let hasQueue = false;
+let inspection = null;
+let sending = false;
+let sent = false;
+
+async function native(message, timeout = 15000) {
+  let timer;
+  try {
+    return await Promise.race([
+      chrome.runtime.sendNativeMessage("com.rill.downloads", message),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), timeout);
+      }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function feedback(text = "", tone = "error") {
+  byId("feedback").dataset.tone = tone;
+  updateText("feedback", text);
+}
+
+// Don't make screen readers repeat an unchanged status on every keystroke.
+function updateText(id, text) {
+  const node = byId(id);
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function failure(reply, fallback) {
+  const message = typeof reply?.error === "string" && reply.error.trim();
+  feedback(message ? message.slice(0, 240) : fallback);
+}
+
+function showTitle(value) {
+  const title = byId("title");
+  title.textContent = title.title = value;
+  title.hidden = !value;
+}
+
+function videoOptions(heights = presets) {
+  const selected = heights === presets ? "best" : quality.value;
+  const prefix = heights === presets ? "Up to " : "";
+  byId("video").replaceChildren(
+    new Option("Best available", "best"),
+    ...heights.map((h) => new Option(prefix + h + "p", "height:" + h)),
+  );
+  quality.querySelector('option[value=""]')?.remove();
+  selectResolution(quality, selected, heights);
+}
+
+function copyOnly() {
+  return connection === "offline" || (connection === "online" && !!source?.site && !hasMedia);
+}
+
+function render() {
+  const site = source?.site;
+  const fromTab = tab && source === tab;
+  const offline = connection === "offline";
+  const copy = copyOnly();
+  const status = byId("connection");
+  status.dataset.state = connection;
+  byId("open-queue").hidden = connection !== "online" || !hasQueue;
+  if (connection !== "online") byId("activity").hidden = true;
+  updateText("connection", { checking: "Connecting…", online: "Connected", offline: "Offline" }[connection]);
+  byId("notice").hidden = !copy;
+  updateText(
+    "notice-text",
+    offline
+      ? "Can’t reach Rill. Enable browser integration in Rill’s Browser extension panel, then retry."
+      : "Media tools are unavailable. Check Rill’s media setup or use a direct file link.",
+  );
+  byId("retry").disabled = sending;
+  byId("source").textContent = fromTab ? site : site ? site + " link" : "Download link";
+  byId("source").toggleAttribute("data-site", !!site);
+  byId("switch").hidden = !tab;
+  byId("switch").textContent = fromTab ? "Use a link" : "Use current tab";
+  byId("switch").disabled = sending;
+  byId("link-field").hidden = !!fromTab;
+  address.readOnly = sending;
+  byId("clear").hidden = !address.value || sending;
+  byId("media").hidden = !site || copy;
+  byId("inspect").disabled = !!inspection || sending || sent || connection !== "online";
+  byId("inspect-label").textContent = inspection ? "Checking…" : "Check qualities";
+  quality.disabled = sending;
+
+  const action = sent ? "done" : copy ? "copy" : site ? "download" : "open";
+  byId("action-icon").setAttribute("d", icons[action]);
+  updateText(
+    "action-label",
+    sending
+      ? copy
+        ? "Copying…"
+        : "Sending…"
+      : {
+          done: "Sent to Rill",
+          copy: "Copy link",
+          download: "Download in Rill",
+          open: "Open in Rill",
+        }[action],
+  );
+  submit.disabled = sending || sent || connection === "checking" || (!source && !address.value.trim())
+    || (!!site && !copy && !quality.value);
+  submit.toggleAttribute("data-sent", sent);
+  const video = quality.value !== "gif" && quality.value !== "audio";
+  byId("hint").textContent = copy
+    ? offline
+      ? "Paste the link into the desktop app."
+      : "Use the full edition of Rill to save video links."
+    : !site
+      ? "Choose the file name and folder in Rill."
+      : quality.value === "gif"
+        ? "For clips up to 2 minutes · Saves to your default folder."
+        : (video ? "MP4 preferred · " : "") + "Saves to your default folder.";
+}
+
+function useSource(next) {
+  source = next;
+  inspection = null;
+  sent = false;
+  address.removeAttribute("aria-invalid");
+  feedback();
+  showTitle(source?.title || "");
+  if (source?.site) videoOptions();
+  render();
+}
+
+async function connect() {
+  connection = "checking";
+  render();
+  const reply = await native({ action: "ping" }, 7000);
+  if (reply?.ok && reply.appearance && !chrome.extension?.inIncognitoContext) {
+    void chrome.runtime.sendMessage({ type: "rill-appearance", appearance: reply.appearance }).catch(() => {});
+  }
+  connection = reply?.ok === true ? "online" : "offline";
+  hasMedia = reply?.media === true;
+  hasQueue = reply?.queue === true;
+  byId("connection").title = reply?.version ? "Rill " + reply.version : "";
+  if (reply?.ok && reply.version) void checkLocalUpdate(reply.version);
+  render();
+  if (reply?.running) void observeQueue();
+}
+
+// An unpacked extension can keep its old worker after Rill replaces the
+// bundled files. Offer Chrome's own Reload only if that exact new version is
+// already present locally. No download, extra permission or remote code.
+async function checkLocalUpdate(desktop) {
+  const current = chrome.runtime.getManifest();
+  if (current.version === desktop || chrome.extension?.inIncognitoContext || current.update_url) return;
+  try {
+    const file = await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" });
+    if (!file.ok) return;
+    const installed = await file.json();
+    const parts = /^\d+(?:\.\d+){1,3}$/;
+    if (!current.key || installed.key !== current.key || installed.version !== desktop ||
+        !parts.test(desktop) || !parts.test(current.version)) return;
+    const previous = current.version.split(".").map(Number);
+    const change = desktop.split(".").map((v, i) => Number(v) - (previous[i] || 0)).find(n => n);
+    if (change > 0) byId("update").hidden = false;
+  } catch { /* A matching or unavailable package needs no action. */ }
+}
+
+byId("apply-update").addEventListener("click", event => {
+  if (!event.isTrusted || byId("update").hidden || sending || inspection) return;
+  chrome.runtime.reload();
+});
+
+let observation;
+let reading = false;
+async function observeQueue() {
+  clearTimeout(observation);
+  if (!hasQueue || document.hidden || reading || connection !== "online") return;
+  reading = true;
+  const reply = await native({ action: "overview" }, 4500);
+  reading = false;
+  const state = reply?.activity;
+  const active = state?.active;
+  const show = Number.isSafeInteger(active) && active > 0 && connection === "online";
+  byId("activity").hidden = !show;
+  if (!show) return;
+  const progress = byId("active-progress");
+  const percent = Number.isInteger(state.percent) ? Math.min(100, Math.max(0, state.percent)) : null;
+  if (percent === null) progress.removeAttribute("value");
+  else progress.value = percent;
+  const bytes = Math.max(0, Number(state.speed) || 0);
+  const rate = bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + " MB/s"
+    : bytes >= 1024 ? Math.round(bytes / 1024) + " KB/s" : bytes + " B/s";
+  updateText("active-count", active === 1 ? "1 active download" : active + " active downloads");
+  updateText("active-rate", (percent === null ? "" : percent + "% · ") + rate);
+  if (!document.hidden) observation = setTimeout(observeQueue, 2000);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) clearTimeout(observation);
+  else void observeQueue();
+});
+
+byId("open-queue").addEventListener("click", async () => {
+  const button = byId("open-queue");
+  button.disabled = true;
+  const reply = await native({ action: "show" }, 7000);
+  button.disabled = false;
+  if (reply?.ok !== true) failure(reply, "Couldn’t open the queue. Open Rill from the Start menu.");
+});
+
+async function inspect() {
+  if (byId("inspect").disabled || !source?.site || copyOnly()) return;
+  const focused = document.activeElement === byId("inspect");
+  const request = { action: "inspect", url: source.url };
+  inspection = request;
+  feedback();
+  render();
+  const reply = await native(request, 60000);
+  // The user can edit the link or start a download while this is in flight.
+  if (inspection !== request) return;
+  inspection = null;
+  if (reply?.ok !== true) {
+    failure(reply, "Couldn’t check qualities. You can still try a download.");
+  } else {
+    if (typeof reply.title === "string" && reply.title.trim()) showTitle(reply.title.trim());
+    const heights = Array.isArray(reply.heights)
+      ? [...new Set(reply.heights)]
+          .filter((h) => Number.isInteger(h) && h > 0 && h <= 16384)
+          .sort((a, b) => b - a)
+      : [];
+    const previous = quality.value;
+    videoOptions(heights);
+    if (!heights.length) {
+      feedback("No video resolutions found. Try Best available or Audio only.");
+    } else if (previous !== quality.value) {
+      feedback("That quality isn’t available. Review the new selection.", "info");
+    } else {
+      feedback(heights.length === 1 ? "1 resolution found." : heights.length + " resolutions found.", "info");
+    }
+  }
+  render();
+  if (focused && document.activeElement === document.body) quality.focus();
+}
+
+async function copyLink(url) {
+  try {
+    await navigator.clipboard.writeText(url);
+    feedback("Link copied.", "success");
+  } catch {
+    address.value = url;
+    useSource(readLink(url));
+    address.focus();
+    address.select();
+    feedback("Press Ctrl+C to copy the selected link.", "info");
+  }
+}
+
+async function send(event) {
+  event.preventDefault();
+  if (submit.disabled) return;
+  if (!source) {
+    address.setAttribute("aria-invalid", "true");
+    feedback(
+      address.value.trim().length > maxLinkLength
+        ? "This link is too long for Rill."
+        : "Enter an HTTP or HTTPS link without a username or password.",
+    );
+    address.focus();
+    return;
+  }
+  inspection = null;
+  sending = true;
+  feedback();
+  render();
+  const { url, site } = source;
+  if (copyOnly()) {
+    await copyLink(url);
+  } else {
+    const reply = site
+      ? await deliverToRill({ action: "media", url, quality: quality.value })
+      : await native({ action: "add", url });
+    if (reply?.ok === true) {
+      sent = true;
+      if (site) void observeQueue();
+    } else if (!reply) {
+      connection = "offline";
+      byId("connection").title = "";
+      feedback("No confirmation from Rill. Check the app before trying again.");
+    } else {
+      failure(reply, "Rill couldn’t accept this link. Check the address and try again.");
+    }
+  }
+  sending = false;
+  render();
+}
+
+async function loadTab() {
+  try {
+    const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const link = readLink(active?.url);
+    if (link?.site)
+      tab = { ...link, title: active.title?.trim() || (link.site === "X" ? "X post" : "YouTube video") };
+  } catch {
+    // Restricted tabs still support pasting a link.
+  }
+  if (tab && !address.value && !sending) useSource(tab);
+  else {
+    render();
+    if (document.activeElement === document.body) address.focus();
+  }
+}
+
+const captureSize = byId("capture-size");
+let savedMinimum = "0";
+function updateCapture() {
+  captureSize.hidden = !capture.checked;
+  captureSize.disabled = capture.disabled || !capture.checked;
+  byId("capture-hint").hidden = capture.checked;
+}
+
+async function loadCapture() {
+  try {
+    const { capture: enabled = true, captureMinMB = 0 } =
+      await chrome.storage.local.get(["capture", "captureMinMB"]);
+    captureSize.value = String(captureMinMB);
+    if (captureSize.selectedIndex < 0) captureSize.value = "0";
+    savedMinimum = captureSize.value;
+    capture.checked = enabled === true;
+    capture.disabled = false;
+  } catch {
+    capture.checked = false;
+    byId("setting-error").textContent = "Couldn’t read your download preference. Reopen the popup to retry.";
+  } finally {
+    updateCapture();
+  }
+}
+
+async function saveCapture(event) {
+  const control = event.currentTarget;
+  const focused = document.activeElement === control;
+  capture.disabled = true;
+  updateCapture();
+  byId("setting-error").textContent = "";
+  try {
+    await chrome.storage.local.set({ capture: capture.checked, captureMinMB: Number(captureSize.value) });
+    savedMinimum = captureSize.value;
+  } catch {
+    if (control === capture) capture.checked = !capture.checked;
+    captureSize.value = savedMinimum;
+    byId("setting-error").textContent = "Couldn’t save your preference. Try again.";
+  } finally {
+    capture.disabled = false;
+    updateCapture();
+    if (focused && document.activeElement === document.body) control.focus();
+  }
+}
+capture.addEventListener("change", saveCapture);
+captureSize.addEventListener("change", saveCapture);
+
+address.addEventListener("input", () => useSource(readLink(address.value)));
+byId("clear").addEventListener("click", () => {
+  address.value = "";
+  useSource(null);
+  address.focus();
+});
+byId("switch").addEventListener("click", () => {
+  if (source === tab) {
+    useSource(readLink(address.value));
+    address.focus();
+    address.select();
+  } else {
+    useSource(tab);
+  }
+});
+quality.addEventListener("change", () => {
+  sent = false;
+  feedback();
+  render();
+});
+byId("retry").addEventListener("click", connect);
+byId("inspect").addEventListener("click", inspect);
+byId("download").addEventListener("submit", send);
+
+void loadCapture();
+void loadTab();
+void connect();
+
+const pages = byId("pageButtons");
+const pageScope = byId("pageScope");
+const siteButton = byId("scope-sites");
+const allButton = byId("scope-all");
+const pageSites = chrome.runtime.getManifest().optional_host_permissions.filter((origin) =>
+  /^https:\/\/(?:(?:www\.|m\.)?youtube\.com|(?:www\.)?(?:x|twitter)\.com)\/\*$/.test(origin),
+);
+const allSites = ["https://*/*", "http://*/*"];
+let pageState;
+let selectedScope = "sites";
+
+function displayScope(scope) {
+  selectedScope = scope;
+  siteButton.setAttribute("aria-pressed", String(scope === "sites"));
+  allButton.setAttribute("aria-pressed", String(scope === "all"));
+}
+
+async function showPageButtons(scope) {
+  const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!Number.isInteger(active?.id) || active.id < 0 || active.incognito || !active.url) return;
+  const url = new URL(active.url);
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return;
+  const named = pageSites.includes(url.origin + "/*");
+  if (!named && scope !== "all") return;
+  await chrome.scripting.executeScript({
+    target: { tabId: active.id },
+    files: named ? ["appearance.js", "page-media.js", "hover.js"] : ["appearance.js", "hover.js"],
+  });
+}
+
+async function pageSetting(event) {
+  const control = event?.currentTarget;
+  if (control?.disabled) return;
+  const error = byId("setting-error");
+  if (control) error.textContent = "";
+  const choosing = control === siteButton || control === allButton;
+  const scope = choosing ? (control === allButton ? "all" : "sites") : selectedScope;
+  // Preselection alone never grants access. A native menu's change event can
+  // outlive Chrome's user activation. Both scopes have their own click instead.
+  if (choosing && !pages.checked) {
+    displayScope(scope);
+    return;
+  }
+  if (choosing && scope === pageState?.scope && pageState.enabled) return;
+  const focused = control && document.activeElement === control;
+  const enabled = pages.checked;
+  const narrow = control && enabled && pageState?.enabled && pageState.scope === "all" && scope === "sites";
+  let permissionChanged = false;
+  pages.disabled = siteButton.disabled = allButton.disabled = true;
+  try {
+    const message = { type: "rill-pages" };
+    if (control) Object.assign(message, { enabled, scope });
+    if (control && enabled) {
+      // Chromium revokes contained host grants along with a wildcard. Remove
+      // it first so the subsequent named-site grant will survive.
+      if (narrow) {
+        const required = chrome.runtime.getManifest().host_permissions || [];
+        const origins = allSites.filter((origin) => !required.includes(origin));
+        if (origins.length) {
+          if (!(await chrome.permissions.remove({ origins }))) throw new Error();
+          permissionChanged = true;
+        }
+      }
+      // The marker is a fallback if the prompt closes this popup. Wait for
+      // its write before cleanup, but a live popup can commit a grant without it.
+      const [, grant] = await Promise.allSettled([
+        chrome.storage.session.set({ pageGrantUntil: Date.now() + 120_000, pageGrantScope: scope }),
+        chrome.permissions.request({ origins: scope === "all" ? allSites : pageSites }),
+      ]);
+      if (grant.status === "rejected") {
+        error.textContent = scope === "all"
+          ? "Chrome couldn’t request access. Click All websites again or check Site access under Manage extension."
+          : "Chrome couldn’t request access. Check Site access under Manage extension.";
+        return;
+      }
+      if (!grant.value) {
+        error.textContent = scope === "all" && pageState?.enabled && pageState.scope === "sites"
+          ? "Access wasn’t granted. Download buttons are still on YouTube and X."
+          : "Site access wasn’t granted. Choose Allow when Chrome asks.";
+        return;
+      }
+    }
+    const result = await chrome.runtime.sendMessage(message);
+    // A worker error can still include a confirmed fallback after revocation.
+    if (typeof result?.enabled !== "boolean") throw new Error();
+    pageState = { enabled: result.enabled, scope: result.scope === "all" ? "all" : "sites" };
+    permissionChanged = false;
+    if (!result.ok) {
+      error.textContent = pageState.enabled && pageState.scope === "sites" && scope === "all"
+        ? "Chrome kept access on YouTube and X. Click All websites and choose Allow."
+        : "Rill couldn’t save site access. Reload Rill at chrome://extensions and try again.";
+      return;
+    }
+    if (control && enabled && pageState.enabled) {
+      await showPageButtons(pageState.scope).catch(() => {
+        error.textContent = "Refresh this page to show download buttons.";
+      });
+    }
+  } catch {
+    error.textContent = "Couldn’t connect to Rill’s extension service. Reload Rill at chrome://extensions.";
+  } finally {
+    if (control) await chrome.storage.session.remove(["pageGrantUntil", "pageGrantScope"]).catch(() => {});
+    if (permissionChanged) {
+      const latest = await chrome.runtime.sendMessage({ type: "rill-pages" }).catch(() => null);
+      pageState = { enabled: latest?.enabled === true, scope: latest?.scope === "all" && latest.enabled ? "all" : "sites" };
+      if (!pageState.enabled) error.textContent = "All websites access removed. Turn on Download buttons to allow YouTube and X.";
+    }
+    if (pageState) {
+      pages.checked = pageState.enabled;
+      displayScope(pageState.scope);
+      pages.disabled = siteButton.disabled = allButton.disabled = false;
+      if (focused && document.activeElement === document.body) control.focus();
+    }
+  }
+}
+if (chrome.extension?.inIncognitoContext) {
+  byId("pages-hint").textContent = "Unavailable in private windows";
+  pageScope.hidden = true;
+} else {
+  pages.addEventListener("change", pageSetting);
+  siteButton.addEventListener("click", pageSetting);
+  allButton.addEventListener("click", pageSetting);
+  void pageSetting();
+}

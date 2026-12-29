@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rill</title>
+  <link rel="icon" href="rill.svg">
+  <link rel="stylesheet" href="app.css">
+  <script src="icons.js" defer></script>
+  <script src="format.js" defer></script>
+  <script src="themes.js" defer></script>
+  <script src="graph.js" defer></script>
+  <script src="filter.js" defer></script>
+  <script src="routes.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body class="fresh">
+  <aside id="sidebar">
+    <div class="brand drag">
+      <svg class="brand-icon" aria-hidden="true" width="33" height="33" viewBox="0 0 64 64">
+        <defs>
+          <linearGradient id="mark-shine" x2=".9" y2="1">
+            <stop stop-color="white" stop-opacity=".32"/>
+            <stop offset=".50" stop-color="white" stop-opacity="0"/>
+            <stop offset=".50" stop-color="black" stop-opacity="0"/>
+            <stop offset="1" stop-color="black" stop-opacity=".20"/>
+          </linearGradient>
+        </defs>
+        <rect x="1" y="1" width="62" height="62" rx="16" fill="var(--button)"/>
+        <rect x="1" y="1" width="62" height="62" rx="16" fill="url(#mark-shine)"/>
+        <rect x="1.5" y="1.5" width="61" height="61" rx="15.5" fill="none" stroke="white" stroke-opacity=".24"/>
+        <path fill="var(--button-text)" d="M27 15 Q27 13 29 13 H37 V34 L46 25 Q47.5 23.5 49 25 L54 30 35 49 Q32 52 29 49 L10 30 15 25 Q16.5 23.5 18 25 L27 34Z"/>
+        <path fill="var(--button)" fill-opacity=".22" d="M27 34L32 39L37 34V22Z"/>
+      </svg>
+      <span>Rill</span>
+    </div>
+    <button id="new" class="primary" title="New download (Ctrl+N)"><i data-icon="plus"></i>New download</button>
+    <nav aria-label="Downloads">
+      <div class="group-title">Library</div>
+      <div id="library"></div>
+      <button class="group-title group-toggle" id="categories" aria-expanded="true" aria-controls="types">File types<i data-icon="chevron" data-size="14"></i></button>
+      <div id="types"></div>
+    </nav>
+    <div class="sidebar-end">
+      <button id="integrations"><i data-icon="chrome"></i>Browser extension<span id="linked" hidden></span></button>
+      <button id="settings"><i data-icon="settings"></i>Settings</button>
+    </div>
+  </aside>
+  <main>
+    <header>
+      <div class="drag strip" aria-hidden="true"></div>
+      <div class="window-buttons">
+        <button data-window="minimize" aria-label="Minimize" title="Minimize"><i data-icon="minus" data-size="16"></i></button>
+        <button data-window="maximize" aria-label="Maximize" id="maxbutton" title="Maximize"><i data-icon="maximize" data-size="15"></i></button>
+        <button data-window="close" aria-label="Close" title="Close"><i data-icon="close" data-size="17"></i></button>
+      </div>
+      <div class="heading">
+        <div class="title drag"><h1 id="heading">All downloads</h1><span id="count">0</span></div>
+      </div>
+      <div class="toolbar">
+        <button id="import-links" class="soft" hidden><i data-icon="import" data-size="16"></i>Import links</button>
+        <button id="resume" class="soft" disabled><i data-icon="play" data-size="16"></i>Resume all</button>
+        <button id="pause" class="soft" disabled><i data-icon="pause" data-size="15"></i>Pause all</button>
+        <button id="remove" class="soft remove" disabled title="Remove from list (Delete)"><i data-icon="trash" data-size="16"></i><span>Remove</span></button>
+        <span class="grow" id="selected"></span>
+        <label class="search"><i data-icon="search" data-size="17"></i>
+          <input id="search" type="search" placeholder="Search downloads" aria-label="Search downloads" autocomplete="off" spellcheck="false">
+          <kbd>Ctrl F</kbd><button id="unsearch" aria-label="Clear search" type="button" hidden><i data-icon="close" data-size="15"></i></button>
+        </label>
+        <button id="sort" class="soft" aria-haspopup="menu"><i data-icon="sort" data-size="17"></i><span>Queue order</span><i data-icon="chevron" data-size="14"></i></button>
+        <button id="options" class="square" title="More actions" aria-label="More actions" aria-haspopup="menu"><i data-icon="more" data-size="18"></i></button>
+      </div>
+    </header>
+    <div class="warning" id="warning" role="alert" hidden></div>
+    <div id="priority" role="status" hidden>
+      <i data-icon="sparkle" data-size="16"></i><span>Finishing first</span>
+      <strong id="priority-name" dir="auto"></strong>
+      <button id="restore" class="textlink">Restore queue</button>
+    </div>
+    <section id="table" aria-label="Download list">
+      <div id="columns" class="columns row-grid">
+        <label class="checkcell" title="Select all visible downloads"><input type="checkbox" id="all" aria-label="Select all visible downloads"></label>
+        <button data-sort="name">Name</button>
+        <button data-sort="size">Size</button>
+        <button data-sort="progress">Progress</button>
+        <button data-sort="speed">Speed</button>
+        <span class="time">Time left</span>
+        <span class="actions-label">Actions</span>
+      </div>
+      <div id="rows" role="list" aria-label="Downloads"></div>
+      <div id="empty" hidden>
+        <div class="empty-inner">
+          <div id="empty-art" aria-hidden="true">
+            <svg viewBox="0 0 440 190" fill="none">
+              <defs>
+                <linearGradient id="fall" x1="0" y1="0" x2="0" y2="1"><stop class="flow-b" stop-opacity="0"/><stop offset="1" class="flow-b"/></linearGradient>
+                <linearGradient id="body" x1="0" y1="0" x2=".4" y2="1"><stop class="flow-b"/><stop offset="1" class="flow-a"/></linearGradient>
+              </defs>
+              <g class="rings">
+                <ellipse cx="220" cy="138" rx="34" ry="8"/><ellipse cx="220" cy="138" rx="74" ry="17.5"/>
+                <ellipse cx="220" cy="138" rx="118" ry="28"/><ellipse cx="220" cy="138" rx="165" ry="39"/>
+                <ellipse cx="220" cy="138" rx="214" ry="50"/>
+              </g>
+              <path class="falls" d="M196 6v44M208 26v36M232 14v48M244 34v22" stroke="url(#fall)" stroke-width="2" stroke-linecap="round"/>
+              <path class="drop" d="M213 40q0-6 7-6t7 6v45l13-13q4-4 8 0l3 3q4 4 0 8l-24 25q-7 7-14 0l-24-25q-4-4 0-8l3-3q4-4 8 0l13 13z" fill="url(#body)"/>
+            </svg>
+          </div>
+          <div id="empty-symbol" hidden></div>
+          <h2 id="empty-title"></h2>
+          <p id="empty-hint"></p>
+          <button id="empty-button" class="secondary"></button>
+        </div>
+        <div id="connect" hidden>
+          <div class="browser-icon"><div class="browser-logo"></div></div>
+          <div class="grow"><strong>Download straight from Chrome</strong><p>Send files, YouTube videos and X clips to Rill.</p></div>
+          <button id="connect-button" class="secondary">Set up extension<i data-icon="right" data-size="16"></i></button>
+          <button id="dismiss" class="quiet" title="Dismiss" aria-label="Dismiss"><i data-icon="close" data-size="16"></i></button>
+        </div>
+      </div>
+    </section>
+    <footer>
+      <div class="throughput">
+        <strong id="speed" title="Combined download speed">0 B/s</strong>
+        <button id="limit" aria-haspopup="menu" title="Speed limit"><i data-icon="meter" data-size="15"></i><span>Unlimited</span><i data-icon="chevron" data-size="12"></i></button>
+      </div>
+      <canvas id="graph" aria-hidden="true"></canvas>
+      <div class="place">
+        <button id="folder" title="Open download folder"><i data-icon="folder" data-size="16"></i><span>Downloads</span></button>
+        <span class="free"><i data-icon="storage" data-size="15"></i><span id="free">— free</span></span>
+      </div>
+    </footer>
+  </main>
+  <div id="menu" role="menu" hidden></div>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <div class="toast" id="toast" role="status" hidden></div>
+  <div id="drop" hidden><i data-icon="link" data-size="40"></i>Drop links to download</div>
+</body>
+</html>

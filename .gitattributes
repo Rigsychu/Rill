@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.rgba binary
+# Retain upstream license and notice text byte for byte.
+media-notices/*.txt -text -whitespace

@@ -1,0 +1,300 @@
+//! A single-request Chrome Native Messaging host. No listener or browser
+//! credentials. Only known commands can be forwarded to the desktop app.
+use anyhow::{Context, Result, ensure};
+use rill::{
+    app_dir, client, inbox, links,
+    media::Tools,
+    names, probe, quality, registration,
+    wire::{self, AssetKind, Request},
+};
+use serde_json::{Value, json};
+use std::{io, time::Duration};
+
+fn same_resource(a: &str, b: &str) -> bool {
+    let without_query = |value: &str| {
+        value
+            .split_once('?')
+            .map_or(value, |(base, _)| base)
+            .to_owned()
+    };
+    without_query(a) == without_query(b)
+}
+
+async fn preflight(
+    url: String,
+    original: Option<String>,
+    name: Option<String>,
+    size: Option<u64>,
+) -> Result<Request> {
+    let url = links::normalize(&url)?;
+    ensure!(
+        !quality::supported(&url),
+        "Use the media button for a video page"
+    );
+    let client = client::build()?;
+    let guard = rill::model::Capture { size };
+    // Favor a stable public address for an expiring, signed CDN URL only
+    // when following it independently returns the same file path and size.
+    let stable = match original {
+        Some(raw) if size.is_some() && raw != url => {
+            let raw = links::normalize(&raw)?;
+            ensure!(
+                !raw.starts_with("https:") || url.starts_with("https:"),
+                "Insecure redirect"
+            );
+            if !quality::supported(&raw)
+                && let Ok(Ok(meta)) =
+                    tokio::time::timeout(Duration::from_millis(1200), probe::probe(&client, &raw))
+                        .await
+                && same_resource(&meta.final_url, &url)
+                && meta.total == size
+                && guard.check(meta.mime.as_deref(), meta.total).is_ok()
+            {
+                Some((raw, meta))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let (url, meta) = if let Some(pair) = stable {
+        pair
+    } else {
+        let meta = probe::probe(&client, &url).await?;
+        guard.check(meta.mime.as_deref(), meta.total)?;
+        (url, meta)
+    };
+    Ok(Request::Capture {
+        url,
+        name: meta.suggested.or(name),
+        size: size.or(meta.total),
+        original: None,
+    })
+}
+
+// Some image hosts label every object application/octet-stream. Accept only
+// recognized containers in that case. Never infer a format from the URL.
+fn signature_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"\x1a\x45\xdf\xa3") && bytes.windows(7).any(|b| b == b"\x42\x82\x84webm")
+    {
+        return Some("video/webm");
+    }
+    if bytes.get(4..8) == Some(b"ftyp") && u32::from_be_bytes(bytes[..4].try_into().ok()?) >= 16 {
+        return match bytes.get(8..12)? {
+            b"avif" | b"avis" => Some("image/avif"),
+            b"qt  " => Some("video/quicktime"),
+            b"isom" | b"iso2" | b"iso3" | b"iso4" | b"iso5" | b"iso6" | b"mp41" | b"mp42"
+            | b"avc1" | b"M4V " => Some("video/mp4"),
+            _ => None,
+        };
+    }
+    None
+}
+
+async fn sniff_asset(
+    client: &reqwest::Client,
+    meta: &probe::Probe,
+    full: Option<reqwest::Response>,
+) -> Result<&'static str> {
+    let mut response = if let Some(response) = full {
+        response
+    } else {
+        let response = client.get(&meta.final_url).send().await?;
+        let size = probe::check_full(&response)?;
+        if let (Some(known), Some(actual)) = (meta.total, size) {
+            ensure!(known == actual, "The media file changed");
+        }
+        response
+    };
+    let mut prefix = [0u8; 64];
+    let mut used = 0;
+    while used < prefix.len() {
+        let Some(chunk) = response.chunk().await? else {
+            break;
+        };
+        let take = (prefix.len() - used).min(chunk.len());
+        prefix[used..used + take].copy_from_slice(&chunk[..take]);
+        used += take;
+        if let Some(mime) = signature_mime(&prefix[..used]) {
+            return Ok(mime);
+        }
+    }
+    anyhow::bail!("Unrecognized media type")
+}
+
+async fn asset(url: String, kind: AssetKind) -> Result<Request> {
+    let url = links::normalize(&url)?;
+    ensure!(!quality::supported(&url), "Choose a direct media file");
+    let client = client::build()?;
+    let (meta, full) = probe::open(&client, &url).await?;
+    ensure!(meta.total != Some(0), "Empty media file");
+    let mime = match meta.mime.as_deref().unwrap_or_default() {
+        "" | "application/octet-stream" | "binary/octet-stream" => {
+            sniff_asset(&client, &meta, full).await?
+        }
+        mime => mime,
+    };
+    let proposed = names::response_name(
+        &url::Url::parse(&url)?,
+        &url::Url::parse(&meta.final_url)?,
+        meta.suggested.as_deref(),
+        Some(mime),
+    );
+    let name = names::asset_name(&proposed, mime, kind);
+    ensure!(name.is_some(), "Unsupported media response");
+    // Keep the existing capture envelope so an already running desktop can
+    // accept the download without restarting or accepting a second dialog.
+    Ok(Request::Capture {
+        url,
+        original: None,
+        name,
+        size: meta.total,
+    })
+}
+
+async fn handle(request: Request) -> Result<Value> {
+    let mut delivery_id = None;
+    let outgoing = match request {
+        Request::Receipt { delivery } => {
+            let received = inbox::received(&app_dir()?, delivery).await?;
+            return Ok(json!({"ok":true,"received":received}));
+        }
+        Request::Show => {
+            inbox::show_queue()?;
+            return Ok(json!({"ok":true}));
+        }
+        Request::Overview => {
+            let activity = inbox::overview(&app_dir()?).await?;
+            return Ok(json!({"ok":true,"activity":activity}));
+        }
+        Request::Ping => {
+            let mut reply = json!({"ok":true,"version":env!("CARGO_PKG_VERSION"),"media":Tools::find().is_some()});
+            reply["queue"] = Value::Bool(true);
+            if let Ok(root) = app_dir() {
+                if inbox::running(&root).unwrap_or(false) {
+                    reply["running"] = Value::Bool(true);
+                }
+                if let Some(colors) = rill::appearance::for_browser(&root) {
+                    reply["appearance"] = colors;
+                }
+            }
+            return Ok(reply);
+        }
+        Request::Inspect { url } => {
+            let url = links::normalize(&url)?;
+            let meta = Tools::required()?.inspect(&url).await?;
+            return Ok(
+                json!({"ok":true,"title":meta.title,"heights":meta.heights,"duration":meta.duration}),
+            );
+        }
+        Request::Media {
+            url,
+            quality: q,
+            delivery,
+        } => {
+            let url = links::normalize(&url)?;
+            ensure!(quality::supported(&url), "Choose a public video or post");
+            quality::parse_quality(&q)?;
+            if Tools::find().is_none() {
+                return Ok(
+                    json!({"ok":false,"code":"media-tools","error":"Install the full edition of Rill to save videos from posts."}),
+                );
+            }
+            delivery_id = delivery;
+            Request::Media {
+                url,
+                quality: q,
+                delivery: None,
+            }
+        }
+        Request::Add { url } => Request::Add {
+            url: rill::torrent::confirmation(&url)?,
+        },
+        Request::Asset {
+            url,
+            kind,
+            delivery,
+        } => {
+            delivery_id = delivery;
+            match tokio::time::timeout(Duration::from_secs(8), asset(url, kind)).await {
+                Ok(Ok(capture)) => capture,
+                _ => {
+                    return Ok(
+                        json!({"ok":false,"error":"Rill couldn’t verify this image or video. It may require a sign-in or use a streaming format."}),
+                    );
+                }
+            }
+        }
+        Request::Capture {
+            url,
+            original,
+            name,
+            size,
+        } => {
+            match tokio::time::timeout(
+                Duration::from_millis(2500),
+                preflight(url, original, name, size),
+            )
+            .await
+            {
+                Ok(Ok(transfer)) => transfer,
+                // This is the ordinary path for a browser-only file, a sign-in
+                // response or a slow host. Leave the existing download alone.
+                _ => {
+                    return Ok(
+                        json!({"ok":false,"keep":true,"error":"Leave this download in Chrome."}),
+                    );
+                }
+            }
+        }
+    };
+    if let Err(error) = inbox::submit(&app_dir()?, outgoing, delivery_id).await {
+        if delivery_id.is_some() {
+            return Ok(
+                json!({"ok":false,"code":"queue","error":"Rill could not confirm the download. Check the queue."}),
+            );
+        }
+        return Err(error);
+    }
+    Ok(json!({"ok":true}))
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let result = async {
+        let origin = std::env::args()
+            .nth(1)
+            .context("This process is started by the Rill browser extension")?;
+        registration::check_origin(&origin)?;
+        let message = wire::read(io::stdin().lock())?;
+        let reply = handle(message).await?;
+        // Browser contact is a setup hint only. Direct diagnostic invocations
+        // have no Chrome parent-window argument and mustn't mark it connected.
+        if reply["ok"] == true
+            && std::env::args().skip(2).any(|arg| {
+                arg.strip_prefix("--parent-window=")
+                    .is_some_and(|hwnd| hwnd.parse::<usize>().is_ok())
+            })
+            && let Ok(root) = app_dir()
+            && std::fs::create_dir_all(&root).is_ok()
+        {
+            let _ = std::fs::File::create_new(root.join("browser-contact"));
+        }
+        Ok::<_, anyhow::Error>(reply)
+    }
+    .await;
+    let reply = result.unwrap_or_else(|e| json!({"ok":false,"error":e.to_string()}));
+    let _ = wire::write(io::stdout().lock(), &reply);
+}

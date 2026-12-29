@@ -1,0 +1,351 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use fs2::FileExt;
+use uuid::Uuid;
+
+const MAX_LINK_BYTES: usize = 16 * 1024;
+const MAX_AGE: Duration = Duration::from_secs(5 * 60);
+
+/// The open file holds the queue lock for the owner's lifetime. Leave the
+/// lock file in place so competing launches always lock the same file.
+#[derive(Debug)]
+pub struct Instance {
+    lock: File,
+    mailbox: PathBuf,
+    closing: AtomicBool,
+}
+
+/// The owner handles its initial link directly. Other launches publish a
+/// complete request before returning `None`.
+pub fn claim(dir: &Path, link: Option<&str>) -> Result<Option<Instance>> {
+    claim_inner(dir, link, false)
+}
+
+/// Browser launches already have a ticket in the inbox. Racing a second
+/// launch must never enqueue an additional request to show the window.
+pub fn claim_background(dir: &Path) -> Result<Option<Instance>> {
+    claim_inner(dir, None, true)
+}
+
+fn claim_inner(dir: &Path, link: Option<&str>, background: bool) -> Result<Option<Instance>> {
+    fs::create_dir_all(dir).context("Could not create the app data directory")?;
+    // Keep an absolute path across polls and use extended-length paths for
+    // tempfile's Windows rename calls.
+    let dir = dir.canonicalize()?;
+    let mailbox = dir.join("instance-mailbox");
+    fs::create_dir_all(&mailbox).context("Could not create the instance mailbox")?;
+    check_mailbox(&mailbox)?;
+    let mut options = OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE. Deny replacement while in use.
+        options.share_mode(0x01 | 0x02);
+    }
+    let lock = options
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("instance.lock"))
+        .context("Could not open the queue lock")?;
+    let instance = Instance {
+        lock,
+        mailbox,
+        closing: AtomicBool::new(false),
+    };
+    if instance.acquire()? {
+        return Ok(Some(instance));
+    }
+    if background {
+        return Ok(None);
+    }
+
+    let message = link.unwrap_or("show");
+    ensure!(message.len() <= MAX_LINK_BYTES, "URL exceeds 16 KiB");
+    let id = format!("rill-{}", Uuid::new_v4().simple());
+    let path = instance.mailbox.join(format!("{id}.msg"));
+    // The UUID supplies the randomness. Only the final rename makes this
+    // request visible to a concurrent poll, including on Windows.
+    let mut temp = tempfile::Builder::new()
+        .prefix(&id)
+        .rand_bytes(0)
+        .suffix(".tmp")
+        .tempfile_in(&instance.mailbox)?;
+    temp.write_all(&crate::privacy::protect(message.as_bytes())?)?;
+    temp.into_temp_path()
+        .persist(&path)
+        .map_err(|error| error.error)
+        .context("Could not forward launch request")?;
+
+    // If the owner exited during publication, become the owner ourselves
+    // unless it already consumed this request.
+    if instance.acquire()? {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(Some(instance)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(None)
+}
+
+fn try_claim(lock: &File) -> Result<bool> {
+    match FileExt::try_lock_exclusive(lock) {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Ok(false)
+        }
+        Err(error) => Err(error).context("Could not lock the download queue"),
+    }
+}
+
+fn check_mailbox(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_dir(),
+        "Expected a directory at {}",
+        path.display()
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        ensure!(
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "Refusing a redirected instance mailbox"
+        );
+    }
+    Ok(())
+}
+
+impl Instance {
+    pub fn begin_shutdown(&self) {
+        self.closing.store(true, Ordering::Release);
+        let _ = File::create_new(self.mailbox.join("closing"));
+    }
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+    fn acquire(&self) -> Result<bool> {
+        let marker = self.mailbox.join("closing");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if try_claim(&self.lock)? {
+                // Clear the marker even after an interrupted shutdown.
+                let _ = fs::remove_file(&marker);
+                return Ok(true);
+            }
+            if !marker.try_exists()? {
+                return Ok(false);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Rill is still saving your queue. Try again in a moment."
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    /// Drain in modification order. The caller validates forwarded URLs
+    /// again before using them. A `None` entry requests a window raise.
+    pub fn take(&self) -> Result<Vec<Option<String>>> {
+        check_mailbox(&self.mailbox)?;
+        let mut pending = Vec::new();
+        for entry in fs::read_dir(&self.mailbox)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some((id, ext)) = name.to_str().and_then(|s| s.rsplit_once('.')) else {
+                continue;
+            };
+            let Some(id) = id.strip_prefix("rill-") else {
+                continue;
+            };
+            if !matches!(ext, "tmp" | "msg") || id.len() != 32 || Uuid::parse_str(id).is_err() {
+                continue;
+            }
+            // DirEntry::metadata does not follow symlinks. A sender may
+            // already have renamed its temporary file since enumeration.
+            let metadata = match entry.metadata() {
+                Ok(metadata) if metadata.is_file() => metadata,
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let modified = metadata.modified()?;
+            if modified.elapsed().is_ok_and(|age| age >= MAX_AGE) {
+                let _ = fs::remove_file(entry.path());
+            } else if ext == "msg" {
+                pending.push((modified, entry.path()));
+            }
+        }
+        pending.sort_unstable();
+
+        let mut requests = Vec::new();
+        let mut status = Ok(());
+        for (_, path) in pending {
+            match consume(&path) {
+                Ok(Some(text)) => requests.push((text != "show").then_some(text)),
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => status = Err(error),
+            }
+        }
+        // A busy file can be retried next poll. Never lose requests already
+        // removed from the mailbox by returning an error in their place.
+        if requests.is_empty() {
+            status.context("Could not consume a launch request")?;
+        }
+        Ok(requests)
+    }
+}
+
+fn consume(path: &Path) -> io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_LINK_BYTES as u64 + 4096)
+        .read_to_end(&mut bytes)?;
+    fs::remove_file(path)?;
+    Ok(crate::privacy::unprotect(&bytes)
+        .ok()
+        .and_then(|v| String::from_utf8(v).ok())
+        .filter(|s| !s.is_empty() && s.len() <= MAX_LINK_BYTES))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    #[test]
+    fn browser_starts_do_not_raise_an_existing_window() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let owner = claim_background(dir.path())?.unwrap();
+        assert!(claim_background(dir.path())?.is_none());
+        assert!(owner.take()?.is_empty());
+        assert!(claim(dir.path(), None)?.is_none());
+        assert_eq!(owner.take()?, vec![None]);
+        Ok(())
+    }
+
+    #[test]
+    fn forwards_once_and_releases_ownership_on_drop() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("Rill");
+        let owner = claim(&dir, Some("https://first.test/"))?.unwrap();
+        assert!(owner.take()?.is_empty());
+        assert!(claim(&dir, None)?.is_none());
+        assert_eq!(owner.take()?, vec![None]);
+
+        let link = "https://example.test/a%2Fb?q=1+2&b=%23";
+        assert!(claim(&dir, Some(link))?.is_none());
+        assert_eq!(owner.take()?, vec![Some(link.to_owned())]);
+        assert!(owner.take()?.is_empty());
+        assert_eq!(fs::read_dir(&owner.mailbox)?.count(), 0);
+        drop(owner);
+        assert!(claim(&dir, None)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_while_quitting_waits_for_final_save() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let owner = claim(dir.path(), None)?.unwrap();
+        owner.begin_shutdown();
+        let saved = dir.path().join("last-save");
+        let flag = saved.clone();
+        std::thread::scope(|scope| -> Result<()> {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(175));
+                fs::write(flag, b"done").unwrap();
+                drop(owner);
+            });
+            let next = claim(dir.path(), None)?.unwrap();
+            assert!(saved.exists());
+            assert!(!next.is_closing());
+            assert!(next.take()?.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn simultaneous_launches_elect_one_owner_and_preserve_every_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        let expected: Vec<_> = (0..12).map(|i| format!("https://test/{i:02}")).collect();
+        let mut owners = std::thread::scope(|scope| {
+            let mut launches = Vec::new();
+            for link in &expected {
+                launches
+                    .push(scope.spawn(move || {
+                        claim(path, Some(link)).unwrap().map(|owner| (link, owner))
+                    }));
+            }
+            // Retain the winning handle until every contender has finished.
+            launches
+                .into_iter()
+                .filter_map(|launch| launch.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(owners.len(), 1);
+        let (initial, owner) = owners.pop().unwrap();
+        let mut got: Vec<_> = owner.take()?.into_iter().map(Option::unwrap).collect();
+        got.push(initial.to_owned());
+        got.sort();
+        assert_eq!(got, expected);
+        assert!(owner.take()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_owner_can_collect_recent_unread_requests() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let owner = claim(dir.path(), None)?.unwrap();
+        let link = "http://localhost:8080/file";
+        assert!(claim(dir.path(), Some(link))?.is_none());
+        drop(owner);
+
+        let next = claim(dir.path(), None)?.unwrap();
+        assert_eq!(next.take()?, vec![Some(link.to_owned())]);
+        assert!(next.take()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn skips_incomplete_and_unrelated_files_and_discards_stale_or_corrupt_mail() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let owner = claim(dir.path(), None)?.unwrap();
+        let path = |ext: &str| {
+            owner
+                .mailbox
+                .join(format!("rill-{}.{ext}", Uuid::new_v4().simple()))
+        };
+        let writing = path("tmp");
+        let unrelated = owner.mailbox.join("rill-not-a-request.msg");
+        let folder = path("msg");
+        fs::write(&writing, "partial")?;
+        fs::write(&unrelated, "keep")?;
+        fs::create_dir(&folder)?;
+        let old = SystemTime::now() - MAX_AGE - Duration::from_secs(60);
+        for stale in [path("msg"), path("tmp")] {
+            fs::write(&stale, "show")?;
+            OpenOptions::new()
+                .write(true)
+                .open(stale)?
+                .set_modified(old)?;
+        }
+        fs::write(path("msg"), [0xff])?;
+        fs::write(path("msg"), vec![b'x'; MAX_LINK_BYTES + 1])?;
+        assert!(claim(dir.path(), None)?.is_none());
+        assert_eq!(owner.take()?, vec![None]);
+        assert_eq!(fs::read(&writing)?, b"partial");
+        assert_eq!(fs::read(&unrelated)?, b"keep");
+        assert!(folder.is_dir());
+        assert_eq!(fs::read_dir(&owner.mailbox)?.count(), 3);
+        Ok(())
+    }
+}

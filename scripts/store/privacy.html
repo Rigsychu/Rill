@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Rill extension privacy</title>
+<style>
+:root{color-scheme:light dark;font:16px/1.65 system-ui,sans-serif;background:#fafbfe;color:#182134}
+body{max-width:43rem;margin:0 auto;padding:3rem 1.4rem 5rem}
+header{padding-bottom:1rem;border-bottom:1px solid #7185a54d}
+strong{font-weight:650}h1,h2{letter-spacing:-.03em;line-height:1.18}
+h1{font-size:clamp(2rem,6vw,3rem);margin:.45rem 0 1rem}
+h2{font-size:1.25rem;margin:2rem 0 .5rem}p{margin:.55rem 0}
+small{color:#3153a1;font-weight:600}
+@media(prefers-color-scheme:dark){:root{background:#0e1420;color:#dbe6f6}small{color:#9ac9ff}}
+</style>
+</head>
+<body>
+<header>
+<small>RILL &nbsp; / &nbsp; EXTENSION 0.4.2</small>
+<h1>How Rill handles your data</h1>
+<p>The extension sends downloads to the Rill application on your Windows computer. There is no Rill cloud account, advertising or analytics service.</p>
+</header>
+<main>
+<h2>What the extension reads</h2>
+<p>Automatic handoff is on by default. It inspects download events to decide whether to pass an eligible file to Rill. The original and final web addresses, file name and size when available are sent to the local application through Chrome’s native messaging interface. URLs can contain private query values. You can disable handoff, choose a minimum size or keep the next eligible file in the browser.</p>
+<p>The toolbar uses the active tab’s title and address to offer supported actions. Right-click commands use the selected link or media address. The extension does not import browser cookies, passwords or authorization headers. Automatic handoff skips private windows.</p>
+<h2>Appearance</h2>
+<p>On installation, at browser startup, when a browser window gains focus and when you open the popup, the extension can ask the local app for its saved theme. This check sends no page address. For this feature the extension keeps the resulting colors and light or dark mode in local browser storage.</p>
+<h2>Optional media buttons</h2>
+<p>When you enable page buttons, you choose access to supported YouTube and X/Twitter pages or to all HTTP and HTTPS sites. The extension examines the current page locally to place controls beside supported media. A download or quality check sends the selected address to Rill. Format information can include the title and available resolutions. Turning off the buttons removes the optional site access.</p>
+<h2>Where requests go</h2>
+<p>Rill and its bundled tools contact the sites, redirects, delivery networks and media services needed to resolve and download the selected item. These services can see your IP address and the requests they receive. Rill does not sell this data or use it for advertising.</p>
+<p>If you send a magnet link, the full link reaches Rill, including any private tracker parameters. You choose whether to start it on the desktop. Trackers, peers and distributed lookup participants may see your IP address and the torrent identifier. Uploading file pieces is off by default.</p>
+<h2>Storage and deletion</h2>
+<p>Extension preferences stay in browser storage. Temporary handoff state is kept locally. A random identifier lets Rill confirm an interrupted media handoff. The queue status display uses aggregate counts, speed and progress.</p>
+<p>Rill stores settings, job history and a backup in your local Windows profile. Job details are protected for your Windows account. Partial data and completed files are kept on the destination drive. Removing a job clears its history from the current queue and requests cleanup of partial data. A previous snapshot may remain in the backup. Completed files remain until you delete them.</p>
+<p>To disconnect, turn off browser integration and the optional rill:// handler in Rill and remove the extension. For a full reset, exit Rill and remove its local data folder and any recovery archives after saving anything you need.</p>
+<h2>Questions</h2>
+<p>Contact the publisher using the support details on the Rill extension listing.</p>
+</main>
+</body>
+</html>

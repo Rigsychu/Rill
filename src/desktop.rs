@@ -1,0 +1,898 @@
+use anyhow::{Context, Result, bail, ensure};
+use rill::{
+    checksum,
+    engine::{Action, Command, Service},
+    inbox,
+    instance::Instance,
+    links,
+    media::Tools,
+    model::{Job, Status, ThemeColors},
+    protocol, registration, shell, storage, tray,
+};
+use serde_json::{Value, json};
+use std::{
+    borrow::Cow,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tao::{
+    dpi::{LogicalSize, PhysicalPosition},
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    platform::windows::{WindowBuilderExtWindows, WindowExtWindows},
+    window::{
+        Icon, ProgressBarState, ProgressState, ResizeDirection, Theme, Window, WindowBuilder,
+    },
+};
+use tokio::runtime::Runtime;
+use wry::{
+    MemoryUsageLevel, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
+    WebViewExtWindows, http::Response,
+};
+
+const APP: &str = "rill://localhost/";
+const BASE: &str = "http://rill.localhost/";
+
+fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
+    let (mime, body): (&str, &[u8]) = match path {
+        "/" | "/index.html" => ("text/html", include_bytes!("../ui/index.html")),
+        "/app.css" => ("text/css", include_bytes!("../ui/app.css")),
+        "/icons.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/icons.js")),
+        ),
+        "/format.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/format.js")),
+        ),
+        "/graph.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/graph.js")),
+        ),
+        "/themes.js" => ("text/javascript", include_bytes!(env!("RILL_THEMES"))),
+        "/filter.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/filter.js")),
+        ),
+        "/routes.js" => ("text/javascript", include_bytes!("../extension/routes.js")),
+        "/app.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/app.js")),
+        ),
+        "/rill.svg" => ("image/svg+xml", include_bytes!("../assets/rill.svg")),
+        _ => {
+            return Response::builder()
+                .status(404)
+                .body(Cow::Borrowed(&[][..]))
+                .unwrap();
+        }
+    };
+    Response::builder().header("Content-Type",format!("{mime}; charset=utf-8"))
+        .header("Content-Security-Policy","default-src 'none'; img-src 'self'; media-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'")
+        .header("X-Content-Type-Options","nosniff").header("Cache-Control","no-store")
+        .body(Cow::Borrowed(body)).unwrap()
+}
+
+fn extension_dir() -> Result<PathBuf> {
+    let path = std::env::current_exe()?.with_file_name("extension");
+    #[cfg(debug_assertions)]
+    let path = if path.is_dir() {
+        path
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extension")
+    };
+    ensure!(
+        path.join("manifest.json").is_file(),
+        "Keep the extension folder beside Rill.exe"
+    );
+    Ok(path)
+}
+
+fn prepare_browser(edge: bool) -> Result<()> {
+    let folder = extension_dir()?;
+    if !registration::enabled() {
+        registration::set_enabled(true)?;
+    }
+    let url = if edge {
+        "edge://extensions"
+    } else {
+        "chrome://extensions"
+    };
+    arboard::Clipboard::new()?.set_text(url)?;
+    shell::reveal_folder(&folder)
+}
+
+/// Works even when an earlier copy of Rill owns the running queue.
+pub fn setup_chrome() -> Result<()> {
+    let answer = rfd::MessageDialog::new()
+        .set_title("Set up Rill for Chrome")
+        .set_description("Rill will enable the browser bridge, copy chrome://extensions and select the extension folder in Explorer.\n\n1. Paste the address into Chrome and press Enter.\n2. Turn on Developer mode and drag the selected folder onto the page.\n\nYou can also use Load unpacked and select the same folder.")
+        .set_buttons(rfd::MessageButtons::OkCancel)
+        .show();
+    if answer == rfd::MessageDialogResult::Ok {
+        prepare_browser(false)?;
+    }
+    Ok(())
+}
+fn integration() -> Value {
+    // The WebView is recreated when Rill returns from the tray. Show the
+    // installer's optional setup panel only once for this desktop process.
+    static WELCOME_SHOWN: AtomicBool = AtomicBool::new(false);
+    let welcome = std::env::args().nth(1).as_deref() == Some("--welcome")
+        && !WELCOME_SHOWN.swap(true, Ordering::Relaxed);
+    let enabled = registration::enabled();
+    let connected = enabled && rill::app_dir().is_ok_and(|p| p.join("browser-contact").is_file());
+    json!({"native":enabled,"connected":connected,"protocol":protocol::enabled(),"extension":extension_dir().ok(),
+        "welcome":welcome,
+        "media":Tools::find().is_some(),"id":registration::EXTENSION_ID})
+}
+
+fn string<'a>(arg: &'a Value, field: &str) -> Result<&'a str> {
+    arg[field]
+        .as_str()
+        .with_context(|| format!("Missing {field}"))
+}
+async fn handle(service: Service, arg: Value, owner: isize) -> Result<Value> {
+    match string(&arg, "cmd")? {
+        "snapshot" | "settings" | "action" | "add" | "temporary_limit" => {
+            return service.call(serde_json::from_value(arg)?).await;
+        }
+        "inspect" => {
+            let url = links::normalize(string(&arg, "url")?)?;
+            return Ok(serde_json::to_value(
+                Tools::required()?.inspect(&url).await?,
+            )?);
+        }
+        "integrations" => return Ok(tokio::task::spawn_blocking(integration).await?),
+        "integration" => {
+            let enabled = arg["enabled"].as_bool().context("Missing preference")?;
+            let change = match string(&arg, "kind")? {
+                "native" => registration::set_enabled,
+                "protocol" => protocol::set_enabled,
+                _ => bail!("Unknown browser integration"),
+            };
+            return tokio::task::spawn_blocking(move || {
+                change(enabled)?;
+                Ok(integration())
+            })
+            .await?;
+        }
+        "setup_browser" => {
+            let edge = arg["edge"] == true;
+            tokio::task::spawn_blocking(move || prepare_browser(edge)).await??;
+        }
+        "open_downloads" => {
+            let state = service.call(Command::Snapshot).await?;
+            let path = PathBuf::from(string(&state["settings"], "folder")?);
+            tokio::task::spawn_blocking(move || {
+                rill::destination::validate(&path)?;
+                fs::create_dir_all(&path)?;
+                shell::open_folder(&path)
+            })
+            .await??;
+        }
+        "choose_folder" => {
+            let current = arg["folder"].as_str().unwrap_or_default().to_owned();
+            let selected = tokio::task::spawn_blocking(move || {
+                let mut dialog = rfd::FileDialog::new().set_title("Choose a download folder");
+                if !current.is_empty() && rill::destination::validate(Path::new(&current)).is_ok() {
+                    dialog = dialog.set_directory(current);
+                }
+                dialog.pick_folder()
+            })
+            .await?;
+            return Ok(json!(selected));
+        }
+        "pick_torrent" => {
+            return tokio::task::spawn_blocking(|| {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Open a torrent")
+                    .add_filter("BitTorrent files", &["torrent"])
+                    .pick_file()
+                else {
+                    return Ok(Value::Null);
+                };
+                rill::torrent::preview(&path)
+            })
+            .await?;
+        }
+        "read_torrent" => {
+            let id = serde_json::from_value(arg["job"].clone())?;
+            let job: Job = serde_json::from_value(service.call(Command::Target { id }).await?)?;
+            ensure!(
+                job.status == Status::Completed,
+                "Wait for the torrent file to finish downloading"
+            );
+            return tokio::task::spawn_blocking(move || rill::torrent::preview(&job.path()))
+                .await?;
+        }
+        "import" => {
+            let path = tokio::task::spawn_blocking(|| {
+                rfd::FileDialog::new()
+                    .set_title("Import download links")
+                    .add_filter("Text links", &["txt", "list"])
+                    .pick_file()
+            })
+            .await?;
+            if let Some(path) = path {
+                return tokio::task::spawn_blocking(move || {
+                    let mut list = String::new();
+                    fs::File::open(&path)?
+                        .take(4 * 1024 * 1024 + 1)
+                        .read_to_string(&mut list)
+                        .context("Choose a UTF-8 text file")?;
+                    ensure!(list.len() <= 4 * 1024 * 1024, "The link list exceeds 4 MB");
+                    Ok(json!(links::parse_batch(&list)?.join("\n")))
+                })
+                .await?;
+            }
+        }
+        "paste" => {
+            return Ok(json!(
+                arboard::Clipboard::new()?
+                    .get_text()
+                    .context("Copy a link first")?
+            ));
+        }
+        "copy" => arboard::Clipboard::new()?.set_text(string(&arg, "text")?.to_owned())?,
+        "open_app" | "open" | "reveal" | "verify" => {
+            let id = serde_json::from_value(arg["job"].clone())?;
+            let job: Job = serde_json::from_value(service.call(Command::Target { id }).await?)?;
+            let path = job.path();
+            match string(&arg, "cmd")? {
+                "reveal" => {
+                    tokio::task::spawn_blocking(move || {
+                        if job.status == Status::Completed
+                            && job.torrent.as_ref().is_some_and(|t| t.multi)
+                            && path.is_dir()
+                        {
+                            shell::open_folder(&path)
+                        } else if job.status == Status::Completed && path.is_file() {
+                            shell::reveal(&path)
+                        } else {
+                            shell::open_folder(&job.folder)
+                        }
+                    })
+                    .await??
+                }
+                _ if job.status != Status::Completed => bail!("The download is not finished"),
+                "verify" => return Ok(json!(checksum::sha256(&path).await?)),
+                "open_app" => {
+                    let app = shell::open_app(path).await?;
+                    return Ok(json!({"mpcHc": app == shell::DownloadApp::MpcHc}));
+                }
+                "open" => {
+                    ensure!(arg["confirmed"] == true, "Confirm before opening the file");
+                    let app = if arg["choose"] == true {
+                        shell::DownloadApp::Choose
+                    } else if arg["mpcHc"] == true {
+                        shell::DownloadApp::MpcHc
+                    } else {
+                        shell::DownloadApp::Default
+                    };
+                    if let Err(error) = shell::open_file(path, owner, app).await {
+                        if error.is::<shell::MissingHandler>() {
+                            return Ok(json!({"missingHandler":true}));
+                        }
+                        return Err(error);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        _ => bail!("Unknown command"),
+    }
+    Ok(Value::Null)
+}
+
+enum Ui {
+    Request(Value),
+    Update(Value),
+    Reply(u64, Result<Value>),
+    New(Option<String>),
+    Torrent(Result<Value>),
+    Tray(tray::Action),
+    CloseDecision(bool),
+    Exit(Result<Value>),
+}
+fn send(web: Option<&WebView>, name: &str, value: Value) {
+    let Some(web) = web else { return };
+    let _ = web.evaluate_script(&format!("window.rill?.{name}({value})"));
+}
+fn report(web: Option<&WebView>, result: Result<Value>, id: u64) {
+    let data = match result {
+        Ok(value) => json!({"id":id,"value":value}),
+        Err(e) => json!({"id":id,"error":format!("{e:#}")}),
+    };
+    send(web, "reply", data);
+}
+
+fn monitor(
+    rt: &Runtime,
+    app: Service,
+    owner: Arc<Instance>,
+    root: PathBuf,
+    proxy: EventLoopProxy<Ui>,
+    rendering: Arc<AtomicBool>,
+) {
+    rt.spawn(async move {
+        let mut revision = 0;
+        let mut last_visible = false;
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut idle = 0;
+        loop {
+            tick.tick().await;
+            if owner.is_closing() {
+                break;
+            }
+            if let Ok(messages) = owner.take() {
+                for entry in messages {
+                    let url = entry.and_then(|s| {
+                        if let Some(path) = s.strip_prefix("torrent-file:") {
+                            rill::torrent::launch_file(path).ok()
+                        } else {
+                            rill::torrent::confirmation(&s).ok()
+                        }
+                    });
+                    let _ = proxy.send_event(Ui::New(url));
+                    idle = 0;
+                }
+            }
+            let _ = inbox::drain(&root, &app, |url| {
+                // Captured files already appear in the next snapshot. A queued
+                // file must not steal focus or reset filters and selections.
+                if url.is_some() {
+                    let _ = proxy.send_event(Ui::New(url));
+                }
+                idle = 0;
+            })
+            .await;
+            let visible = rendering.load(Ordering::Relaxed);
+            if visible != last_visible {
+                revision = 0; // A returning WebView always gets a complete snapshot.
+                last_visible = visible;
+                idle = 0;
+            }
+            if idle > 0 {
+                idle -= 1;
+                continue;
+            }
+            let command = if visible {
+                Command::Poll { revision }
+            } else {
+                Command::Activity { revision }
+            };
+            let Ok(state) = app.call(command).await else {
+                break;
+            };
+            if state.is_null() {
+                idle = 2;
+                continue;
+            }
+            revision = state["revision"].as_u64().unwrap_or_default();
+            if !state
+                .get("updates")
+                .unwrap_or(&state["jobs"])
+                .as_array()
+                .is_some_and(|v| v.iter().any(active))
+            {
+                idle = 2;
+            }
+            if proxy.send_event(Ui::Update(state)).is_err() {
+                break;
+            }
+        }
+    });
+}
+fn active(job: &Value) -> bool {
+    matches!(
+        job["status"].as_str(),
+        Some("connecting" | "downloading" | "verifying" | "retrying" | "pausing")
+    )
+}
+
+fn window_icon(window: &Window, theme: ThemeColors) -> Result<()> {
+    let icon = Icon::from_rgba(tray::icon_pixels(theme), 64, 64)?;
+    window.set_window_icon(Some(icon.clone()));
+    window.set_taskbar_icon(Some(icon));
+    Ok(())
+}
+
+fn preview_colors(request: &Value) -> Option<ThemeColors> {
+    ThemeColors::from_hex(
+        request["base"].as_str()?,
+        request["accent"].as_str()?,
+        request["ink"].as_str()?,
+    )
+}
+
+fn update_native(window: &Window, tray: Option<&mut tray::Tray>, state: &mut Value) -> bool {
+    let mut busy = false;
+    let mut total = 0u128;
+    let mut done = 0u128;
+    let mut transfers = Vec::new();
+    let mut count = 0;
+    for job in state
+        .get("updates")
+        .unwrap_or(&state["jobs"])
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if active(job) {
+            busy |= matches!(
+                job["status"].as_str(),
+                Some("connecting" | "downloading" | "verifying")
+            );
+            count += 1;
+            if tray.is_some()
+                && let Some(id) = job["id"].as_str().and_then(|id| id.parse().ok())
+            {
+                transfers.push(tray::Transfer {
+                    id,
+                    name: job["name"].as_str().unwrap_or("Download"),
+                    status: job["status"].as_str().unwrap_or_default(),
+                    done: job["done"].as_u64().unwrap_or(0),
+                    total: job["total"].as_u64(),
+                    speed: job["speed"].as_u64().unwrap_or(0),
+                });
+            }
+            if let Some(bytes) = job["total"].as_u64() {
+                total += u128::from(bytes);
+                done += u128::from(job["done"].as_u64().unwrap_or(0).min(bytes));
+            }
+        }
+    }
+    let progress = if count == 0 {
+        ProgressState::None
+    } else if total == 0 {
+        ProgressState::Indeterminate
+    } else {
+        ProgressState::Normal
+    };
+    window.set_progress_bar(ProgressBarState {
+        state: Some(progress),
+        progress: Some(((100 * done) / total.max(1)) as u64),
+        desktop_filename: None,
+    });
+    if let Some(tray) = tray {
+        let changed = tray.update(&transfers);
+        // These colors are for this window only. They never go to disk or
+        // to the extension, which receives aggregate statistics only.
+        if state.get("activity").is_none() && (changed || state.get("jobs").is_some()) {
+            state["badges"] = json!(tray.colors());
+        }
+    }
+    busy
+}
+fn reveal(window: &Window) {
+    window.set_visible(true);
+    window.set_minimized(false);
+    window.set_focus();
+}
+fn resize(s: &str) -> Option<ResizeDirection> {
+    use ResizeDirection::*;
+    Some(match s {
+        "n" => North,
+        "nw" => NorthWest,
+        "ne" => NorthEast,
+        "w" => West,
+        "e" => East,
+        "s" => South,
+        "sw" => SouthWest,
+        "se" => SouthEast,
+        _ => return None,
+    })
+}
+fn build_view(
+    window: &Window,
+    root: &Path,
+    proxy: &EventLoopProxy<Ui>,
+    hidden: bool,
+    color: (u8, u8, u8, u8),
+    player: crate::playback::Player,
+) -> Result<(WebView, WebContext)> {
+    let mut context = WebContext::new(Some(root.join("WebView")));
+    let forward = proxy.clone();
+    let flags = String::from("--disable-features=msWebOOUI,msPdfOOUI");
+    #[cfg(debug_assertions)]
+    let flags = if let (Some(_), Ok(port)) = (
+        std::env::var_os("RILL_TEST_BACKGROUND"),
+        std::env::var("RILL_TEST_PORT")
+            .unwrap_or_default()
+            .parse::<u16>(),
+    ) {
+        format!("{flags} --remote-debugging-port={port} --remote-debugging-address=127.0.0.1")
+    } else {
+        flags
+    };
+    let web = WebViewBuilder::new_with_web_context(&mut context)
+        .with_focused(!hidden)
+        .with_additional_browser_args(flags)
+        .with_asynchronous_custom_protocol("rill".into(), move |_, request, responder| {
+            if request.uri().path().starts_with("/play/") {
+                player.serve(request, responder);
+            } else {
+                responder.respond(asset(request.uri().path()));
+            }
+        })
+        .with_url(APP)
+        .with_ipc_handler(move |req| {
+            if (req.uri() == APP || req.uri() == BASE)
+                && req.body().len() <= 18 * 1024 * 1024
+                && let Ok(msg) = serde_json::from_str::<Value>(req.body())
+            {
+                let _ = forward.send_event(Ui::Request(msg));
+            }
+        })
+        .with_navigation_handler(|url| matches!(url.as_str(), APP | BASE | "about:blank"))
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_download_started_handler(|_, _| false)
+        .with_background_color(color)
+        .with_browser_accelerator_keys(false)
+        .with_default_context_menus(false)
+        .with_devtools(cfg!(debug_assertions))
+        .build(window)
+        .context("Rill needs Microsoft Edge WebView2 Runtime")?;
+    Ok((web, context))
+}
+
+pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: bool) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(6)
+        .enable_all()
+        .build()?;
+    let hidden = cfg!(debug_assertions) && std::env::var_os("RILL_TEST_BACKGROUND").is_some();
+    let (service, settings) = {
+        let _guard = runtime.enter();
+        match Service::start_with_settings(root.clone()) {
+            Ok(service) => service,
+            Err(e) if !hidden && !background && e.is::<storage::Unreadable>() => {
+                let answer = rfd::MessageDialog::new()
+                    .set_title("Recover the Rill queue")
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_description(format!(
+                        "Rill cannot read the download queue or its backup. If you changed Windows accounts, try the original account first.\n\nKeep the old queue files under {} and start a new queue? Your downloads will stay on disk. Recovery copies keep their original format and may contain private links from older versions. Choose No to close Rill without changes.",
+                        root.display()))
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show();
+                if answer != rfd::MessageDialogResult::Yes {
+                    return Ok(());
+                }
+                storage::archive_unreadable_queue(&root)?;
+                Service::start_with_settings(root.clone())?
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let start_in_tray = background && settings.tray && !hidden;
+    let rendering = Arc::new(AtomicBool::new(!start_in_tray));
+    let mut theme = settings
+        .theme_colors(false)
+        .context("Invalid saved theme")?;
+    let events = EventLoopBuilder::<Ui>::with_user_event().build();
+    let proxy = events.create_proxy();
+    // The event loop retains the queue lock through the last save, even if
+    // the monitor exits as soon as the service stops taking commands.
+    let owner = Arc::new(owner);
+    // Drain Chrome's inbox while the WebView profile starts. The queue can
+    // acknowledge durable handoffs without waiting for the first paint.
+    monitor(
+        &runtime,
+        service.clone(),
+        owner.clone(),
+        root.clone(),
+        proxy.clone(),
+        rendering.clone(),
+    );
+    let mut builder = WindowBuilder::new()
+        .with_focused(!hidden && !start_in_tray)
+        .with_focusable(!hidden)
+        .with_title("Rill")
+        .with_decorations(false)
+        .with_undecorated_shadow(true)
+        .with_min_inner_size(LogicalSize::new(820., 560.))
+        .with_background_color(theme.background())
+        .with_visible(false);
+    let mut size = LogicalSize::new(1160., 750.);
+    if let Some(monitor) = events.primary_monitor() {
+        let scale = monitor.scale_factor();
+        let available = monitor.size().to_logical::<f64>(scale);
+        size.width = (available.width * 0.92).clamp(820., 1160.);
+        size.height = (available.height * 0.86).clamp(560., 750.);
+        let origin = monitor.position();
+        builder = builder.with_position(PhysicalPosition::new(
+            origin.x + ((available.width - size.width) * scale / 2.) as i32,
+            origin.y + ((available.height - size.height) * scale * 0.42) as i32,
+        ));
+    }
+    let window = builder.with_inner_size(size).build(&events)?;
+    if settings.theme == "system" && window.theme() == Theme::Light {
+        theme = settings
+            .theme_colors(true)
+            .context("Invalid system theme")?;
+    }
+    window_icon(&window, theme)?;
+    let tray_proxy = proxy.clone();
+    let mut tray = tray::Tray::new(theme, move |action| {
+        let _ = tray_proxy.send_event(Ui::Tray(action));
+    })
+    .ok();
+    // A browser capture can finish without ever creating a WebView2 process.
+    // A missing tray must fall back to a visible, accessible window.
+    let start_in_tray = start_in_tray && tray.is_some();
+    let player = crate::playback::Player::new(runtime.handle().clone(), service.clone());
+    let mut web = if start_in_tray {
+        None
+    } else {
+        rendering.store(true, Ordering::Relaxed);
+        Some(build_view(
+            &window,
+            &root,
+            &proxy,
+            hidden,
+            theme.background(),
+            player.clone(),
+        )?)
+    };
+    let mut awake = rill::power::Awake::default();
+    let mut prevent_sleep = settings.keep_awake;
+    let mut reduced = false;
+    let mut ready = false;
+    let mut initialized = false;
+    let mut state = Value::Null;
+    let mut pending: Vec<_> = link.into_iter().collect();
+    let mut pending_transfer = None;
+    let mut quitting = false;
+    let mut checking_close = false;
+    if !hidden && !start_in_tray {
+        window.set_visible(true);
+    }
+    events.run(move |event, _, flow| {
+        *flow = ControlFlow::Wait;
+        if !quitting && web.is_none()
+            && matches!(&event, Event::UserEvent(Ui::Tray(tray::Action::Show(_)) | Ui::New(_))) {
+            match build_view(&window, &root, &proxy, hidden, theme.background(), player.clone()) {
+                Ok(view) => {
+                    web = Some(view);
+                    rendering.store(true, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    show_error(&error);
+                    return;
+                }
+            }
+        }
+        let view = web.as_ref().map(|pair| &pair.0);
+        let mut close = false;
+        let mut quit = false;
+        let mut new_theme = None;
+        match event {
+            // With a WebView, matchMedia handles this, including unsaved previews.
+            Event::WindowEvent {
+                event: WindowEvent::ThemeChanged(mode),
+                ..
+            } if view.is_none() && settings.theme == "system" => {
+                new_theme = settings.theme_colors(mode == Theme::Light);
+            }
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => close = true,
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_) | WindowEvent::Focused(true),
+                ..
+            } if ready => {
+                send(view, "maximized", json!(window.is_maximized()));
+            }
+            Event::UserEvent(Ui::Tray(action)) => match action {
+                tray::Action::Show(id) if !quitting => {
+                    reveal(&window);
+                    pending_transfer = id;
+                }
+                tray::Action::Show(_) => {},
+                tray::Action::Quit => quit = true,
+                act => {
+                    let app = service.clone();
+                    let action = if act == tray::Action::ResumeAll {
+                        Action::ResumeAll
+                    } else {
+                        Action::PauseAll
+                    };
+                    runtime.spawn(async move {
+                        let _ = app
+                            .call(Command::Action {
+                                action,
+                                ids: vec![],
+                            })
+                            .await;
+                    });
+                }
+            },
+            Event::UserEvent(Ui::New(link)) if !quitting => {
+                if !hidden {
+                    reveal(&window);
+                }
+                if let Some(link) = link {
+                    pending.push(link);
+                } else if ready {
+                    send(view, "show", Value::Null)
+                }
+            }
+            Event::UserEvent(Ui::Torrent(result)) if !quitting => match result {
+                Ok(data) => send(view, "torrent", data),
+                Err(e) => send(view, "notice", json!(e.to_string())),
+            },
+            Event::UserEvent(Ui::Update(mut next)) => {
+                let busy = update_native(&window, tray.as_mut(), &mut next);
+                if let Some(enabled) = next["settings"]["keep_awake"].as_bool() {
+                    prevent_sleep = enabled;
+                }
+                let failed = awake.error().is_some();
+                awake.set(prevent_sleep && busy);
+                if !failed && awake.error().is_some() && ready {
+                    send(view, "notice", json!("Windows could not keep this PC awake. Downloads will continue while it is on."));
+                }
+                if next.get("activity").is_none() && rendering.load(Ordering::Relaxed) {
+                    if ready {
+                        initialized |= next.get("jobs").is_some();
+                        send(view, "state", next);
+                    } else if next.get("jobs").is_some() {
+                        state = next;
+                    }
+                }
+            }
+            Event::UserEvent(Ui::Request(mut request)) if !quitting => {
+                let id = request
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("id"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                match request["cmd"].as_str() {
+                    Some("ready") => {
+                        ready = true;
+                        if !state.is_null() {
+                            initialized = true;
+                            send(view, "state", state.take());
+                        }
+                        send(view, "maximized", json!(window.is_maximized()));
+                    }
+                    Some("window") => match request["action"].as_str() {
+                        Some("theme") => new_theme = preview_colors(&request),
+                        Some("close") => close = true,
+                        Some("quit") => quit = true,
+                        Some("minimize") => window.set_minimized(true),
+                        Some("maximize") => window.set_maximized(!window.is_maximized()),
+                        Some("drag") => {
+                            let _ = window.drag_window();
+                        }
+                        Some("resize") => {
+                            if !window.is_maximized()
+                                && let Some(d) = request["edge"].as_str().and_then(resize)
+                            {
+                                let _ = window.drag_resize_window(d);
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {
+                        let app = service.clone();
+                        let cb = proxy.clone();
+                        let hwnd = window.hwnd();
+                        runtime.spawn(async move {
+                            let reply = handle(app, request, hwnd).await;
+                            let _ = cb.send_event(Ui::Reply(id, reply));
+                        });
+                    }
+                }
+            }
+            Event::UserEvent(Ui::Reply(id, result)) => report(view, result, id),
+            Event::UserEvent(Ui::CloseDecision(keep_running)) => {
+                checking_close = false;
+                if keep_running {
+                    window.set_visible(false);
+                } else {
+                    quit = true;
+                }
+            }
+            Event::UserEvent(Ui::Exit(result)) => {
+                if let Err(e) = result {
+                    show_error(&e);
+                }
+                awake.set(false);
+                drop(web.take());
+                drop(tray.take());
+                *flow = ControlFlow::Exit;
+                return;
+            }
+            _ => {}
+        }
+        if let Some(next) = new_theme {
+            if (theme.accent, theme.ink) != (next.accent, next.ink)
+                && window_icon(&window, next).is_ok()
+                && let Some(tray) = tray.as_mut()
+            {
+                tray.set_theme(next);
+                if ready && theme.accent != next.accent {
+                    send(view, "badges", json!(tray.colors()));
+                }
+            }
+            theme = next;
+        }
+        if ready && initialized && !pending.is_empty() {
+            for link in pending.drain(..) {
+                if let Some(path) = link.strip_prefix("torrent-file:") {
+                    let path = PathBuf::from(path);
+                    let cb = proxy.clone();
+                    runtime.spawn_blocking(move || {
+                        let _ = cb.send_event(Ui::Torrent(rill::torrent::preview(&path)));
+                    });
+                } else {
+                    send(view, "prefill", json!(link));
+                }
+            }
+        }
+        if ready && initialized && let Some(id) = pending_transfer.take() {
+            send(view, "locate", json!(id));
+        }
+        if !hidden && let Some(view) = view {
+            let inactive = !window.is_visible() || window.is_minimized();
+            if inactive != reduced {
+                reduced = inactive;
+                rendering.store(!inactive, Ordering::Relaxed);
+                let _ = view.set_visible(!inactive);
+                let level = if inactive { MemoryUsageLevel::Low } else { MemoryUsageLevel::Normal };
+                let _ = view.set_memory_usage_level(level);
+                if !inactive && ready {
+                    // A fast minimize/restore can happen between two polls.
+                    // Refresh even if the monitor missed the hidden interval.
+                    send(Some(view), "refresh", Value::Null);
+                }
+            }
+        }
+        if close && tray.is_some() && !quitting {
+            if !checking_close {
+                checking_close = true;
+                let app = service.clone();
+                let cb = proxy.clone();
+                runtime.spawn(async move {
+                    let keep =
+                        matches!(app.call(Command::KeepRunning).await, Ok(Value::Bool(true)));
+                    let _ = cb.send_event(Ui::CloseDecision(keep));
+                });
+            }
+        } else if (quit || close) && !quitting {
+            quitting = true;
+            owner.begin_shutdown();
+            window.set_visible(false);
+            let cb = proxy.clone();
+            let app = service.clone();
+            runtime.spawn(async move {
+                let result = app.call(Command::Shutdown).await;
+                let _ = cb.send_event(Ui::Exit(result));
+            });
+        }
+    })
+}
+pub fn show_error(error: &anyhow::Error) {
+    let detail = format!("{error:#}");
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("RILL_DATA_DIR") {
+        let _ = fs::write(PathBuf::from(path).join("startup-error.txt"), &detail);
+    }
+    if cfg!(debug_assertions) && std::env::var_os("RILL_TEST_BACKGROUND").is_some() {
+        return;
+    }
+    rfd::MessageDialog::new()
+        .set_title("Rill")
+        .set_level(rfd::MessageLevel::Error)
+        .set_description(detail)
+        .show();
+}

@@ -1,0 +1,145 @@
+:where(:root) {
+  color-scheme: dark;
+  --bg: #090d15; --side: #0c121d; --elev: #141c2a; --field: #090e17;
+  --border: #1f2a3c; --strong: #35445d; --text: #eff5fd; --sub: #b0bed2; --muted: #8696ae;
+  --accent: #62dcff; --focus: #7ae4ff; --button: #4bd6ff; --button-hover: #86e7ff; --button-text: #04141e;
+  --tint: #43c8ff21; --tint-hover: #43c8ff36; --ring: #62b4ff21;
+}
+:root {
+  --display: Bahnschrift, "Segoe UI Variable Display", "Segoe UI", sans-serif;
+  font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font-synthesis: none;
+  background: var(--bg);
+  color: var(--text);
+}
+
+* { box-sizing: border-box; scrollbar-color: var(--strong) transparent; scrollbar-width: thin; }
+::selection { color: var(--button-text); background: var(--button); }
+
+body {
+  max-width: 36rem;
+  margin: auto;
+}
+main { padding: 16px 20px; }
+
+header, .actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+header {
+  padding: 14px 20px;
+  background:
+    radial-gradient(circle at 37px 31px, transparent 20px, var(--side) 178px),
+    repeating-radial-gradient(circle at 37px 31px, transparent 0 16px, var(--ring) 17px, transparent 18px),
+    var(--side);
+  border-bottom: 1px solid var(--border);
+}
+
+strong {
+  font: 600 26px/1 var(--display);
+  letter-spacing: -.2px;
+  padding-top: 3px;
+}
+
+h1 {
+  margin: 0;
+  font: 600 21px/1.3 var(--display);
+  letter-spacing: -.1px;
+}
+
+p {
+  margin: 5px 0 0;
+  color: var(--sub);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+#detail {
+  max-height: 4.35em;
+  overflow: auto;
+}
+
+textarea {
+  display: block;
+  width: 100%;
+  margin: 13px 0;
+  padding: 9px 11px;
+  resize: none;
+  border: 1px solid var(--strong);
+  border-radius: 6px;
+  background: var(--field);
+  color: var(--text);
+  font: 13px/1.45 Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+textarea:hover { border-color: var(--muted); }
+textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--tint-hover); outline: none; }
+
+button {
+  padding: 0 15px;
+  border: 1px solid var(--strong);
+  border-radius: 7px;
+  background: var(--elev);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#copy:hover { border-color: var(--accent); box-shadow: 0 0 0 3px var(--tint); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+#close {
+  margin-left: auto;
+  background: transparent;
+  border: 0;
+  padding: 4px 0 4px 8px;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+#close:hover { color: var(--text); }
+
+kbd {
+  margin-left: 4px;
+  padding: 1px 5px;
+  border: 1px solid var(--strong);
+  border-radius: 5px;
+  font: inherit;
+  font-size: 11px;
+}
+
+.actions { flex-wrap: wrap; }
+.actions button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex: 1 0 auto;
+  height: 36px;
+}
+.actions svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+#open { flex-grow: 1.5; background: var(--button); border-color: transparent; color: var(--button-text); }
+#open:hover { background: var(--button-hover); box-shadow: 0 0 0 4px var(--tint-hover); }
+#open:active { background: var(--button); box-shadow: 0 0 0 2px var(--tint-hover); }
+#status { margin-top: 12px; color: var(--muted); }
+@media (prefers-reduced-motion: no-preference) {
+  button, textarea { transition: background-color .14s, border-color .14s, box-shadow .18s; }
+}
+@media (forced-colors: active) {
+  textarea:focus { outline: 2px solid Highlight; }
+  #open { border-color: ButtonText; }
+}

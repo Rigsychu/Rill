@@ -1,0 +1,280 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const test = require("node:test");
+const { createContext, runInContext, runInNewContext } = require("node:vm");
+
+const asset = (name) => readFileSync(join(__dirname, "../extension", name), "utf8");
+const id = "rill-test";
+const base = "chrome-extension://" + id + "/";
+const hash = "0123456789abcdefABCD".repeat(2);
+const prefix = "magnet:?xt=urn:btih:";
+const v2 = "xt=urn:btmh:1220" + "1".repeat(64);
+const magnet = prefix + hash + "&dn=Test+file&tr=https%3A%2F%2Ftracker.example%2Fprivate%3Fa%3Db%252B" +
+  "&tr=udp%3A%2F%2Fother.example%3A1234";
+const regular = { incognito: false };
+const link = (linkUrl) => ({ menuItemId: "link", linkUrl });
+const add = (url) => ({ host: "com.rill.downloads", message: { action: "add", url } });
+
+// Load the worker and its real imports. All browser I/O, clocks and native replies are local stubs.
+function worker(native = () => ({ ok: true })) {
+  const menus = {}, sent = [], windows = [], timers = new Set(), logs = [];
+  function event() {
+    const listeners = [];
+    return {
+      addListener(fn) { listeners.push(fn); },
+      emit(...args) { return Promise.all(listeners.map((fn) => fn(...args))); },
+    };
+  }
+  const chrome = {
+    extension: { inIncognitoContext: false },
+    runtime: {
+      id, getURL: (name) => base + name, getManifest: () => JSON.parse(asset("manifest.json")),
+      onMessage: event(), onInstalled: event(), onStartup: event(),
+      sendNativeMessage(host, message) {
+        sent.push(structuredClone({ host, message }));
+        return native();
+      },
+    },
+    contextMenus: {
+      onClicked: event(), removeAll(done) { done(); }, update() {},
+      create(item, done) { menus[item.id] = structuredClone(item); done?.(); },
+    },
+    windows: { async create(options) { windows.push(structuredClone(options)); } },
+    storage: {
+      local: { async get() { return {}; }, async set() {} },
+      session: { async get() { return {}; } }, onChanged: event(),
+    },
+    downloads: { onCreated: event(), onChanged: event() },
+    permissions: { onAdded: event(), onRemoved: event() },
+    scripting: { async getRegisteredContentScripts() { return []; } },
+  };
+  const ctx = createContext({
+    chrome, URL, TextEncoder, crypto: { randomUUID: () => "ticket-" + windows.length },
+    console: { warn(...args) { logs.push(args); } },
+    importScripts(...names) {
+      for (const filename of names) runInContext(asset(filename), ctx, { filename });
+    },
+    setTimeout(fn, ms) { const timer = { fn, ms }; timers.add(timer); return timer; },
+    clearTimeout(timer) { timers.delete(timer); },
+  });
+  runInContext(asset("worker.js"), ctx, { filename: "worker.js" });
+  async function request(message, sender) {
+    let result;
+    await chrome.runtime.onMessage.emit(message, sender, (value) => { result = structuredClone(value); });
+    return result;
+  }
+  return {
+    chrome, menus, sent, windows, timers, logs, request, click: chrome.contextMenus.onClicked.emit,
+    read(index = 0) {
+      const { url } = windows[index];
+      return request({ ticket: new URL(url).hash.slice(1) }, { id, url });
+    },
+    expire(ms) {
+      const timer = [...timers].find((entry) => entry.ms === ms);
+      assert.ok(timer);
+      timers.delete(timer);
+      timer.fn();
+    },
+  };
+}
+
+async function handoff(data) {
+  const elements = {}, opened = [], copied = [];
+  for (const [, tag, name] of asset("handoff.html").matchAll(/(<[^>]*\bid="([^"]+)"[^>]*>)/g)) {
+    elements[name] = {
+      value: "", hidden: /\bhidden\b/.test(tag),
+      addEventListener(event, listener) { this[event] = listener; },
+    };
+  }
+  await runInNewContext(asset("handoff.js"), {
+    chrome: { runtime: { async sendMessage() { return data; } } },
+    location: { hash: "#ticket", assign(url) { opened.push(url); } },
+    navigator: { clipboard: { async writeText(url) { copied.push(url); } } },
+    document: { getElementById: (name) => elements[name], addEventListener() {} },
+  });
+  return { ...elements, opened, copied };
+}
+
+test("only link targets lose the HTTP(S) filter, without adding a menu or automatic handoff", async () => {
+  const w = worker();
+  await w.chrome.runtime.onInstalled.emit();
+  assert.deepEqual(Object.keys(w.menus).sort(), ["audio", "image", "keep-next", "link", "page", "video"]);
+  assert.deepEqual(w.menus.link, { id: "link", title: "Download link with Rill", contexts: ["link"] });
+  for (const type of ["image", "audio", "video"]) {
+    assert.deepEqual(w.menus[type].targetUrlPatterns, ["http://*/*", "https://*/*"]);
+  }
+  assert.ok(w.menus.page.documentUrlPatterns.includes("*://www.youtube.com/watch*"));
+  const item = { id: 1, state: "in_progress", paused: false, danger: "safe", incognito: false, url: magnet };
+  await w.chrome.downloads.onCreated.emit(item);
+  const sender = { id, url: "https://example.org/", frameId: 0, tab: regular };
+  for (const type of ["rill-file", "rill-media"]) {
+    const result = await w.request({ type, action: "add", kind: "image", url: magnet }, sender);
+    assert.equal(result.ok, false);
+  }
+  assert.deepEqual(w.sent, []);
+  assert.deepEqual(w.windows, []);
+});
+
+test("v1 magnets use exactly one native Add, preserving encoded fields and multiple trackers", async () => {
+  const w = worker();
+  const links = [
+    magnet, prefix + "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+    "MAGNET:?dn=Example%20name&xt=URN%3Abtih%3A" + hash,
+    prefix + "abcdefghijklmnopqrstuvwxyz234567",
+    "magnet:?" + v2 + "&xt=urn:btih:" + hash + "&tr=http://tracker.example/announce",
+  ];
+  for (const url of links) await w.click(link(url), regular);
+  assert.deepEqual(w.sent, links.map(add));
+  assert.deepEqual(w.windows, []);
+  assert.equal(w.timers.size, 0);
+});
+
+test("only a link click with a known non-incognito tab can add a magnet", async () => {
+  const w = worker();
+  for (const tab of [undefined, null, {}, { incognito: true }, { incognito: 0 }]) {
+    await w.click(link(magnet), tab);
+  }
+  w.chrome.extension.inIncognitoContext = true;
+  await w.click(link(magnet), regular);
+  w.chrome.extension.inIncognitoContext = false;
+  for (const menuItemId of ["image", "video", "audio", "page", "unrelated"]) {
+    await w.click({ menuItemId, mediaType: menuItemId, srcUrl: magnet, linkUrl: magnet, pageUrl: magnet }, regular);
+  }
+  await w.click({ menuItemId: "link", srcUrl: magnet }, regular);
+  assert.deepEqual(w.sent, []);
+  assert.deepEqual(w.windows, []);
+});
+
+test("unsupported links, malformed topics, ambiguous hashes and control characters stay private", async () => {
+  const w = worker();
+  const invalid = [
+    "mailto:someone@example.org", "javascript:void(0)", "file:///a", "data:,text",
+    "magnet://?xt=urn:btih:" + hash, "magnet:foo?xt=urn:btih:" + hash, " " + magnet,
+    "magnet:?dn=xt=urn:btih:" + hash, "magnet:?" + v2,
+    prefix + hash.slice(1), prefix + hash + "0", prefix + "g".repeat(40),
+    prefix + "a".repeat(31) + "1", prefix + "a".repeat(33),
+    magnet + "&xt=urn:btih:" + hash, magnet + "&XT=wrong", magnet + "&unknown",
+    magnet + "&xt=urn:btih:" + "0".repeat(40),
+    magnet + "#fragment", magnet + "&dn=two words", magnet + "&dn=\\", magnet + "&dn=%fe",
+    magnet + "&dn=%", magnet + "&tr=%0g", magnet + "&tr=%0A", magnet + "&tr=%c2%85",
+    magnet + "&dn=\n", magnet + "\u007f", magnet + "&dn=\u009f", magnet + "&a%00b=value",
+    "https://user@example.org/", "https://@example.org/", "https:///example.org/",
+    "http://bad host/", "https://example.org\\other/", "http://host:99999/", "http://exa\nmple.com/",
+  ];
+  for (const url of invalid) {
+    await w.click(link(url), regular);
+    assert.deepEqual(await w.read(w.windows.length - 1), { notice: "unsupported" });
+  }
+  assert.deepEqual(w.sent, []);
+  assert.deepEqual(w.logs, []);
+  assert.equal(w.windows.length, invalid.length);
+  const popup = await handoff({ notice: "unsupported" });
+  assert.match(popup.detail.textContent, /BitTorrent v1/);
+  assert.equal(popup.options.hidden, true);
+});
+
+test("unsafe tracker addresses are rejected without forwarding or displaying them", async () => {
+  const w = worker();
+  for (const tracker of [
+    "file:///local", "http:///missing", "http://@tracker.example/", "https://user:pass@tracker.example/",
+    "https://tracker.example\\path", "https://tracker.example/#fragment", "https://bad host/",
+    "udp://tracker.example", "udp://tracker.example:0", "udp://tracker.example:99999",
+    "https://tracker.example/" + "a".repeat(4096),
+  ]) {
+    await w.click(link(prefix + hash + "&tr=" + encodeURIComponent(tracker)), regular);
+    assert.deepEqual(await w.read(w.windows.length - 1), { notice: "unsupported" });
+  }
+  assert.deepEqual(w.sent, []);
+  assert.deepEqual(w.logs, []);
+});
+
+test("the 16 KiB boundary counts UTF-8 bytes", async () => {
+  const w = worker();
+  const begin = prefix + hash + "&dn=";
+  const full = begin + "a".repeat(16 * 1024 - begin.length - 2) + "é";
+  assert.equal(Buffer.byteLength(full), 16 * 1024);
+  await w.click(link(full), regular);
+  await w.click(link(full + "x"), regular);
+  await w.click(link(begin + "a".repeat(16 * 1024)), regular);
+  assert.deepEqual(w.sent, [add(full)]);
+  assert.equal(w.windows.length, 2);
+});
+
+test("native rejection, missing host and timeout never retry or expose a magnet or host error", async () => {
+  for (const stage of ["rejected", "missing", "disconnected", "timeout"]) {
+    const w = worker(() => {
+      if (stage === "timeout") return new Promise(() => {});
+      if (stage === "missing") throw new Error(magnet);
+      if (stage === "disconnected") return Promise.reject(new Error(magnet));
+      return { ok: false, error: "Private tracker " + magnet };
+    });
+    const task = w.click(link(magnet), regular);
+    if (stage === "timeout") w.expire(15_000);
+    await task;
+    assert.deepEqual(w.sent, [add(magnet)]);
+    assert.deepEqual(w.logs, []);
+    assert.equal(w.windows.length, 1);
+    assert.equal(w.windows[0].url, base + "handoff.html#ticket-0");
+    const data = await w.read();
+    assert.deepEqual(data, { notice: "magnet" });
+    assert.equal(await w.read(), null);
+    const popup = await handoff(data);
+    assert.match(popup.detail.textContent, /Add window/);
+    assert.equal(popup.address.value, "");
+    assert.equal(popup.options.hidden, true);
+    assert.equal(popup.open.click, undefined);
+    assert.equal(popup.copy.click, undefined);
+    assert.deepEqual(popup.opened, []);
+    assert.deepEqual(popup.copied, []);
+  }
+  const stale = await handoff({ url: magnet, error: magnet });
+  assert.equal(stale.options.hidden, true);
+  assert.equal(stale.open.click, undefined);
+});
+
+test("failure to open the popup drops the ticket and logs only a generic message", async () => {
+  const w = worker(() => ({ ok: false, error: magnet }));
+  w.chrome.windows.create = async () => { throw new Error(magnet); };
+  await w.click(link(magnet), regular);
+  assert.deepEqual(w.logs, [["Rill could not open the link preview."]]);
+  assert.deepEqual(w.sent, [add(magnet)]);
+  assert.equal(await w.request({ ticket: "ticket-0" }, { id, url: base + "handoff.html" }), null);
+});
+
+test("linked media, signed links and supported page commands still select their own web address", async () => {
+  const w = worker();
+  const web = "https://cdn.example.org/video?sig=a%2Bb+c&part=1&part=2";
+  const pageUrl = "https://x.com/user/status/123";
+  const image = { ...link(magnet), mediaType: "image", srcUrl: web };
+  await w.click(image, regular);
+  await w.click({ ...image, menuItemId: "image" }, regular);
+  await w.click(link(web), { incognito: true });
+  for (const type of ["audio", "video"]) {
+    await w.click({ menuItemId: type, mediaType: type, srcUrl: web, linkUrl: magnet }, regular);
+  }
+  await w.click({ menuItemId: "page", pageUrl }, regular);
+  await w.click({ menuItemId: "page", pageUrl: web }, regular);
+  await w.click({ menuItemId: "page", pageUrl: "https://x.com:8443/user/status/123" }, regular);
+  assert.deepEqual(w.sent, [magnet, web, web, web, web, pageUrl].map(add));
+  assert.deepEqual(w.windows, []);
+});
+
+test("the one-time web fallback still offers the original address for Open Rill and Copy link", async () => {
+  const w = worker(() => ({ ok: false, error: "  Try again  " }));
+  const url = "http://cdn.example.org/?sig=a%2Bb+c&part=1&part=2";
+  await w.click(link(url), regular);
+  const wrongSender = { id, url: base + "popup.html" };
+  assert.equal(await w.request({ ticket: "ticket-0" }, wrongSender), undefined);
+  const popup = await handoff(await w.read());
+  assert.equal(popup.address.value, url);
+  assert.equal(popup.detail.textContent, "Try again");
+  assert.equal(popup.options.hidden, false);
+  popup.open.click();
+  await popup.copy.click();
+  assert.deepEqual(popup.opened, ["rill://add?url=" + encodeURIComponent(url)]);
+  assert.deepEqual(popup.copied, [url]);
+  assert.equal(await w.read(), null);
+});

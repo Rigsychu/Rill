@@ -1,0 +1,50 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "102",
+  "name": "Rill",
+  "version": "0.4.2",
+  "description": "Send links and media to Rill for Windows, or let Rill handle browser downloads.",
+  "permissions": [
+    "nativeMessaging",
+    "downloads",
+    "storage",
+    "scripting",
+    "contextMenus",
+    "activeTab"
+  ],
+  "optional_host_permissions": [
+    "https://www.youtube.com/*",
+    "https://m.youtube.com/*",
+    "https://youtube.com/*",
+    "https://x.com/*",
+    "https://twitter.com/*",
+    "https://www.x.com/*",
+    "https://www.twitter.com/*",
+    "https://*/*",
+    "http://*/*"
+  ],
+  "action": {
+    "default_title": "Rill",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icon16.png",
+      "32": "icon32.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "incognito": "split",
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2bfjJ4cC9uRKSqTibwkBfQZ6mNr9g9QvcZjzJNT5GY9N395XW7Jc8ezzBzv2RBbWTGyzVR9DZ4XBk1IAy3QBL/7TWKDVfvm6UTl2Nw/T/ruTxoQS7RbuC0iVVZ+NwhlNihFCJUf03GWytl6/H7aG3BXkp7+m2XpL06hek8931RT1hL9LzdzNvp42QnFKxQcxOSDxeP9PA0Ag9LDVTEbnNM5VTpimrtMemr9vg1qTPiXezFrd4NJGQGJ4xxoVTEsT0m1n89joAoSz3Srnuo5aTw6Ygd4eYZOagJe9o0Onp94dnqKxSd8YN76kQEOZFZ4TzoGT/MpoO/E9wOmLZb/KNQIDAQAB",
+  "icons": {
+    "16": "icon16.png",
+    "32": "icon32.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  }
+}
