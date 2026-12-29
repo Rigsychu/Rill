@@ -199,7 +199,7 @@ class RecoveryTests(queue.QueueTests):
         refused = [r for r in self.requests(expired) if r["if_range"]]
         self.assertTrue(refused and all(r["status"] == 403 for r in refused))
         # Every lane on the expired URL failed. Prove two overlap on the refreshed URL.
-        with self.hold_responses(len(refused) + 2, segments=True) as ready:
+        with self.origin.hold_responses(len(refused) + 2, segments=True) as ready:
             self.assertTrue(ready.wait(5), self.requests(refreshed))
             self.assertGreaterEqual(self.wait_job(job, "downloading")["connections"], 2)
         finished = self.completed(job, queue.MULTIPART)
@@ -234,14 +234,14 @@ class RecoveryTests(queue.QueueTests):
         self.origin.before_request = limit_connections
         self.configure(retries=1, connections=4)
         # Hold all four requests in flight to make the initial overload deterministic.
-        with self.hold_responses(4, segments=True) as ready:
+        with self.origin.hold_responses(4, segments=True) as ready:
             job, = self.add(f"/file/limited.bin?size={queue.MULTIPART}")
             self.assertTrue(ready.wait(5), self.origin.requests)
         self.wait_job(job, "retrying")
         saved, remaining = self.remaining(job)
         self.assertGreaterEqual(saved, 512 * 1024)
         self.assertEqual(len(remaining), 3)
-        with self.hold_responses(5, segments=True) as ready:
+        with self.origin.hold_responses(5, segments=True) as ready:
             self.assertTrue(ready.wait(5), self.origin.requests)
             self.assertEqual(self.wait_job(job, "downloading")["connections"], 1)
         self.completed(job, queue.MULTIPART)
@@ -356,7 +356,7 @@ class RecoveryTests(queue.QueueTests):
         self.origin.before_request = partial
         self.configure(connections=4, retries=1)
         try:
-            with self.hold_responses(4, segments=True) as ready:
+            with self.origin.hold_responses(4, segments=True) as ready:
                 job, = self.add(f"/file/outage.bin?size={len(data)}")
                 self.assertTrue(ready.wait(5), self.origin.requests)
             active = self.wait_job(job, "downloading", min_done=512 * 1024)
@@ -376,7 +376,7 @@ class RecoveryTests(queue.QueueTests):
         # Only the test server is offline. Reopen the identical loopback URL.
         with queue.fixture(port) as restored:
             self.origin = restored
-            with self.hold_responses(2, segments=True) as ready:
+            with self.origin.hold_responses(2, segments=True) as ready:
                 self.assertTrue(ready.wait(8), (restored.requests, self.call("target", id=job)))
                 resumed = self.wait_job(job, "downloading")
                 self.assertEqual(resumed["done"], saved)

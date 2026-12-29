@@ -1,6 +1,6 @@
 # Rill for the Chrome Web Store
 
-This kit is for **Rill 0.5.0** and the existing [developer dashboard](https://chrome.google.com/webstore/devconsole/) draft **hkmdkkbndcjdfagcnmechfimenicgmcj**. The Windows bridge is already paired with this ID in `assets/store-extension-id.txt`. Keep this item for updates.
+This kit is for **Rill 0.6.0** and the existing [developer dashboard](https://chrome.google.com/webstore/devconsole/) draft **hkmdkkbndcjdfagcnmechfimenicgmcj**. The Windows bridge is already paired with this ID in `assets/store-extension-id.txt`. Keep this item for updates.
 
 ## Update the paired draft
 
@@ -18,6 +18,8 @@ Send files, images and X posts to Rill for Windows. Check progress, pause, resum
 Rill connects Chrome to the Rill desktop download manager. You need the matching Windows x64 app with browser integration enabled. Install it from [Rill releases](https://github.com/Rigsychu/Rill/releases).
 
 - Paste a direct HTTP or HTTPS link or right-click a link, image, video or audio file. Review magnet links in Rill before starting.
+- Highlight links, then choose **Send selected links to Rill**. Review names and sizes, keep selected file types or skip possible duplicates before starting.
+- Optionally enable **Remember source pages** to return to the original website if a download link expires. This setting starts off.
 - **Take over downloads** starts on. Chrome pauses eligible transfers and sends the original and final URLs, file name and known size to the Windows app. After confirmation Chrome cancels its copy. If confirmation fails, Rill tries to resume it in Chrome. Turn this off, set a minimum size or keep the next download in Chrome.
 - See overall progress and speed. Open **Downloads** to view up to 24 eligible unfinished desktop jobs, including file names, and pause, resume or retry individual downloads.
 - Optionally allow page buttons for **X and Twitter** or use **All websites** for direct public images and videos on eligible pages. Supported public X posts require the desktop media tools for quality choices, audio or GIF output.
@@ -31,11 +33,11 @@ Use only material you have permission to save. This Store extension excludes You
 | Permission | Why Rill uses it |
 | --- | --- |
 | `nativeMessaging` | Send selected links and eligible downloads to the local Windows host, check receipts, connection, theme and progress, request queue details and actions or open Rill. |
-| `downloads` | Check new downloads for eligibility, pause for handoff, cancel Chrome’s copy on confirmation and request resume on failure. |
+| `downloads` | Check eligibility, pause for handoff, cancel Chrome’s copy on confirmation and request resume on failure. Send the referring origin and path only for opted-in, eligible captures. |
 | `storage` | Save preferences and theme locally. Keep the one-file exception and pending permission choices in session storage. |
-| `scripting` | Register and remove packaged page controls on approved sites. |
-| `contextMenus` | Offer right-click actions on links and media and the one-file exception on the toolbar icon. |
-| `activeTab` | Read the current address and title when the user opens the popup to identify supported media. |
+| `scripting` | Register packaged buttons on approved sites and read selected download links on an explicit context-menu action. |
+| `contextMenus` | Offer commands for selections, links and media and the one-file exception on the toolbar icon. |
+| `activeTab` | Read the current address and title when the popup opens. Read links in the selected text or page region when the user chooses to send them. |
 | Optional site access | The named HTTPS scopes cover `x.com` and `twitter.com` with and without `www`. Optional `http://*/*` and `https://*/*` support direct image and video controls on other eligible sites. |
 
 Review [Chrome’s privacy fields](https://developer.chrome.com/docs/webstore/cws-dashboard-privacy) and [user data FAQ](https://developer.chrome.com/docs/webstore/program-policies/user-data-faq) against the exact package. Account for **Web history** (URLs and titles), **Website content** (selected links, media and file names) and **User activity** (page interactions, download states and queue commands). Describe local processing, automatic handoff, data sent to the Windows host and subsequent requests to sites or peers. Review any other applicable categories and certifications with the publisher. Addresses may contain private query values. Local processing alone does not justify a blanket claim of no data use.
@@ -52,3 +54,5 @@ The separate Windows app and its bundled unpacked extension (`joglebllcdmmpbppaf
 4. Start a fresh browser download of a large public test file. Check the confirmed handoff, then right-click the toolbar icon and select **Keep next download in Chrome** for a second file. Turn off **Take over downloads** to leave subsequent downloads in Chrome.
 5. Try **Download buttons** with **X and Twitter** on a public post you have permission to use. With the optional tools, try **Check qualities**. Grant **All websites** to test a direct image on a permitted page. Turn the buttons off and check that access is removed. YouTube handoffs and buttons remain excluded in both scopes.
 6. Right-click a test magnet link and choose **Download link with Rill**. Cancel the desktop dialog before choosing files or starting if you want to avoid contacting the swarm.
+7. In a regular window, highlight several file links and choose **Send selected links to Rill**. The desktop review opens first. Try the PDF filter, **Check files** and **Cancel**. No file should have been added.
+8. Confirm **Remember source pages** starts off. Enable it for a test download with a referring page. On a paused, resumable partial transfer, choose **Get a fresh link** and check the saved site. Remove the test transfer and turn the setting back off.

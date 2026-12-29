@@ -182,6 +182,31 @@ test("Store menu and all-sites buttons check both the sender and the requested U
     [["add", direct], ["add", magnet], ["add", x], ["media", x], ["asset", clip]]);
 });
 
+test("Store bulk selection excludes blocked senders before injection and blocked destinations before review", async () => {
+  const w = await worker(store);
+  const click = info => w.chrome.contextMenus.onClicked.emit(
+    { menuItemId: "selection", pageUrl: direct, ...info }, { id: 42, url: direct, incognito: false });
+  const notices = [];
+  w.ctx.setTimeout = (fn, ms) => setTimeout(fn, ms).unref();
+  w.chrome.windows = { async create(options) { notices.push(options.url); } };
+  let injections = 0;
+  w.chrome.scripting.executeScript = async () => {
+    injections++;
+    return [{ frameId: 0, result: { urls: [direct, ...blocked, x] } }];
+  };
+  await click({ pageUrl: youtube });
+  await click({ frameUrl: cdn });
+  assert.equal(injections, 0);
+  assert.equal(notices.length, 2);
+  assert.deepEqual(w.sent, []);
+  await click({});
+  assert.equal(injections, 1);
+  assert.deepEqual(w.sent, [{ action: "review_links", urls: [direct, x], unsupported: blocked.length }]);
+  await click({ editable: true, selectionText: blocked.join("\n") });
+  assert.equal(notices.length, 3);
+  assert.equal(w.sent.length, 1);
+});
+
 test("the unpacked extension retains its existing media routes and page menu", async () => {
   const p = await popup(local, youtube);
   assert.ok(!p.nodes.switch.hidden && !p.nodes.media.hidden);

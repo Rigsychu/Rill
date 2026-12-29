@@ -16,7 +16,7 @@ const all = ["https://*/*", "http://*/*"];
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const command = { type: "rill-pages" };
 
-async function popup({ enabled = false, scope = "sites", incognito = false, url = "https://x.com/home", bridge } = {}) {
+async function popup({ enabled = false, scope = "sites", incognito = false, url = "https://x.com/home", bridge, prefs = {} } = {}) {
   const elements = {};
   const document = {
     body: {}, getElementById: id => elements[id], addEventListener(name, listener) { this[name] = listener; },
@@ -32,6 +32,7 @@ async function popup({ enabled = false, scope = "sites", incognito = false, url 
     };
   }
   for (const [, tag, id] of html.matchAll(/(<[^>]*\bid="([^"]+)"[^>]*>)/g)) elements[id] = element(tag);
+  for (const [, id, text] of html.matchAll(/<small id="([^"]+)"[^>]*>([^<]*)<\/small>/g)) elements[id].textContent = text;
   const rows = [], timers = new Map();
   elements["queue-list"].append = row => rows.push(row);
   elements["queue-row"].content = { firstElementChild: { cloneNode() {
@@ -62,7 +63,10 @@ async function popup({ enabled = false, scope = "sites", incognito = false, url 
       },
     },
     storage: {
-      local: { async get() { return {}; } },
+      local: {
+        async get(keys) { return Object.fromEntries(keys.filter(k => Object.hasOwn(prefs, k)).map(k => [k, prefs[k]])); },
+        async set(data) { Object.assign(prefs, data); },
+      },
       session: {
         async set(data) { Object.assign(session, data); },
         async remove(keys) { for (const key of keys) delete session[key]; },
@@ -75,12 +79,13 @@ async function popup({ enabled = false, scope = "sites", incognito = false, url 
     tabs: { async query() { return [active]; } },
     scripting: { async executeScript(data) { injections.push(structuredClone(data)); } },
   };
-  function change(control, value) {
+  function change(control, value, isTrusted = true) {
     assert.equal(control.disabled, false);
     control.focus();
-    if (control !== toggle) return control.click({ currentTarget: control });
-    toggle.checked = value;
-    return toggle.change({ currentTarget: toggle });
+    if (control === named || control === broad) return control.click({ currentTarget: control, isTrusted });
+    if (control === elements["capture-size"]) control.value = value;
+    else control.checked = value;
+    return control.change({ currentTarget: control, isTrusted });
   }
   runInNewContext(code, {
     chrome, document, URL, crypto, setTimeout, clearTimeout, Option: function () {},
@@ -102,6 +107,93 @@ const click = async (button, isTrusted = true) => {
   button.click({ isTrusted, currentTarget: button });
   await turn();
 };
+
+const sourceBridge = () => ({ ok: true, source_pages: true });
+
+test("Remember source pages is a separate, explicit local opt-in for future captures only", async () => {
+  assert.match(html, /Take over downloads[\s\S]*?id="rememberSourcePages"[^>]*aria-describedby="source-pages-hint"[^>]*>\s*Remember source pages/);
+  assert.doesNotMatch(html, /id="rememberSourcePages"[^>]*\bchecked\b/);
+  assert.match(html, /id="source-pages-hint">Future downloads only[^<]*locally[^<]*completion or removal/);
+  const prefs = {};
+  const p = await popup({ bridge: sourceBridge, prefs });
+  const remember = p.elements.rememberSourcePages;
+  assert.ok(p.elements.capture.checked && !p.elements["source-pages"].hidden);
+  assert.ok(!remember.disabled && !remember.checked);
+  await p.change(remember, true, false);
+  assert.ok(!remember.checked);
+  assert.deepEqual(prefs, {});
+  const saving = p.change(remember, true);
+  assert.ok(remember.disabled && p.elements.capture.disabled && p.elements["capture-size"].disabled);
+  await saving;
+  assert.deepEqual(prefs, { rememberSourcePages: true });
+  assert.equal(p.document.activeElement, remember);
+  assert.deepEqual(p.native, [{ action: "ping" }]);
+  assert.deepEqual(p.messages, [command]);
+  assert.deepEqual(p.requests, []);
+  assert.deepEqual(p.injections, []);
+  assert.deepEqual(p.session, {});
+
+  const reopened = await popup({ bridge: sourceBridge, prefs });
+  assert.ok(reopened.elements.rememberSourcePages.checked);
+  await reopened.change(reopened.elements.capture, false);
+  assert.ok(reopened.elements["source-pages"].hidden && reopened.elements.rememberSourcePages.disabled);
+  await reopened.change(reopened.elements.capture, true);
+  assert.ok(!reopened.elements["source-pages"].hidden && reopened.elements.rememberSourcePages.checked);
+  await reopened.change(reopened.elements.rememberSourcePages, false);
+  // Even a second, older popup may not opt the user in again by changing size.
+  await p.change(p.elements["capture-size"], "10");
+  assert.deepEqual(prefs, { rememberSourcePages: false, capture: true, captureMinMB: 10 });
+});
+
+test("private windows, disabled capture and unsupported hosts cannot enable source pages", async () => {
+  for (const options of [
+    { incognito: true, prefs: { rememberSourcePages: true } }, { prefs: { capture: false } },
+    { bridge: () => ({ ok: true }) }, { bridge: () => ({ ok: true, source_pages: "true" }) },
+    { bridge: () => ({ ok: false, source_pages: true }) },
+  ]) {
+    const p = await popup({ bridge: sourceBridge, ...options });
+    assert.ok(p.elements["source-pages"].hidden && p.elements.rememberSourcePages.disabled);
+    assert.ok(!p.elements.rememberSourcePages.checked);
+    assert.deepEqual(p.requests, []);
+  }
+  const prefs = { rememberSourcePages: true };
+  const offline = await popup({ bridge: () => null, prefs });
+  assert.ok(!offline.elements["source-pages"].hidden && offline.elements.rememberSourcePages.checked);
+  await offline.change(offline.elements.rememberSourcePages, false);
+  assert.deepEqual(prefs, { rememberSourcePages: false });
+  assert.ok(offline.elements["source-pages"].hidden);
+});
+
+test("only a boolean opts in and failed writes restore the last confirmed choice", async () => {
+  for (const value of ["true", 1, false, true]) {
+    const p = await popup({ bridge: sourceBridge, prefs: { rememberSourcePages: value } });
+    const remember = p.elements.rememberSourcePages;
+    assert.equal(remember.checked, value === true);
+    p.chrome.storage.local.set = async () => { throw new Error("storage failed"); };
+    await p.change(remember, !remember.checked);
+    assert.equal(remember.checked, value === true);
+    assert.ok(!remember.disabled && !p.elements.capture.disabled);
+    assert.match(p.error.textContent, /Couldn’t save/);
+  }
+});
+
+test("reconnecting exposes the opt-in without attaching a source page to a pasted link", async () => {
+  const prefs = {};
+  let online = false;
+  const p = await popup({ bridge: () => online ? sourceBridge() : null, prefs });
+  const e = p.elements;
+  assert.ok(e["source-pages"].hidden);
+  online = true;
+  await e.retry.click();
+  assert.ok(!e["source-pages"].hidden && !e.rememberSourcePages.checked);
+  assert.match(e["source-pages-hint"].textContent, /Future downloads only/);
+  await p.change(e.rememberSourcePages, true);
+  e.url.value = "https://example.org/file?signature=exact";
+  e.url.input();
+  await e.download.submit({ preventDefault() {} });
+  assert.deepEqual(p.native, [{ action: "ping" }, { action: "ping" }, { action: "add", url: e.url.value }]);
+  assert.deepEqual(prefs, { rememberSourcePages: true });
+});
 
 async function toolbar(items = [], options = {}) {
   const state = {

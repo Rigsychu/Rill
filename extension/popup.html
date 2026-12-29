@@ -149,6 +149,13 @@
         </span>
         <input id="capture" type="checkbox" role="switch" aria-labelledby="capture-label" checked disabled>
       </div>
+      <div id="source-pages" hidden>
+        <label title="If a link expires, return to the original page to get a fresh one.">
+          <input id="rememberSourcePages" type="checkbox" aria-describedby="source-pages-hint" disabled>
+          Remember source pages
+        </label>
+        <small id="source-pages-hint">Future downloads only. Links are stored locally until completion or removal.</small>
+      </div>
       <label class="setting" title="For public media only. Private windows and media that require sign-in aren’t supported.">
         <span>Download buttons</span>
         <input id="pageButtons" type="checkbox" role="switch" aria-label="Download buttons"

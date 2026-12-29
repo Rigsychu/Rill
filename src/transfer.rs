@@ -5,33 +5,58 @@ use crate::{
     work::{self, Published},
 };
 use anyhow::{Result, ensure};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-/// None is a confirmed pause with all range writers stopped.
-pub async fn run(
+/// A long delay returns the slot to the scheduler. Keep adaptive state and
+/// the original retry budget across that boundary, without a sleeping worker.
+pub(crate) struct Backoff {
+    pub until: u64,
+    attempt: u32,
+    progress_mark: u64,
+    offline_polls: u32,
+    last_refresh: Option<u64>,
+    streams: http::Streams,
+}
+
+pub(crate) enum Outcome {
+    Finished(Published),
+    Paused,
+    Deferred(Box<Backoff>),
+}
+
+pub(crate) struct Control {
+    pub torrents: Option<crate::torrent::Control>,
+    pub offline: watch::Receiver<bool>,
+    pub retry: Option<Box<Backoff>>,
+    pub cancel: CancellationToken,
+}
+
+pub(crate) async fn run(
     pool: http::Pool,
     job: &Job,
     live: &Live,
     settings: Settings,
-    torrents: crate::torrent::Control,
-    cancel: CancellationToken,
-) -> Result<Option<Published>> {
-    if cancel.is_cancelled() {
-        return Ok(None);
+    mut control: Control,
+) -> Result<Outcome> {
+    if control.cancel.is_cancelled() {
+        return Ok(Outcome::Paused);
     }
     work::prepare(job)?;
     if let Some(record) = work::receipt(job) {
-        return Ok(Some(record));
+        return Ok(Outcome::Finished(record));
     }
-    if job.torrent.is_some() {
-        return crate::torrent::download(job, live, torrents, &cancel).await;
+    if let Some(torrents) = control.torrents {
+        return crate::torrent::download(job, live, torrents, &control.cancel)
+            .await
+            .map(|result| result.map_or(Outcome::Paused, Outcome::Finished));
     }
-    let result = file_transfer(&pool, job, live, &settings, &cancel).await;
+    let result = file_transfer(&pool, job, live, &settings, &mut control).await;
     if result.as_ref().is_err_and(|e| e.is::<WrongChecksum>())
         && !job.mirrors.is_empty()
         && settings.retries > 0
         && (job.matched_mirrors > 0 || live.get().matched_mirrors > 0)
-        && !cancel.is_cancelled()
+        && !control.cancel.is_cancelled()
     {
         // A publisher hash can catch a difference outside our sampled bytes.
         // Give the primary one clean attempt, with no mixed checkpoint.
@@ -46,7 +71,7 @@ pub async fn run(
             j.note = Some("Checksum mismatch. Retrying the original link alone.".into());
         });
         work::prepare(&primary)?;
-        return file_transfer(&pool, &primary, live, &settings, &cancel).await;
+        return file_transfer(&pool, &primary, live, &settings, &mut control).await;
     }
     result
 }
@@ -65,17 +90,43 @@ async fn file_transfer(
     job: &Job,
     live: &Live,
     settings: &Settings,
-    cancel: &CancellationToken,
-) -> Result<Option<Published>> {
-    let mut attempt = 0;
-    let mut progress_mark = job.done;
-    let mut streams = pool.streams();
-    let mut offline_polls = 0u32;
-    let mut last_refresh = None;
+    control: &mut Control,
+) -> Result<Outcome> {
+    let cancel = &control.cancel;
+    let Backoff {
+        mut attempt,
+        mut progress_mark,
+        mut streams,
+        mut offline_polls,
+        mut last_refresh,
+        ..
+    } = control
+        .retry
+        .take()
+        .map(|retry| *retry)
+        .unwrap_or_else(|| Backoff {
+            until: 0,
+            attempt: 0,
+            progress_mark: job.done,
+            streams: pool.streams(),
+            offline_polls: 0,
+            last_refresh: None,
+        });
+    let offline = || *control.offline.borrow() && crate::connectivity::should_wait(&job.url);
     let staged = work::awaiting_publish(job);
     let (file, name) = loop {
         if let Some(staged) = staged {
             break staged;
+        }
+        if offline() {
+            return Ok(Outcome::Deferred(Box::new(Backoff {
+                until: 0,
+                attempt,
+                progress_mark,
+                offline_polls,
+                last_refresh,
+                streams,
+            })));
         }
         live.update(|j| {
             j.status = Status::Connecting;
@@ -87,17 +138,27 @@ async fn file_transfer(
         } else if job.quality.is_some() {
             let tools = media::Tools::required()?;
             tokio::select! {
-                _=cancel.cancelled()=>return Ok(None),
+                _=cancel.cancelled()=>return Ok(Outcome::Paused),
                 r=tools.download(job,live,settings)=>r
             }
         } else {
             http::download(pool, job, live, &mut streams, cancel).await
         };
         if cancel.is_cancelled() {
-            return Ok(None);
+            return Ok(Outcome::Paused);
         }
         match result {
             Ok(saved) => break saved,
+            Err(e) if offline() && (retry::retryable(&e) || retry::network_down(&e, true)) => {
+                return Ok(Outcome::Deferred(Box::new(Backoff {
+                    until: 0,
+                    attempt,
+                    progress_mark,
+                    offline_polls,
+                    last_refresh,
+                    streams,
+                })));
+            }
             Err(e)
                 if job.quality.is_none()
                     && settings.retries > 0
@@ -151,6 +212,16 @@ async fn file_transfer(
                         retry::delay(attempt)
                     });
                 let connections = streams.initial;
+                if wait.as_secs() >= 4 || (wait.as_secs() >= 2 && e.is::<probe::Wait>()) {
+                    return Ok(Outcome::Deferred(Box::new(Backoff {
+                        until: crate::model::now().saturating_add(wait.as_millis() as u64),
+                        attempt,
+                        progress_mark,
+                        offline_polls,
+                        last_refresh,
+                        streams,
+                    })));
+                }
                 live.update(|j| {
                     j.status = Status::Retrying;
                     j.connections = 0;
@@ -165,7 +236,7 @@ async fn file_transfer(
                     });
                 });
                 tokio::select! {
-                    _=cancel.cancelled()=>return Ok(None),
+                    _=cancel.cancelled()=>return Ok(Outcome::Paused),
                     _=tokio::time::sleep(wait)=>{}
                 }
             }
@@ -186,7 +257,7 @@ async fn file_transfer(
         let held = tokio::task::spawn_blocking(move || work::for_verification(&source)).await??;
         let reader = tokio::fs::File::from_std(held.try_clone()?);
         let actual = tokio::select! {
-            _=cancel.cancelled()=>return Ok(None),
+            _=cancel.cancelled()=>return Ok(Outcome::Paused),
             r=checksum::digest(reader, &file)=>r?,
         };
         if actual != *expected {
@@ -205,7 +276,7 @@ async fn file_transfer(
         (None, None)
     };
     if cancel.is_cancelled() {
-        return Ok(None);
+        return Ok(Outcome::Paused);
     }
     ensure!(
         job.quality.is_none() || size > 0,
@@ -214,5 +285,5 @@ async fn file_transfer(
     let job = job.clone();
     tokio::task::spawn_blocking(move || work::publish_file(&job, &file, &name, hash, verified))
         .await?
-        .map(Some)
+        .map(Outcome::Finished)
 }

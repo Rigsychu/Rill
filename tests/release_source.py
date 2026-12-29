@@ -119,7 +119,7 @@ def verify(archive=ROOT / "dist/Rill-Source.zip"):
         (mirror / "src").mkdir()
         shutil.copyfile(src / "src/model.rs", mirror / "src/model.rs")
         (mirror / "tests").mkdir()
-        tests = ["tests/ui-filter.cjs", "tests/ui-format.cjs", "tests/themes.cjs"]
+        tests = ["tests/ui-filter.cjs", "tests/ui-format.cjs", "tests/ui-files.cjs", "tests/themes.cjs"]
         for test in tests:
             shutil.copyfile(src / test, mirror / test)
         subprocess.run([node, "--test", *tests], cwd=mirror, env=env, check=True, timeout=30)

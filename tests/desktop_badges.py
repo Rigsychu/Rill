@@ -47,10 +47,11 @@ def check_colors(page, accent):
         const head = prop('--flow-b'), tail = prop('--flow-a');
         return [...document.querySelectorAll('.item[data-tray]')].every(row => {
             const style = (sel, pseudo) => getComputedStyle(row.querySelector(sel), pseudo);
-            const glyph = document.querySelector('#types [data-kind="' + row.dataset.kind + '"] svg');
+            const glyph = row.querySelector('.file-glyph');
             const badge = style('.file-badge');
             const gradients = [style('.indicator div'), style('.row-parts i', '::before')];
             return glyph && badge.color === getComputedStyle(glyph).color &&
+                glyph.querySelector("use").getAttribute("href").startsWith("#art-outline-") &&
                 badge.backgroundImage.includes(rgb(row.dataset.tray)) &&
                 style('.phase b').color === prop('--accent') &&
                 gradients.every(s => s.backgroundImage.includes(head) && s.backgroundImage.includes(tail));
@@ -64,7 +65,9 @@ def run():
         profile, dest = folder / "state", folder / "files"
         profile.mkdir()
         dest.mkdir()
-        settings = {"folder": str(dest), "concurrent": 3, "connections": 1, "retries": 0}
+        # These three files share a site. Give each a live range so we can
+        # compare the three tray colors and partial progress at the same time.
+        settings = {"folder": str(dest), "concurrent": 3, "connections": 3, "retries": 0}
         (profile / "queue.json").write_text(json.dumps({"jobs": [], "settings": settings}), encoding="utf-8")
         with app(profile) as (page, errors):
             loc = page.locator
@@ -107,6 +110,7 @@ def run():
             assert colors() == ember
             initial = ember
             loc(".item[data-tray] .file").first.click()
+            loc("#inspect-details").click()
             expect(loc("#detail-progress")).to_be_visible()
             assert page.evaluate("""() => {
                 const style = (sel, pseudo) => getComputedStyle(document.querySelector(sel),pseudo);

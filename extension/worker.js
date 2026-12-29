@@ -39,6 +39,12 @@ chrome.runtime.onInstalled.addListener(() => {
       chrome.contextMenus.create(item);
     }
     chrome.contextMenus.create({
+      id: "selection",
+      title: "Send selected links to Rill",
+      contexts: ["selection"],
+      documentUrlPatterns: ["http://*/*", "https://*/*"],
+    });
+    chrome.contextMenus.create({
       id: "page",
       title: "Save media with Rill",
       contexts: ["page"],
@@ -121,11 +127,164 @@ function validMagnet(url) {
   return found;
 }
 
+// Chrome serializes this function into the isolated world of the clicked
+// frame. Read the live range only. Never clone the DOM or click a link.
+function selectionCandidates(expectedPage, plainText) {
+  const urls = [];
+  // Bound intermediate work before the worker applies the tighter native
+  // request limits. Relative paths can expand substantially against a base.
+  let unsupported = 0, budget = 1024 * 1024;
+  const large = { notice: "selectionLarge" };
+  function add(raw, base) {
+    budget -= raw.length;
+    if (budget < 0) return;
+    const value = raw.trim();
+    // Check before URL() can repair a missing host or discard empty credentials.
+    const absolute = /^(?:https?:)?\/\//i.test(value);
+    if (!value || value.startsWith("#") || /[\x00-\x1f\x7f-\x9f\\]/.test(value) ||
+        (/^https?:/i.test(value) && !absolute) ||
+        (absolute && !/^(?:https?:)?\/\/[^/@?#]+(?:[/?#]|$)/i.test(value))) {
+      unsupported++;
+      return;
+    }
+    try {
+      const url = new URL(value, base);
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) unsupported++;
+      else {
+        budget -= Math.max(0, url.href.length - raw.length);
+        if (budget >= 0) urls.push(url.href);
+      }
+    } catch {
+      unsupported++;
+    }
+  }
+  function plain(text) {
+    budget -= text.length;
+    if (budget < 0) return;
+    // Avoid interpreting an embedded redirect as another link. Keep signed
+    // query strings intact and ignore surrounding prose punctuation.
+    for (const match of text.matchAll(/\b(?:[\w+.-]{1,24}:\/\/|mailto:|magnet:|data:|blob:|javascript:)[^\s<>"“”]+/gi)) {
+      const end = { "(": ")", "[": "]", "{": "}", "'": "'" }[text[match.index - 1]];
+      let length = match[0].length;
+      while (length && ".,;!".includes(match[0][length - 1])) length--;
+      const token = match[0].slice(0, length);
+      if (end && token.endsWith(end)) add(token.slice(0, -1));
+      else add(match[0].includes("?") ? match[0] : token);
+      if (budget < 0) break;
+    }
+  }
+  // Editable controls expose their selected text in the context-menu event.
+  // Do not inspect the rest of a form field.
+  if (typeof plainText === "string") {
+    plain(plainText);
+    return budget < 0 ? large : { urls, unsupported };
+  }
+  const selection = document.getSelection();
+  if (location.href !== expectedPage || !selection?.rangeCount || selection.isCollapsed)
+    return { notice: "selectionUnavailable" };
+  const range = selection.getRangeAt(0);
+  let node = range.commonAncestorContainer, text = "";
+  const anchors = new Set();
+  const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode: n => range.intersectsNode(n) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT,
+  });
+  do {
+    if (budget < 0 || text.length > budget) return large;
+    const isText = node.nodeType === Node.TEXT_NODE;
+    const element = isText ? node.parentElement : node;
+    if (!element || element.nodeType !== Node.ELEMENT_NODE) continue;
+    const style = getComputedStyle(element);
+    if (style.visibility !== "visible" || style.userSelect === "none" || style.opacity === "0" ||
+        (style.display !== "contents" && !element.getClientRects().length)) continue;
+    const anchor = element.closest("a[href]");
+    if (text && (anchor || (!isText && (element.localName === "br" || !style.display.startsWith("inline"))))) {
+      plain(text);
+      text = "";
+    }
+    if (isText) {
+      const part = node.data.slice(node === range.startContainer ? range.startOffset : 0,
+        node === range.endContainer ? range.endOffset : undefined);
+      if (!anchor) { text += part; continue; }
+      if (!part.trim()) continue;
+    } else if (!element.matches("img, svg, video, canvas, audio")) continue;
+    if (anchor && !anchors.has(anchor)) {
+      anchors.add(anchor);
+      add(anchor.getAttribute("href"), document.baseURI);
+    }
+  } while ((node = walker.nextNode()));
+  plain(text);
+  return budget < 0 ? large : { urls, unsupported };
+}
+
+async function reviewSelection(info, tab) {
+  const notice = (name) => showHandoff({ notice: name }, tab?.incognito ?? false);
+  if (tab?.incognito !== false || chrome.extension?.inIncognitoContext) return notice("selectionPrivate");
+  const page = info.frameUrl || info.pageUrl || tab.url;
+  const frame = info.frameId ?? 0;
+  if (!Number.isInteger(tab.id) || tab.id < 0 || !Number.isInteger(frame) || frame < 0 ||
+      !validWebAddress(page) || [info.pageUrl, info.frameUrl, tab.url].some(excludedDownload))
+    return notice("selectionUnavailable");
+  let candidates;
+  try {
+    if (info.editable) candidates = selectionCandidates(null, info.selectionText ?? "");
+    else {
+      const [output] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id, frameIds: [frame] }, world: "ISOLATED",
+        func: selectionCandidates, args: [page],
+      });
+      if (output?.frameId === frame) candidates = output.result;
+    }
+  } catch {
+    // Restricted pages and cross-origin frames may not grant activeTab access.
+  }
+  if (candidates?.notice === "selectionLarge") return notice("selectionLarge");
+  if (!Array.isArray(candidates?.urls)) return notice("selectionUnavailable");
+
+  const bytes = new TextEncoder(), unique = new Set(), urls = [];
+  let duplicates = 0, unsupported = candidates.unsupported || 0;
+  for (const url of candidates.urls) {
+    if (!validWebAddress(url) || excludedDownload(url)) { unsupported++; continue; }
+    if (bytes.encode(url).length > maxLinkLength) return notice("selectionLarge");
+    // Compare exactly as Rill does, ignoring fragments but preserving signed queries.
+    const key = new URL(url);
+    key.hash = "";
+    if (unique.has(key.href)) { duplicates++; continue; }
+    if (urls.length === 1000) return notice("selectionLarge");
+    unique.add(key.href);
+    urls.push(url);
+  }
+  if (!urls.length) return notice("selectionEmpty");
+  const request = { action: "review_links", urls };
+  if (duplicates) request.duplicates = duplicates;
+  if (unsupported) request.unsupported = unsupported;
+  if (bytes.encode(JSON.stringify(request)).length > 128 * 1024) return notice("selectionLarge");
+  const response = await sendForReview(request);
+  if (response?.ok !== true) return notice("selectionFailed");
+}
+
+// One native call per context-menu action. A lost response may still have
+// opened the desktop editor, so never retry automatically.
+async function sendForReview(message) {
+  let timer;
+  try {
+    const request = chrome.runtime.sendNativeMessage("com.rill.downloads", message);
+    return await Promise.race([
+      request,
+      new Promise((resolve) => { timer = setTimeout(resolve, 15_000); }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === "keep-next") {
     await RillCapture.oneShot(info.checked === true);
     return;
   }
+  if (info.menuItemId === "selection") return reviewSelection(info, tab);
   const url = selectedAddress(info);
   if (typeof url !== "string") return;
   if (typeof RILL_STORE_BUILD !== "undefined" &&
@@ -137,26 +296,10 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     if (!validMagnet(url)) return showHandoff({ notice: "unsupported" }, false);
   }
 
-  let error, timer;
-  try {
-    // Add opens the desktop confirmation. Never send a magnet as a capture.
-    const request = chrome.runtime.sendNativeMessage("com.rill.downloads", {
-      action: "add",
-      url,
-    });
-    const response = await Promise.race([
-      request,
-      new Promise((resolve) => {
-        timer = setTimeout(resolve, 15_000);
-      }),
-    ]);
-    if (response?.ok === true) return;
-    if (web && typeof response?.error === "string") error = response.error.trim().slice(0, 240);
-  } catch {
-    // The host may not be registered. Never retry automatically.
-  } finally {
-    clearTimeout(timer);
-  }
+  // Add opens the desktop confirmation. Never send a magnet as a capture.
+  const response = await sendForReview({ action: "add", url });
+  if (response?.ok === true) return;
+  const error = web && typeof response?.error === "string" ? response.error.trim().slice(0, 240) : undefined;
 
   // Neither a magnet nor a host error that may echo private trackers goes to the popup.
   return showHandoff(web ? { url, error } : { notice: "magnet" }, tab?.incognito ?? false);

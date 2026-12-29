@@ -1,0 +1,354 @@
+//! Share range requests by final origin, including alternate download sources.
+//! A file has at most one place in each site's queue. Its owner starts the
+//! range (and its stall timer) only after admission. Dropping the future
+//! returns the slot even on pause, request failure or panic.
+use super::{Arc, Duration, Mutex, Pool};
+use std::collections::HashMap;
+use tokio::{sync::Notify, time::Instant};
+use url::Origin;
+
+type Waiter = Arc<Notify>;
+
+#[derive(Default)]
+pub(super) struct Budget {
+    sites: Mutex<HashMap<Origin, Site>>,
+}
+
+#[derive(Default)]
+struct Site {
+    starting: usize,
+    // Both lists are tiny. At most 16 requests run and 12 files compete.
+    active: Vec<Waiter>,
+    waiting: Vec<(Waiter, Instant)>,
+}
+
+impl Site {
+    fn count(&self, file: &Waiter) -> usize {
+        self.active
+            .iter()
+            .filter(|id| Arc::ptr_eq(id, file))
+            .count()
+    }
+
+    // Ties go to the oldest waiter. Under contention, each file gets its
+    // first lane before another gets a second, then the spare lanes rotate.
+    fn next(&self) -> Option<&Waiter> {
+        self.waiting
+            .iter()
+            .min_by_key(|(id, _)| self.count(id))
+            .map(|(id, _)| id)
+    }
+
+    fn wake(&self) {
+        if let Some(file) = self.next() {
+            file.notify_one();
+        }
+    }
+}
+
+impl Budget {
+    pub fn settings_changed(&self) {
+        for site in self
+            .sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            site.wake();
+        }
+    }
+
+    fn release(&self, origin: &Origin, update: impl FnOnce(&mut Site)) {
+        let mut sites = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(site) = sites.get_mut(origin) else {
+            return;
+        };
+        update(site);
+        if site.active.is_empty() && site.waiting.is_empty() && site.starting == 0 {
+            sites.remove(origin);
+        } else {
+            site.wake();
+        }
+    }
+}
+
+pub(super) struct Permit<'a> {
+    budget: &'a Budget,
+    origin: Origin,
+    file: Waiter,
+}
+
+impl Permit<'_> {
+    // A late file must not wait through an entire multi-megabyte range on a
+    // capped connection. Only lend a spare lane, and only to a file that has
+    // received no lane at all after a second. Normal completions are cheaper.
+    pub fn should_share(&self, pool: &Pool, now: Instant) -> bool {
+        let limit = pool.connection_limit(&self.origin, *pool.connections.borrow());
+        let mut sites = self.budget.sites.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(site) = sites.get_mut(&self.origin) else {
+            return false;
+        };
+        if site.waiting.is_empty() || site.active.len() != limit || site.count(&self.file) < 2 {
+            return false;
+        }
+        let Some(pos) = site.waiting.iter().position(|(id, _)| site.count(id) == 0) else {
+            return false;
+        };
+        let queued = &mut site.waiting[pos].1;
+        if now.duration_since(*queued) < Duration::from_secs(1) {
+            return false;
+        }
+        // Don't give up several requests before the awakened peer can run.
+        *queued = now;
+        true
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.budget.release(&self.origin, |site| {
+            if let Some(i) = site.active.iter().position(|f| Arc::ptr_eq(f, &self.file)) {
+                site.active.swap_remove(i);
+            }
+        });
+    }
+}
+
+pub(super) struct Turn<'a> {
+    pool: &'a Pool,
+    file: Waiter,
+    starting: Option<Origin>,
+    queued: Vec<Origin>,
+    grace: Option<Instant>,
+    alarm: Option<Instant>,
+}
+
+impl<'a> Turn<'a> {
+    pub fn new(pool: &'a Pool) -> Self {
+        Self {
+            pool,
+            file: Arc::default(),
+            starting: None,
+            queued: Vec::new(),
+            grace: None,
+            alarm: None,
+        }
+    }
+
+    // Register simultaneous launches while resolving the server and setting
+    // up the destination. They have no effect on unrelated sites.
+    pub fn starting(&mut self, origin: Origin) {
+        if self.starting.as_ref() == Some(&origin) {
+            return;
+        }
+        self.ready();
+        let mut sites = self
+            .pool
+            .budget
+            .sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sites.entry(origin.clone()).or_default().starting += 1;
+        self.starting = Some(origin);
+    }
+
+    fn ready(&mut self) {
+        if let Some(origin) = self.starting.take() {
+            self.pool.budget.release(&origin, |site| site.starting -= 1);
+        }
+    }
+
+    pub fn withdraw(&mut self) {
+        self.alarm = None;
+        for origin in self.queued.drain(..) {
+            self.pool.budget.release(&origin, |site| {
+                site.waiting.retain(|(f, _)| !Arc::ptr_eq(f, &self.file));
+            });
+        }
+    }
+
+    pub fn retune(&mut self) {
+        self.grace = None;
+        self.alarm = None;
+    }
+
+    // Only split a slow range for a helper if there is idle capacity. A
+    // queued file needs that slot more. Admission still rechecks the limit.
+    pub fn has_spare(&self, origin: &Origin) -> bool {
+        let pool = self.pool;
+        let limit = pool.connection_limit(origin, *pool.connections.borrow());
+        let sites = pool.budget.sites.lock().unwrap_or_else(|e| e.into_inner());
+        sites
+            .get(origin)
+            .is_none_or(|site| site.waiting.is_empty() && site.active.len() < limit)
+    }
+
+    pub fn try_enter(&mut self, origin: &Origin) -> Option<Permit<'a>> {
+        if self.starting.as_ref() != Some(origin) {
+            self.ready();
+        }
+        let pool = self.pool;
+        let limit = pool.connection_limit(origin, *pool.connections.borrow());
+        let mut sites = pool.budget.sites.lock().unwrap_or_else(|e| e.into_inner());
+        let site = sites.entry(origin.clone()).or_default();
+        // Swap our launch reservation for a position in line atomically.
+        let starting = self.starting.take().is_some();
+        if starting {
+            site.starting -= 1;
+        }
+        if !self.queued.contains(origin) {
+            self.queued.push(origin.clone());
+            site.waiting.push((self.file.clone(), Instant::now()));
+        }
+        if site.active.len() >= limit {
+            return None;
+        }
+        if site.next().is_none_or(|f| !Arc::ptr_eq(f, &self.file)) {
+            if starting && site.starting == 0 {
+                site.wake();
+            }
+            return None;
+        }
+        // Give simultaneous probes time to claim their first lane. Similarly,
+        // when the user raises the limit, one worker may see the new setting
+        // a little earlier than its peers. Let the others catch up before
+        // borrowing their spare lanes. A lone job never waits.
+        let held = site.count(&self.file);
+        if held > 0
+            && (site.starting > 0
+                || (held > 1 && site.active.iter().any(|other| site.count(other) < held)))
+        {
+            let until = self
+                .grace
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(40));
+            if *until > Instant::now() {
+                self.alarm = Some(*until);
+                return None;
+            }
+        }
+        site.active.push(self.file.clone());
+        drop(sites);
+        self.withdraw();
+        Some(Permit {
+            budget: &pool.budget,
+            origin: origin.clone(),
+            file: self.file.clone(),
+        })
+    }
+
+    pub async fn wait(&mut self) {
+        if let Some(until) = self.alarm.take() {
+            let _ = tokio::time::timeout_at(until, self.file.notified()).await;
+        } else {
+            self.file.notified().await;
+        }
+    }
+
+    pub async fn enter(&mut self, origin: &Origin) -> Permit<'a> {
+        loop {
+            if let Some(slot) = self.try_enter(origin) {
+                return slot;
+            }
+            self.wait().await;
+        }
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.ready();
+        self.withdraw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::timeout;
+
+    fn site() -> Origin {
+        url::Url::parse("https://example.test/file")
+            .unwrap()
+            .origin()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_one_spare_lane_is_lent_to_a_starved_file() {
+        let pool = Pool::new(reqwest::Client::new(), 0, 2);
+        let origin = site();
+        let mut earlier = Turn::new(&pool);
+        let a = earlier.try_enter(&origin).unwrap();
+        let b = earlier.try_enter(&origin).unwrap();
+        let mut later = Turn::new(&pool);
+        assert!(later.try_enter(&origin).is_none());
+        assert!(!a.should_share(&pool, Instant::now()));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(a.should_share(&pool, Instant::now()));
+        assert!(!b.should_share(&pool, Instant::now()));
+        drop(a);
+        let c = later.try_enter(&origin).unwrap();
+        let mut next = Turn::new(&pool);
+        assert!(next.try_enter(&origin).is_none());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(!b.should_share(&pool, Instant::now()));
+        assert!(!c.should_share(&pool, Instant::now()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_the_next_in_line_wakes_its_successor() {
+        let pool = Pool::new(reqwest::Client::new(), 0, 1);
+        let origin = site();
+        let holder = Turn::new(&pool).try_enter(&origin).unwrap();
+        let mut cancelled = Turn::new(&pool);
+        let mut next = Turn::new(&pool);
+        assert!(cancelled.try_enter(&origin).is_none());
+        assert!(next.try_enter(&origin).is_none());
+        drop(holder);
+        assert!(!next.has_spare(&origin));
+        assert!(next.try_enter(&origin).is_none());
+        drop(cancelled);
+        timeout(Duration::from_secs(1), next.wait()).await.unwrap();
+        let permit = next.try_enter(&origin).unwrap();
+        assert!(!next.has_spare(&origin));
+        drop(permit);
+        assert!(next.has_spare(&origin));
+        assert!(pool.budget.sites.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_probe_never_holds_the_remaining_capacity() {
+        let pool = Pool::new(reqwest::Client::new(), 0, 2);
+        let origin = site();
+        let mut delayed = Turn::new(&pool);
+        delayed.starting(origin.clone());
+        let mut quick = Turn::new(&pool);
+        let first = quick.try_enter(&origin).unwrap();
+        assert!(quick.try_enter(&origin).is_none());
+        let second = timeout(Duration::from_millis(100), quick.enter(&origin))
+            .await
+            .unwrap();
+        assert!(delayed.try_enter(&origin).is_none());
+        drop(first);
+        assert!(quick.try_enter(&origin).is_none());
+        let late = delayed.try_enter(&origin).unwrap();
+        drop((late, second, quick));
+        assert!(pool.budget.sites.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn choosing_a_mirror_releases_the_place_in_other_origin_queues() {
+        let pool = Pool::new(reqwest::Client::new(), 0, 1);
+        let origin = site();
+        let mirror = url::Url::parse("https://example.test:444/")
+            .unwrap()
+            .origin();
+        let primary = Turn::new(&pool).try_enter(&origin).unwrap();
+        let mut turn = Turn::new(&pool);
+        assert!(turn.try_enter(&origin).is_none());
+        let other = turn.try_enter(&mirror).unwrap();
+        drop(primary);
+        let acquired = Turn::new(&pool).try_enter(&origin).unwrap();
+        drop((other, acquired));
+        assert!(pool.budget.sites.lock().unwrap().is_empty());
+    }
+}

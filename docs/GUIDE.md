@@ -11,11 +11,34 @@ Rill is a download manager for Windows x64. Core includes the desktop app, brows
 
 The desktop requires the Microsoft Edge WebView2 Runtime. You can also use Rill on its own. Press **Ctrl+N** for **New download**, **Ctrl+V** to paste from the clipboard, or **Ctrl+O** to import a UTF-8 text list. Use one HTTP or HTTPS link per line. Rill deduplicates links within a batch.
 
-### Updating from 0.4.2
+### Start five downloads together
+
+Paste five links into Rill, or choose **New download → Add rows** and enter them one at a time. **Enter** moves to the next row. **Paste** and **Import** keep the links you've already entered. Check the rows, choose **5** under **At once**, then click **Download 5 files** or press **Ctrl+Enter**.
+
+**At once** applies only to this batch, including after pausing or restarting Rill. **Default** follows **Settings → Active downloads**. Choosing a higher number makes extra slots available to this batch. Downloads already running count toward the total and keep their place. Choosing **1** runs the batch in sequence and leaves other slots available.
+
+Rill skips repeated links in the list. **In queue** is a warning. Choose **Review files** to skip a match or keep another copy. A video quality choice applies to supported YouTube and X links in the list. Direct files stay unchanged. Open magnets and whole playlists separately to choose their contents.
+
+For longer lists, **Text view** accepts up to 1,000 links. Rill switches to it automatically above 50 rows. The number of files running at once is separate from the number of connections each file can use.
+
+### Review a selection before downloading
+
+In a regular Chrome window, highlight a group of links or written web addresses, right-click the selection and choose **Send selected links to Rill**. Rill opens **Review files** with the links in page order and counts for repeats and unsupported addresses. If you already have a draft open, finish or cancel that draft first. The selection waits for you.
+
+- Use the file-type filter to find PDFs, images, archives, videos or audio. **Keep only matches** selects just that group. A filter on its own changes only what you see.
+- Click a direct file's name to edit it. Rill selects the stem so you can type a new name and keep the extension. Video page names come from the media tools.
+- **Check files** asks the servers for names, sizes and resume support for up to 50 selected direct links on the current page. Rill also shows available space when it can read the destination. A check can consume a one-time link, so skip this step for those links. A server can change its answer before the transfer starts.
+- **Skip duplicates** clears likely matches in the filtered group. Rill compares links and, when available, file names and sizes. Leave a box checked to keep both. Rill chooses a free name if a file already exists.
+
+Only **Download** adds the checked rows. The browser handoff accepts up to 1,000 links within its 128 KiB message limit. Split larger selections into smaller groups.
+
+<a id="updating-from-042"></a>
+
+### Updating Rill
 
 Exit Rill with **Ctrl+Q** and wait for it to close. The installer leaves existing installations alone. To install again at the same location, keep a backup of your old program folder under a different name, then run setup and choose the same media option. Keep `%LOCALAPPDATA%\Rill` in place for your queue and settings. For a portable copy, extract the new ZIP to a clean folder.
 
-Open the new Rill and enable browser integration again. If you used the same extension folder, reload it and refresh your tabs. If you moved to a new folder, remove the old unpacked extension and load the current one.
+Open the new Rill and enable browser integration again. If you used the same extension folder, choose **Apply update** in the toolbar popup or **Reload** on the browser’s extensions page, then refresh your tabs. If you moved to a new folder, remove the old unpacked extension and load the current one. Use the 0.6.0 desktop and extension together for **Send selected links to Rill** and **Remember source pages**.
 
 ## Automatic folders
 
@@ -25,19 +48,25 @@ Rill checks the original address and initial filename of each new download. The 
 
 ## Appearance
 
+Rill starts with the **Obsidian** theme and **Outline** file icons. Upgrading keeps your saved theme. Under **Settings → Appearance → File icons**, choose **Outline**, **Matte** or **Violet**. The queue and file-type menu preview your choice together. Click **Save changes** to keep it.
+
 Open **Settings → Appearance** or **More actions → Themes**. Preview Blurple, Harbor, Vice, Ember, Paper, Obsidian, Inlet or Ocean. The original dark and light themes and **Match Windows** are also available. **Palette Studio** lets you start from any preset, adjust fourteen colors and save a custom palette. A warning flags low contrast. **Cancel** or **Esc** restores the previous look.
 
 Your accent colors the logo, active percentages, progress bars and speed graph. After saving, switch to your browser or open the toolbar popup to apply the same palette to the extension. It keeps the last saved colors locally through temporary disconnects.
 
 ## Follow the queue
 
+Click a row to see its progress, speed, source, save location and available actions in the right panel. Double-click the row, press **Enter** on it or choose **Details** to open the full dialog. Use the checkboxes for bulk actions. You can combine any status tab with **All file types** and search.
+
+The graph above the queue shows the last minute. The top line is the combined speed of every download, even those hidden by filters. The shaded area follows the active file in the right panel. Point at the graph or focus it and use **←** and **→** to inspect a sample. **Esc** returns to live readings.
+
 Press **Ctrl+M** or choose **More actions → Mini mode** for an always-on-top window. Use the left and right arrows to switch downloads, then pause, resume or retry the displayed item. Click its name to find it in the full queue. **Esc** or **Ctrl+M** restores the full window.
 
 Open **More actions → Download statistics** to compare daily **Count** or **Size** over 7, 30 or 90 days. Point at a bar or use the arrow keys to inspect a day. The chart uses local completion dates and final file sizes. The status, file type and source breakdowns cover all dates. Removing an entry also removes it from these local statistics.
 
-Each active download gets a Windows tray icon showing its percentage or an arrow for unknown size. Its color matches the folded corner of the file icon in Rill. Hover for the filename, progress and speed, click to find the row, or right-click for queue controls. Check the tray overflow for hidden icons.
+Each active download gets a Windows tray icon showing its percentage or an arrow for unknown size. Its color matches the dot on the file icon in Rill. Hover for the filename, progress and speed, click to find the row, or right-click for queue controls. Check the tray overflow for hidden icons.
 
-The segments beside each active percentage show overall progress. A repeating pattern means the size is unknown. Click a filename to see its individual ranges, speed, source, save location and errors. The graph at the bottom covers the last minute of combined transfer speed. Point to the line to check a sample.
+The segments beside each active percentage show overall progress. A repeating pattern means the size is unknown. For parallel HTTP downloads, the right panel shows how far each connection has progressed through its range and its current speed. When paused, the panel shows saved progress instead.
 
 ## Direct downloads and mirrors
 
@@ -50,10 +79,14 @@ When one range slows down and no speed cap is active, a free connection can take
 ## Transfer settings and recovery
 
 - Servers with range support and a stable file version allow parallel requests and resume after a restart. A single stream may need to start over after a pause. During a temporary outage Rill waits and retries. If a signed redirect expires, Rill rechecks the original link. Reusing saved bytes requires the same source, destination origin and path, strong ETag and size.
-- If a direct link expires, ask the site for a fresh link to the same file. Right-click the paused or failed partial transfer and choose **Refresh download link**. Rill checks the file path, size, strong ETag, range support and samples of the bytes already saved. A mismatch leaves your partial download in place. Starting the same download again in the browser can also reconnect a matching expired browser transfer when only its signing parameters changed.
-- **Settings → General** starts with eight **Connections per file** and three **Active downloads**. Adjust these independently. Raising the connection limit lets active transfers start more ranges. Lowering it lets current requests finish. If a host throttles some requests, Rill remembers a lower count for ten minutes or until you change the setting.
+- If a direct link expires, right-click the paused or failed partial transfer and choose **Refresh download link**. Paste a fresh link to the same file. Rill checks the file path, size, strong ETag, range support and samples of saved bytes. A mismatch leaves the partial download in place.
+- To return to the original site, turn on **Remember source pages** in the browser popup before downloading. For eligible files, choose **Get a fresh link → Open source page** in Rill. Request the download again with takeover enabled, or paste a replacement link. Rill can automatically reconnect one unambiguous expired browser download when only its signing parameters changed. A manual pause stays in effect until you resume or explicitly refresh it.
+- **Settings → General** starts with eight **Connections per site** and three **Active downloads**. Direct files share parallel range requests at the final server after redirects. A different server has its own allowance. Initial checks and single-stream downloads are separate. Lowering the setting lets current requests finish. Rill can reduce parallelism after a server asks it to slow down.
+- **Offline** means Windows reports no Internet access. Pending Internet jobs wait without spending retries. Local addresses can still run. Rill resumes the queue automatically when connectivity returns. A long server delay shows **Retry pending** and frees a slot for another file. Open Details for the retry time.
 - Right-click a transfer and choose **Finish this first** to give it priority. Rill yields resumable transfers and lets non-resumable streams and media continue. **Restore queue** ends priority early. Manually paused jobs stay paused.
-- Open the speed menu at the bottom for a permanent cap or **1 MB/s for 15 minutes**. The temporary limit applies immediately to direct files and clears on exit. Media helpers take the current limit when they start. Changing a limit during a video transfer affects subsequent media jobs.
+- Open the speed menu at the bottom for a permanent cap or **1 MB/s for 15 minutes**. The temporary limit clears on exit. Direct files and remote ZIP entries share the overall allowance. Each torrent has its own allowance. Each video helper reads its limit at startup.
+- Use **Speed limit** in New download, or select unfinished downloads and right-click **Speed limit…**. Enter KB/s for each file, or **0** to clear the extra cap. For example, **512** limits each selected file to 512 KB/s. Direct files, ZIP entries and torrents take the change while running. A running video helper takes it on the next start. For a torrent the minimum nonzero cap is 16 KB/s. A file limit can only lower the overall allowance.
+- **Download notifications** in Settings gives you a single count of completed and failed items once a batch has finished. A paused item keeps its batch open. The summary omits names and links. With Rill in the background, the tray uses Windows notification settings.
 - Use **Retry failed downloads** in the queue menu to restart failed jobs together. **Start** can queue a job for later. Rill must be running when the scheduled time arrives. With **Use the system tray** enabled, browser downloads start quietly and closing the window leaves active and scheduled work running. Double-click Rill or use **Show Rill** in the tray to see the queue. **Ctrl+Q** exits completely.
 - **Keep the PC awake while downloading** is off by default. Turn it on to request that Windows stay awake while connecting, downloading or finishing a file. The display may still turn off. Rill releases the request when all work is paused, idle, waiting for a retry or scheduled.
 - Removing an item clears its history and any owned partial data. Rill retries locked temporary files even after a restart. Pausing a stream that cannot resume releases unusable data. Finished files remain on disk. Name collisions receive a numbered suffix.
@@ -139,6 +172,9 @@ npm.cmd ci --ignore-scripts
 node --test tests/*.cjs
 python -B tests/fixture.py --self-test
 python -B tests/test_queue.py
+python -B tests/connectivity.py
+python -B tests/file_limits.py
+python -B tests/host_budget.py
 python -B tests/test_recovery.py
 python -B tests/adaptive_transfers.py
 python -B tests/mirrors_recovery.py
@@ -193,7 +229,13 @@ The end-to-end tests use Python Playwright and Chromium for Testing. They requir
 python -m pip install playwright
 python -m playwright install chromium
 python -B tests/desktop_flows.py
+python -B tests/desktop_overview.py
 python -B tests/desktop_add.py
+python -B tests/desktop_batch.py
+python -B tests/desktop_preflight.py
+python -B tests/desktop_controls.py
+python -B tests/bridge_review.py
+python -B tests/chromium_selection.py
 python -B tests/desktop_selection.py
 python -B tests/desktop_mini.py
 python -B tests/desktop_stats.py

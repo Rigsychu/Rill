@@ -3,6 +3,7 @@
 use crate::{
     client, destination,
     http::{Pool, renewal},
+    limiter::Limiter,
     model::{Add, Job, Live, Queue, Settings, Status, now},
     speed::{self, Speed},
     storage, transfer,
@@ -16,10 +17,11 @@ use std::{
     collections::{HashMap, HashSet},
     panic::AssertUnwindSafe,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot, watch},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -88,6 +90,10 @@ pub enum Command {
         seconds: u32,
         limit: u64,
     },
+    FileLimit {
+        ids: Vec<Uuid>,
+        limit: u64,
+    },
     Target {
         id: Uuid,
     },
@@ -111,10 +117,25 @@ pub enum Action {
 }
 
 type Reply = oneshot::Sender<Result<Value>>;
-type Outcome = (Uuid, Result<Option<Published>>);
+type Outcome = (Uuid, Result<transfer::Outcome>);
+
+/// Counts only. A completion notice never needs download URLs or filenames.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Completion {
+    pub completed: usize,
+    pub failed: usize,
+}
+
 #[derive(Clone)]
-pub struct Service(mpsc::Sender<(Command, Reply)>, Pool);
+pub struct Service(
+    mpsc::Sender<(Command, Reply)>,
+    Pool,
+    broadcast::Sender<Completion>,
+);
 impl Service {
+    pub fn completions(&self) -> broadcast::Receiver<Completion> {
+        self.2.subscribe()
+    }
     pub fn start(dir: PathBuf) -> Result<Self> {
         Self::start_with_settings(dir).map(|(service, _)| service)
     }
@@ -122,10 +143,11 @@ impl Service {
         let (sender, receiver) = mpsc::channel(256);
         let manager = Manager::new(dir)?;
         let pool = manager.pool.clone();
+        let notices = manager.notices.clone();
         let settings = manager.queue.settings.clone();
         crate::appearance::publish(&manager.path, &settings);
         tokio::spawn(manager.run(receiver));
-        Ok((Self(sender, pool), settings))
+        Ok((Self(sender, pool, notices), settings))
     }
     pub async fn inspect_zip(&self, url: &str) -> Result<crate::zip_select::Preview> {
         crate::zip_select::inspect(&self.1, url).await
@@ -197,6 +219,9 @@ impl Service {
 
 struct Active {
     live: Live,
+    batch_id: Option<Uuid>,
+    limit: Arc<Limiter>,
+    torrents: Option<crate::torrent::Control>,
     cancel: CancellationToken,
     meter: Speed,
 }
@@ -204,7 +229,8 @@ struct Manager {
     path: PathBuf,
     queue: Queue,
     pool: Pool,
-    torrents: crate::torrent::Control,
+    notices: broadcast::Sender<Completion>,
+    backoffs: HashMap<Uuid, Box<transfer::Backoff>>,
     active: HashMap<Uuid, Active>,
     tasks: JoinSet<Outcome>,
     removing: HashSet<Uuid>,
@@ -220,6 +246,7 @@ struct Manager {
     recovery: Option<String>,
     space: (Option<u64>, Instant),
     dirty: bool,
+    forget_source: bool,
     last_saved: Instant,
 }
 
@@ -229,6 +256,7 @@ fn receipt(job: &Job, id: Uuid) -> bool {
 
 fn complete(job: &mut Job, record: Published) {
     job.stop(Status::Completed);
+    job.source_page = None;
     job.expired = false;
     job.set_name(record.name);
     job.done = record.size;
@@ -262,8 +290,14 @@ impl Manager {
             queue.settings.connections,
         );
         let mut recovered = false;
+        let mut forget_source = false;
         let mut ids = HashSet::new();
         queue.jobs.retain_mut(|job| {
+            if (recovery.legacy || job.status == Status::Completed)
+                && job.source_page.take().is_some()
+            {
+                forget_source = true;
+            }
             if job.validate_saved().is_err() || !ids.insert(job.id) {
                 recovery.skipped += 1;
                 return false;
@@ -283,6 +317,7 @@ impl Manager {
             if job.status != Status::Completed
                 && let Some(record) = work::receipt(job)
             {
+                forget_source |= job.source_page.is_some();
                 complete(job, record);
                 queue.cleanup.push(work::Cleanup::from(&*job));
                 recovered = true;
@@ -319,7 +354,7 @@ impl Manager {
                 "Skipped an invalid cleanup record. Your download files were left in place.".into(),
             );
         }
-        if recovery.legacy || recovery.skipped != 0 {
+        if recovery.legacy || recovery.skipped != 0 || forget_source {
             storage::replace_both(&path, &queue)?;
         } else if recovered || recovery.adjusted || recovery.cleanup_invalid {
             storage::save(&path, &queue)?;
@@ -330,7 +365,8 @@ impl Manager {
         );
         let mut manager = Self {
             path,
-            torrents: crate::torrent::Control::new(&queue.settings),
+            notices: broadcast::channel(128).0,
+            backoffs: HashMap::new(),
             queue,
             pool,
             space,
@@ -348,6 +384,7 @@ impl Manager {
             warning: None,
             recovery: (!notices.is_empty()).then(|| notices.join(" ")),
             dirty: false,
+            forget_source: false,
             last_saved: Instant::now(),
         };
         manager.retry_cleanup();
@@ -355,8 +392,15 @@ impl Manager {
     }
     fn save(&mut self) -> Result<()> {
         self.revision += 1;
-        match storage::save(&self.path, &self.queue) {
+        // A retired source page should not survive in the previous snapshot.
+        let saved = if self.forget_source {
+            storage::replace_both(&self.path, &self.queue)
+        } else {
+            storage::save(&self.path, &self.queue)
+        };
+        match saved {
             Ok(()) => {
+                self.forget_source = false;
                 self.dirty = false;
                 self.last_saved = Instant::now();
                 self.warning = None;
@@ -405,6 +449,17 @@ impl Manager {
                         Instant::now(),
                     );
                 }
+                // Keep transient connection counters out of queue.json, the
+                // browser handoff and background tray-only polls.
+                let now = Instant::now();
+                let channels = self
+                    .active
+                    .iter()
+                    .filter_map(|(id, task)| {
+                        let ranges = task.live.connections.snapshot(now);
+                        (!ranges.is_empty()).then_some((id, ranges))
+                    })
+                    .collect::<HashMap<_, _>>();
                 if let Command::Poll { revision } = cmd
                     && revision == self.revision
                 {
@@ -418,11 +473,11 @@ impl Manager {
                         .filter(|job| self.active.contains_key(&job.id))
                         .collect();
                     return Ok(
-                        json!({"updates":changes,"revision":self.revision,"free":self.space.0}),
+                        json!({"updates":changes,"channels":channels,"revision":self.revision,"free":self.space.0}),
                     );
                 }
                 Ok(
-                    json!({"jobs":self.queue.jobs,"settings":self.queue.settings,"free":self.space.0,
+                    json!({"jobs":self.queue.jobs,"channels":channels,"settings":self.queue.settings,"free":self.space.0,
                     "focus":self.focus,"revision":self.revision,"warning":self.warning.as_ref().or(self.cleanup_warning.as_ref()).or(self.recovery.as_ref()),"version":env!("CARGO_PKG_VERSION"),
                     "limit_until":self.limit_until,"effective_limit":self.pool.limiter.rate()}),
                 )
@@ -581,8 +636,7 @@ impl Manager {
                     return Err(e);
                 }
                 if previous != self.queue.settings.torrent_upload {
-                    self.torrents
-                        .update(&self.queue.settings, self.pool.limiter.rate());
+                    self.update_torrents();
                 }
                 if let Some(key) = source {
                     crate::torrent::consume(key);
@@ -613,8 +667,7 @@ impl Manager {
                 if old.limit != self.queue.settings.limit {
                     self.temporary_limit(0, 0)?;
                 }
-                self.torrents
-                    .update(&self.queue.settings, self.pool.limiter.rate());
+                self.update_torrents();
                 self.space = (
                     destination::free_space(&self.queue.settings.folder),
                     Instant::now(),
@@ -622,9 +675,57 @@ impl Manager {
                 Ok(Value::Null)
             }
             Command::TemporaryLimit { seconds, limit } => self.temporary_limit(seconds, limit),
+            Command::FileLimit { ids, limit } => self.file_limit(ids, limit),
             Command::Action { action, ids } => self.act(action, ids),
             Command::Shutdown => unreachable!(),
         }
+    }
+
+    fn update_torrents(&self) {
+        for worker in self.active.values() {
+            if let Some(control) = &worker.torrents {
+                let limit =
+                    crate::limiter::effective(self.pool.limiter.rate(), worker.limit.rate());
+                control.update(&self.queue.settings, limit);
+            }
+        }
+    }
+
+    fn file_limit(&mut self, ids: Vec<Uuid>, limit: u64) -> Result<Value> {
+        let selected: HashSet<_> = ids.into_iter().collect();
+        ensure!(!selected.is_empty(), "Choose an unfinished download");
+        let mut previous = Vec::with_capacity(selected.len());
+        for (index, job) in self.queue.jobs.iter().enumerate() {
+            if selected.contains(&job.id) {
+                ensure!(
+                    job.status != Status::Completed && !self.removing.contains(&job.id),
+                    "Choose an unfinished download"
+                );
+                crate::model::validate_speed_limit(limit, job.torrent.is_some())?;
+                previous.push((index, job.speed_limit));
+            }
+        }
+        ensure!(
+            previous.len() == selected.len(),
+            "A selected download was removed"
+        );
+        for &(index, _) in &previous {
+            self.queue.jobs[index].speed_limit = limit;
+        }
+        if let Err(error) = self.save() {
+            for (index, rate) in previous {
+                self.queue.jobs[index].speed_limit = rate;
+            }
+            return Err(error);
+        }
+        for id in &selected {
+            if let Some(active) = self.active.get(id) {
+                active.live.update(|j| j.speed_limit = limit);
+                active.limit.set_limit(limit);
+            }
+        }
+        self.update_torrents();
+        Ok(json!(selected.len()))
     }
 
     fn temporary_limit(&mut self, seconds: u32, limit: u64) -> Result<Value> {
@@ -645,7 +746,7 @@ impl Manager {
             limit
         };
         self.pool.limiter.set_limit(current);
-        self.torrents.update(&self.queue.settings, current);
+        self.update_torrents();
         self.revision += 1;
         Ok(Value::Null)
     }
@@ -740,6 +841,7 @@ impl Manager {
                             j.stop(Status::Pausing);
                             interrupt.push(j.id);
                         } else {
+                            self.forget_source |= j.source_page.is_some();
                             if j.status != Status::Completed {
                                 remove.push(work::Cleanup::from(&*j));
                             }
@@ -771,9 +873,11 @@ impl Manager {
         }
         if action == PauseAll {
             self.held.clear();
+            self.backoffs.clear();
         }
         if matches!(action, Pause | Remove) {
             self.held.retain(|id| !ids.contains(id));
+            self.backoffs.retain(|id, _| !ids.contains(id));
         }
         self.held.extend(resume_after_pause);
         for id in interrupt {
@@ -820,12 +924,20 @@ impl Manager {
         }
         self.focus = Some(id);
         self.revision += 1;
-        self.yield_others();
         Ok(json!(1))
     }
 
-    fn yield_others(&mut self) {
-        let Some(first) = self.focus else { return };
+    // A priority file waiting for connectivity or Retry-After cannot use a slot.
+    // Keep its priority choice, but let healthy work run until it becomes ready.
+    fn yield_others(&mut self, offline: bool, now: u64) -> Option<Uuid> {
+        let first = self.focus?;
+        let target = self.queue.jobs.iter().find(|j| j.id == first)?;
+        if target.status == Status::Queued
+            && (target.retry_at.is_some_and(|t| t > now)
+                || (offline && crate::connectivity::should_wait(&target.url)))
+        {
+            return None;
+        }
         for job in &mut self.queue.jobs {
             if job.id != first
                 && job.resumable
@@ -841,6 +953,7 @@ impl Manager {
                 self.revision += 1;
             }
         }
+        Some(first)
     }
 
     /// Only drain tickets that were committed with the queue. A crash between
@@ -889,13 +1002,13 @@ impl Manager {
                 *job = latest;
             }
         }
-        self.yield_others();
     }
 
-    fn schedule(&mut self) {
-        let settings = &self.queue.settings;
-        let mut room = settings.concurrent.saturating_sub(self.active.len());
+    fn schedule(&mut self, network: &watch::Receiver<bool>) {
+        let offline = *network.borrow();
         let now = now();
+        let focus = self.yield_others(offline, now);
+        let settings = &self.queue.settings;
         self.next_due = None;
         for job in &mut self.queue.jobs {
             if job.status == Status::Scheduled && job.scheduled.is_none_or(|t| t <= now) {
@@ -907,10 +1020,44 @@ impl Manager {
             if let (Status::Scheduled, Some(due)) = (job.status, job.scheduled) {
                 self.next_due = Some(self.next_due.map_or(due, |t| t.min(due)));
             }
-            if room == 0
-                || job.status != Status::Queued
-                || self.active.contains_key(&job.id)
-                || self.focus.is_some_and(|f| f != job.id)
+            if job.status != Status::Queued || self.active.contains_key(&job.id) {
+                continue;
+            }
+            let blocked = offline && crate::connectivity::should_wait(&job.url);
+            let retry_at = job.retry_at.filter(|&t| t > now);
+            if let Some(due) = retry_at {
+                self.next_due = Some(self.next_due.map_or(due, |t| t.min(due)));
+            }
+            let note = if blocked {
+                Some("Waiting for network")
+            } else {
+                retry_at.map(|_| "Waiting to retry")
+            };
+            if job.note.as_deref() != note || job.retry_at != retry_at {
+                job.note = note.map(str::to_string);
+                job.retry_at = retry_at;
+                self.revision += 1;
+            }
+            if blocked || retry_at.is_some() || focus.is_some_and(|f| f != job.id) {
+                continue;
+            }
+            // Extra slots are only available to the batch that requested them.
+            // Its ceiling includes other transfers, so boosts never stack. A
+            // lower limit restricts just this group and leaves room for others.
+            let ceiling = job.batch.map_or(settings.concurrent, |batch| {
+                settings.concurrent.max(batch.limit)
+            });
+            if self.active.len() >= ceiling {
+                continue;
+            }
+            if let Some(batch) = job.batch
+                && batch.limit > 0
+                && self
+                    .active
+                    .values()
+                    .filter(|a| a.batch_id == Some(batch.id))
+                    .count()
+                    >= batch.limit
             {
                 continue;
             }
@@ -923,26 +1070,41 @@ impl Manager {
             job.resumable = false;
             let cancel = CancellationToken::new();
             let live = Live::new(job.clone());
+            let limit = Arc::new(Limiter::new(job.speed_limit));
+            let pool = self.pool.for_file(limit.clone());
+            let torrents = job.torrent.as_ref().map(|_| {
+                let ctl = crate::torrent::Control::new(settings);
+                ctl.update(settings, pool.effective_rate());
+                ctl
+            });
             self.active.insert(
                 id,
                 Active {
                     live: live.clone(),
+                    batch_id: job.batch.map(|batch| batch.id),
+                    limit,
+                    torrents: torrents.clone(),
                     cancel: cancel.clone(),
                     meter: Speed::default(),
                 },
             );
-            let (pool, job, mut settings) = (self.pool.clone(), job.clone(), settings.clone());
-            let torrents = self.torrents.clone();
-            settings.limit = self.pool.limiter.rate();
+            let (job, mut settings) = (job.clone(), settings.clone());
+            settings.limit = pool.effective_rate();
+            let control = transfer::Control {
+                torrents,
+                cancel,
+                offline: network.clone(),
+                retry: self.backoffs.remove(&id),
+            };
             self.tasks.spawn(async move {
-                let run = transfer::run(pool, &job, &live, settings, torrents, cancel);
+                let run = transfer::run(pool, &job, &live, settings, control);
                 let result = AssertUnwindSafe(run)
                     .catch_unwind()
                     .await
                     .unwrap_or_else(|_| {
                         Err(anyhow!("Transfer stopped unexpectedly. You can retry it."))
                     });
-                if !matches!(result, Ok(Some(_))) {
+                if !matches!(result, Ok(transfer::Outcome::Finished(_))) {
                     let stopped = live.get();
                     if stopped.torrent.is_none() && stopped.quality.is_none() && !stopped.resumable
                     {
@@ -960,7 +1122,6 @@ impl Manager {
                 }
                 (id, result)
             });
-            room -= 1;
             self.revision += 1;
         }
     }
@@ -974,14 +1135,20 @@ impl Manager {
             return;
         };
         let paused = self.queue.jobs[index].status == Status::Pausing;
+        let had_page = self.queue.jobs[index].source_page.is_some();
         let removed = self.removing.remove(&id);
         let hold = self.held.remove(&id);
         if self.focus == Some(id) {
             self.focus = None;
         }
         match result {
-            Ok(Some(saved)) => complete(&mut job, saved),
-            Ok(None) => job.stop(
+            Ok(transfer::Outcome::Finished(saved)) => complete(&mut job, saved),
+            Ok(transfer::Outcome::Deferred(retry)) if !removed && !paused && !hold => {
+                job.stop(Status::Queued);
+                job.retry_at = (retry.until != 0).then_some(retry.until);
+                self.backoffs.insert(id, retry);
+            }
+            Ok(transfer::Outcome::Paused | transfer::Outcome::Deferred(_)) => job.stop(
                 if hold || (self.shutdown.is_some() && !paused && self.queue.settings.auto_resume) {
                     Status::Queued
                 } else {
@@ -1000,15 +1167,52 @@ impl Manager {
             self.queue.jobs[index] = job.clone();
         }
         if removed || job.status == Status::Completed {
+            self.forget_source |= had_page;
             self.queue.cleanup.push(work::Cleanup::from(&job));
         }
-        let _ = self.save();
+        if self.save().is_ok()
+            && !removed
+            && self.shutdown.is_none()
+            && self.queue.settings.notifications
+            && let Some(summary) = self.completion(&job)
+        {
+            let _ = self.notices.send(summary);
+        }
+    }
+
+    /// Only the worker that settles the last outstanding member announces it.
+    /// Looking at the durable group also handles a pause and a later restart.
+    fn completion(&self, job: &Job) -> Option<Completion> {
+        if !matches!(job.status, Status::Completed | Status::Failed) {
+            return None;
+        }
+        let Some(group) = job.batch else {
+            return Some(Completion {
+                completed: usize::from(job.status == Status::Completed),
+                failed: usize::from(job.status == Status::Failed),
+            });
+        };
+        let mut summary = Completion::default();
+        for item in self
+            .queue
+            .jobs
+            .iter()
+            .filter(|j| j.batch.is_some_and(|batch| batch.id == group.id))
+        {
+            match item.status {
+                Status::Completed => summary.completed += 1,
+                Status::Failed => summary.failed += 1,
+                _ => return None,
+            }
+        }
+        Some(summary)
     }
 
     async fn run(mut self, mut rx: mpsc::Receiver<(Command, Reply)>) {
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        self.schedule();
+        let mut network = crate::connectivity::monitor();
+        self.schedule(&network);
         loop {
             let revision = self.revision;
             let needs_tick = !self.active.is_empty()
@@ -1017,6 +1221,9 @@ impl Manager {
                 || self.dirty
                 || !self.queue.cleanup.is_empty();
             tokio::select! {
+                Ok(()) = network.changed(), if self.shutdown.is_none() => {
+                    self.revision += 1;
+                }
                 req = rx.recv(), if self.shutdown.is_none() => {
                     match req {
                         Some((Command::Shutdown, tx)) => self.shutdown = Some(tx),
@@ -1043,6 +1250,7 @@ impl Manager {
                         let _ = self.temporary_limit(0, 0);
                     }
                     self.synchronize();
+                    self.yield_others(*network.borrow(), now());
                     if self.dirty && self.last_saved.elapsed() >= Duration::from_secs(4) {
                         self.last_saved = Instant::now();
                         let _ = self.save();
@@ -1054,7 +1262,7 @@ impl Manager {
             }
             if self.shutdown.is_none() {
                 if self.revision != revision || self.next_due.is_some_and(|t| t <= now()) {
-                    self.schedule();
+                    self.schedule(&network);
                 }
             } else if self.tasks.is_empty() {
                 let result = self.save().map(|_| Value::Null);
@@ -1384,6 +1592,9 @@ mod tests {
                 id,
                 Active {
                     live: Live::new(job.clone()),
+                    batch_id: None,
+                    limit: Arc::new(Limiter::new(0)),
+                    torrents: None,
                     cancel: CancellationToken::new(),
                     meter: Speed::default(),
                 },
@@ -1392,7 +1603,7 @@ mod tests {
             engine.act(Action::Pause, vec![id])?;
             assert_eq!(engine.act(action, vec![id])?, 1);
             engine.synchronize();
-            engine.finish((id, Ok(None)));
+            engine.finish((id, Ok(transfer::Outcome::Paused)));
             if action == Action::Remove {
                 assert!(engine.queue.jobs.is_empty());
             } else {

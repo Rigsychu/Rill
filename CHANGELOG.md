@@ -1,5 +1,23 @@
 # Rill releases
 
+## [0.6.0](https://github.com/Rigsychu/Rill/releases/tag/v0.6.0)
+
+### Desktop
+
+- Inspect a download alongside the queue, compare its speed with the total over the last minute, and see progress and speed for each active HTTP range.
+- Use Outline file icons by default or switch to Matte or Violet in Appearance. New installs start in Obsidian. Existing themes are preserved.
+- Paste multiple links, edit rows and choose how many files to run at once for this batch.
+
+### Browser and transfers
+
+- Send selected links from Chrome to a review screen. Filter, rename and skip possible duplicates. Check sizes, resume support and disk space on request.
+- Share parallel range requests among files from the same server. Let other downloads use a slot during long retry delays.
+- Wait for Internet connectivity to return without exhausting retries during a confirmed outage.
+- Optionally remember a browser download's source page to help recover an expired link. This starts off and requires the matching desktop and extension update.
+- Set per-file speed limits, change them in progress and get a single count-only completion summary for a batch.
+
+[Windows installer](https://github.com/Rigsychu/Rill/releases/download/v0.6.0/Rill-Setup.exe) · [Portable Core ZIP](https://github.com/Rigsychu/Rill/releases/download/v0.6.0/Rill-Core-Windows-x64.zip) · [SHA-256 checksums](https://github.com/Rigsychu/Rill/releases/download/v0.6.0/SHA256SUMS.txt) · [Update instructions](docs/GUIDE.md#updating-rill)
+
 ## [0.5.0](https://github.com/Rigsychu/Rill/releases/tag/v0.5.0)
 
 ### Transfers and recovery

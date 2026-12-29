@@ -51,6 +51,7 @@ def run():
             assert swarm.metadata_requests == 0
             expect(loc(".main-action")).to_have_attribute("title", "Show folder")
             loc(".file").click()
+            loc("#inspect-details").click()
             expect(loc("#dialog")).to_contain_text(swarm.info_hash)
             expect(loc("#verify")).to_be_hidden()
             expect(loc("#copy-link")).to_have_count(0)

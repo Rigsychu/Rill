@@ -27,7 +27,8 @@ def load(page):
         page.add_style_tag(path=ROOT / "ui" / name)
     page.evaluate(r"""() => {
         window.state = {revision: 1, jobs: [], free: 1024, settings: {
-            folder: "D:\\Downloads", theme: "dark", limit: 0, rules: [{enabled: true, category: "documents"}]
+            folder: "D:\\Downloads", theme: "dark", concurrent: 3, limit: 0,
+            rules: [{enabled: true, category: "documents"}]
         }};
         window.calls = [];
         window.ipc = {postMessage(raw) {
@@ -72,7 +73,7 @@ def check_layout(page):
     assert page.evaluate("""() => {
         const bounds = document.getElementById('dialog').getBoundingClientRect();
         return bounds.top >= 0 && bounds.bottom <= innerHeight &&
-          [...document.querySelectorAll('#dialog, .dialog-main, .picker-box, #picker-list, #source-actions, .end')]
+          [...document.querySelectorAll('#dialog, .dialog-main, .picker-box, #picker-list, #source-actions, .end, #link-rows, .link-row, #batch-settings')]
             .every(el => el.scrollWidth <= el.clientWidth + 1);
     }""")
     expect(page.locator("#accept")).to_be_in_viewport()
@@ -286,6 +287,127 @@ def direct(page):
     assert sent["mirrors"] == mirrors[:4] and sent["folder"] == r"D:\Manual" and sent["sha256"] == "a" * 64
 
 
+def paste_into(field, text):
+    # Do not read or replace the system clipboard. For multi-link pastes the
+    # page must handle the event before Chromium flattens it into a single line.
+    assert field.evaluate("""(field, text) => {
+        const clipboardData = new DataTransfer();
+        clipboardData.setData("text/plain", text);
+        return !field.dispatchEvent(new ClipboardEvent("paste", {
+          bubbles: true, cancelable: true, clipboardData
+        }));
+    }""", text)
+
+
+def batches(page):
+    loc = page.locator
+    links = [f"https://example.test/file-{i}.bin?x=a%2Bb&k=1&k=2" for i in range(6)]
+    rows = loc(".link-row input")
+    before = len(calls(page, "add"))
+    loc("#new").click()
+    loc("#row-mode").click()
+    expect(rows).to_have_count(5)
+    expect(rows.first).to_be_focused()
+    for i, link in enumerate(links[:5]):
+        rows.nth(i).fill(link)
+        if i < 4:
+            rows.nth(i).press("Enter")
+            expect(rows.nth(i+1)).to_be_focused()
+    assert len(calls(page, "add")) == before
+    expect(loc("#batch-limit")).to_have_value("")
+    expect(loc("#batch-info")).to_contain_text("2 more will wait")
+    assert loc("#batch-limit").evaluate("""el => el.getBoundingClientRect().bottom <=
+        document.querySelector('#dialog .end').getBoundingClientRect().top""")
+    loc("#batch-limit").select_option("5")
+    expect(loc("#batch-info")).to_contain_text("default stays at 3")
+    loc("#row-mode").click()
+    expect(loc("#urls")).to_have_value("\n".join(links[:5]))
+    loc("#row-mode").click()
+    expect(loc("#batch-limit")).to_have_value("5")
+    rows.last.press("Enter")
+    expect(rows).to_have_count(6)
+    rows.last.fill(links[1] + "#other")
+    expect(loc("#link-state-5")).to_have_text("Repeated")
+    expect(loc("#accept")).to_contain_text("Download 5 files")
+    loc('[aria-label="Remove link 6"]').click()
+    rows.nth(1).fill("bad link")
+    loc("#accept").click()
+    expect(loc("#dialog-error")).to_contain_text("Check link 2")
+    expect(rows.nth(1)).to_be_focused()
+    assert len(calls(page, "add")) == before
+    rows.nth(1).fill(links[1])
+    expect(loc("#batch-limit")).to_have_value("5")
+    check_layout(page)
+    rows.last.press("Control+Enter")
+    expect(loc("#dialog")).to_be_hidden()
+    assert len(calls(page, "add")) == before + 1
+    sent = calls(page, "add")[-1]["input"]
+    assert sent["urls"] == "\n".join(links[:5]) and sent["batch_limit"] == 5
+
+    # Both buttons append, and a paste in the middle keeps the later links.
+    start(page, links[0])
+    loc("#paste").click()
+    reply(page, "paste", value=links[3])
+    loc("#from-file").click()
+    reply(page, "import", value="# Samples\r\n" + links[4] + "\r\n" + links[5])
+    rows.nth(1).press("Control+a")
+    paste_into(rows.nth(1), links[1] + "\r\n" + links[2] + "\r\n" + links[3])
+    expect(rows).to_have_count(6)
+    assert accept(page)["urls"].splitlines() == links
+
+    # Ctrl+V from the main window goes through the native clipboard command.
+    # Preserve nested addresses and pasted literal spaces in a single URL.
+    archive = "https://archive.test/2025/https://example.test/Track 01.mp3?url=https://example.test/a"
+    loc("#new").press("Control+v")
+    reply(page, "paste", value=archive + "\r\n" + links[1])
+    expect(rows.first).to_have_value(archive)
+    expect(rows.nth(1)).to_have_value(links[1])
+    rows.nth(1).press("End")
+    paste_into(rows.nth(1), links[2])
+    expect(rows.nth(2)).to_have_value(links[2])
+    loc("#add-link").click()
+    expect(rows).to_have_count(6)
+    paste_into(rows.last, links[3] + "\r\n")
+    assert accept(page)["urls"].splitlines() == [archive, *links[1:4]]
+
+    start(page, "")
+    paste_into(loc("#urls"), "  \t".join(links[:5]))
+    expect(rows).to_have_count(5)
+    expect(loc("#batch-limit")).to_have_value("")
+    loc("#start").select_option("later")
+    check_layout(page)
+    sent = accept(page)
+    assert sent["scheduled"] and "batch_limit" not in sent and sent["urls"].splitlines() == links[:5]
+
+    page.evaluate("links => rill.prefill(links)", WATCH + "\r\n" + VIDEO + "\r\n" + ZIP)
+    expect(loc("#accept")).to_contain_text("Download 2 files")
+    expect(loc("#link-state-1")).to_have_text("Repeated")
+    expect(loc("#inspect")).to_be_hidden()
+    expect(loc("#video-edit")).to_be_hidden()
+    loc("#quality").select_option("height:720")
+    loc("#batch-limit").select_option("1")
+    loc("#start").select_option("paused")
+    sent = accept(page)
+    assert sent["urls"].splitlines() == [VIDEO, VIDEO, ZIP] and sent["paused"] and sent["batch_limit"] == 1
+    assert sent["quality"] == "height:720" and "media" not in sent
+
+    long_list = "\n".join("https://example.test/" + str(i) for i in range(1000))
+    start(page, "")
+    paste_into(loc("#urls"), long_list)
+    expect(rows).to_have_count(0)
+    expect(loc("#row-mode")).to_be_disabled()
+    expect(loc("#batch-limit option")).to_have_count(13)
+    assert accept(page)["urls"] == long_list
+    start(page, links[0])
+    loc("#row-mode").click()
+    paste_into(rows.nth(1), long_list)
+    expect(loc("#urls")).to_have_value(links[0] + "\n" + long_list)
+    expect(loc("#batch-note")).to_contain_text("1,000")
+    loc("#accept").click()
+    expect(loc("#dialog-error")).to_contain_text("1,000")
+    loc("#cancel").click()
+
+
 def handoff(page):
     loc = page.locator
     page.evaluate("raw => rill.prefill(raw)", "\n".join([ZIP, MAGNET, LIST]))
@@ -358,11 +480,12 @@ def run():
         page.evaluate("state.settings.theme = 'light'; rill.state({...state, revision: ++state.revision})")
         media(page)
         direct(page)
+        batches(page)
         handoff(page)
         repeat(page)
         assert not errors, errors
         browser.close()
-    print("New download picker, cancellation, media, mirrors and destination rules passed offline.")
+    print("New download batches, picker, cancellation, media, mirrors and destination rules passed offline.")
 
 
 if __name__ == "__main__":

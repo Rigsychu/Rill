@@ -17,12 +17,21 @@ async fn main() -> Result<()> {
     );
     let _instance = rill::instance::claim(&dir, None)?.context("Folder already in use")?;
     let service = Service::start(dir)?;
+    let mut notices = service.completions();
     for line in std::io::stdin().lock().lines() {
         let input = line?;
         let request = serde_json::from_str::<Value>(&input).unwrap_or_default();
         let mut shutdown = false;
         let result: Result<Value> = async {
             match request["cmd"].as_str() {
+                Some("notifications") => {
+                    let mut counts = Vec::new();
+                    while let Ok(notice) = notices.try_recv() {
+                        counts
+                            .push(json!({"completed": notice.completed, "failed": notice.failed}));
+                    }
+                    Ok(Value::Array(counts))
+                }
                 // Like the desktop picker, these keep the original metadata in
                 // this process until the queue consumes a confirmation ticket.
                 Some("browser_capture") => {
@@ -30,6 +39,7 @@ async fn main() -> Result<()> {
                         rill::links::normalize(request["url"].as_str().context("Missing URL")?)?;
                     let input = rill::model::Add {
                         urls,
+                        source_page: request["source_page"].as_str().map(str::to_owned),
                         capture: Some(rill::model::Capture {
                             size: request["size"].as_u64(),
                         }),
@@ -65,6 +75,10 @@ async fn main() -> Result<()> {
                                 .as_str()
                                 .context("Missing replacement link")?,
                         )
+                        .await
+                }
+                Some("check_files") => {
+                    rill::preflight::check_files(serde_json::from_value(request["urls"].clone())?)
                         .await
                 }
                 Some("inspect_zip") => {

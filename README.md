@@ -19,9 +19,11 @@
   <a href="https://github.com/Rigsychu/Rill/releases/latest">Release notes &amp; checksums</a>
 </p>
 
-![The Rill queue in Ocean, showing active, paused and completed downloads with a live speed graph](docs/images/queue.png)
+![Rill 0.6.0 in Obsidian with Outline icons, a speed graph and the selected file’s eight connections](docs/images/queue.png)
 
-**New in [0.5.0](CHANGELOG.md)** · Rill can split a slow range between connections, use multiple mirrors and recover a partial download when its link expires. You can also pick individual files from ZIPs and torrents, manage the queue from your browser and keep a small progress window on top.
+**New in [Rill 0.6.0](https://github.com/Rigsychu/Rill/releases/tag/v0.6.0)** · Highlight links in Chrome, review them in Rill and [start five together](docs/GUIDE.md#start-five-downloads-together). Click a file in the redesigned queue to compare its speed with the total and see each connection. New installations use Obsidian and Outline icons.
+
+Rill shares connections across files from the same server, waits out network outages and helps [refresh expired links](docs/GUIDE.md#transfer-settings-and-recovery). You can set a speed limit per file and get one completion summary for a batch. [See what changed](CHANGELOG.md).
 
 ## Get started
 
@@ -29,7 +31,7 @@
 2. Choose **Install and open Rill**. Press <kbd>Ctrl</kbd> + <kbd>N</kbd> to add a link or a torrent. Paste a batch with <kbd>Ctrl</kbd> + <kbd>V</kbd> or import a text file with <kbd>Ctrl</kbd> + <kbd>O</kbd>.
 3. Want browser downloads to go straight to Rill? [Connect the included extension](#connect-your-browser).
 
-Rill needs Windows x64 and the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). The installer is unsigned and intended for a fresh install. It leaves an existing installation alone. The [portable Core ZIP](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Core-Windows-x64.zip) includes the extension, direct file downloads, torrents and magnets. Extract the whole folder before running `Rill.exe`. If you already use Rill, follow the [update instructions](docs/GUIDE.md#updating-from-042).
+Rill needs Windows x64 and the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). The installer is unsigned and intended for a fresh install. It leaves an existing installation alone. The [portable Core ZIP](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Core-Windows-x64.zip) includes the extension, direct file downloads, torrents and magnets. Extract the whole folder before running `Rill.exe`. If you already use Rill, follow the [update instructions](docs/GUIDE.md#updating-rill).
 
 ## Connect your browser
 
@@ -74,18 +76,20 @@ The Windows packages include the full extension. Load it once in Chrome, Edge or
 
 | When you want to… | In Rill |
 | --- | --- |
+| Start five files together | Paste five links or choose **Add rows**. Set **At once** to **5** for this batch. |
+| Pick files from a webpage | Highlight links and right-click **Send selected links to Rill**. Filter, rename and check the selected files before starting. |
 | Download from several servers | In **New download → Mirrors & SHA-256**, enter up to four alternate links to the same file. Add the publisher’s hash when available. |
-| Rescue an expired link | Right-click a paused or failed partial download and choose **Refresh download link**. Rill checks the replacement before reusing any bytes. |
+| Rescue an expired link | Right-click a paused or failed partial file and choose **Refresh download link**. If you opted to remember source pages, **Get a fresh link** takes you back to the site. |
 | Save just a few files | Use **Choose files** for a compatible remote ZIP or magnet, or open a local torrent file and select what you need. |
 | Sort downloads automatically | Add a rule under **Settings → Folders** for a website, a file type or both. The first matching rule wins. |
 | Finish one file sooner | Right-click it and choose **Finish this first**. Rill gives it priority over other resumable transfers. |
-| See what’s slowing down | Click the filename to inspect individual ranges. Point at the speed graph to check the last minute. |
-| Leave bandwidth for a call | Set a speed cap or pick **1 MB/s for 15 minutes**. |
+| See what’s slowing down | Click a row to inspect its connections. Point at the graph or use its arrow keys to check the last minute. Double-click a row for full details. |
+| Leave bandwidth for a call | Right-click files to set individual caps or pick **1 MB/s for 15 minutes** in the overall speed menu. |
 | Check a file before opening it | Add the publisher’s SHA-256 when starting a direct download. Rill checks it before saving the final file. |
-| Follow downloads in the background | Each active file gets a tray percentage and a color matching the corner of its file icon. Click it to find that row. |
+| Follow downloads in the background | Each active file gets a tray percentage and a color matching the dot on its file icon. Click it to find that row. |
 | Download a torrent | Paste a v1 magnet or select a `.torrent` file. Uploads are off by default. Enabling them applies to all active torrents, with a per-torrent rate limit. Sharing stops when the download finishes. |
 
-Rill starts with eight connections per file and three simultaneous files. Parallel transfers and resume depend on the server’s range support and file version. Extra connections cannot overcome every server or network limit.
+Rill starts with eight parallel range requests shared by files on the same site and three simultaneous files. Parallel transfers and resume depend on the server’s range support and file version. The queue waits through Windows-reported outages and resumes when connectivity returns. Each batch has one completion summary.
 
 ## Videos and playlists
 
@@ -101,9 +105,9 @@ Open **More actions → Download statistics** to see completed files by day over
 
 ## Make it yours
 
-Open **Settings → Appearance**. Pick from ten themes, match Windows or change fourteen colors in **Palette Studio**. Save your changes and switch back to your browser. The toolbar icon, popup, progress and on-page controls follow the desktop theme.
+Open **Settings → Appearance**. New installations start with Obsidian and **Outline** file icons. Switch to **Matte** or **Violet** without changing your theme. Pick from ten themes, match Windows or change fourteen colors in **Palette Studio**. Save your changes and switch back to your browser. The toolbar icon, popup, progress and on-page controls follow the desktop theme.
 
-![Rill’s Appearance settings in Paper, with theme swatches and Palette Studio](docs/images/appearance.png)
+![Rill’s Appearance settings in Paper, with Outline, Matte and Violet icon previews above the theme swatches](docs/images/appearance.png)
 
 ## Privacy and limits
 

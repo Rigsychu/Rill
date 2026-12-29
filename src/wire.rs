@@ -1,9 +1,13 @@
 //! One Chrome Native Messaging frame per call. Lengths count UTF-8 payload bytes.
 
+use crate::links;
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::io::{self, Read, Write};
+use std::{
+    collections::HashSet,
+    io::{self, Read, Write},
+};
 use uuid::Uuid;
 
 const MAX_REQUEST: usize = 128 * 1024;
@@ -85,6 +89,14 @@ pub enum Request {
     Add {
         url: String,
     },
+    #[serde(rename = "review_links")]
+    ReviewLinks {
+        urls: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        duplicates: usize,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        unsupported: usize,
+    },
     Asset {
         url: String,
         kind: AssetKind,
@@ -95,6 +107,8 @@ pub enum Request {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         original: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_page: Option<String>,
         name: Option<String>,
         size: Option<u64>,
     },
@@ -107,6 +121,98 @@ pub enum Request {
     Inspect {
         url: String,
     },
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+impl Request {
+    /// Apply the same checks to a native frame and to a decrypted inbox item.
+    /// A second pass over an already normalized selection keeps its counts.
+    pub(crate) fn checked(mut self) -> Result<Self> {
+        match &mut self {
+            Self::ReviewLinks {
+                urls,
+                duplicates,
+                unsupported,
+            } => {
+                let count = urls.len();
+                ensure!(
+                    (1..=links::MAX_LINKS).contains(&count),
+                    "Invalid selection size"
+                );
+                // The editor receives these counts as JavaScript numbers.
+                let total = duplicates
+                    .checked_add(*unsupported)
+                    .and_then(|n| n.checked_add(count));
+                ensure!(
+                    total.is_some_and(|n| (n as u64) < (1 << 53)),
+                    "Invalid selection counts"
+                );
+                for url in urls.iter_mut() {
+                    // Never interpret one array entry as multiple lines, comments or a magnet.
+                    ensure!(
+                        url.len() <= links::MAX_LINK_BYTES
+                            && !url.chars().any(char::is_control)
+                            && !url.contains(['\u{2028}', '\u{2029}']),
+                        "Invalid link in selection"
+                    );
+                    *url =
+                        links::normalize(url).map_err(|_| anyhow!("Invalid link in selection"))?;
+                }
+                let mut seen = HashSet::with_capacity(count);
+                urls.retain(|url| seen.insert(url.clone()));
+                *duplicates += count - urls.len();
+            }
+            Self::Capture {
+                url,
+                original,
+                source_page,
+                ..
+            } => {
+                // A bad optional referrer must not disrupt an ordinary capture.
+                *source_page = source_page.take().and_then(|raw| {
+                    let page = links::source_page(&raw, url)?;
+                    match original {
+                        Some(original) => links::source_page(&page, original),
+                        None => Some(page),
+                    }
+                });
+            }
+            Self::Media {
+                delivery: Some(id), ..
+            }
+            | Self::Asset {
+                delivery: Some(id), ..
+            }
+            | Self::Receipt { delivery: id } => ensure!(valid_job_id(*id), "Invalid delivery ID"),
+            _ => {}
+        }
+        Ok(self)
+    }
+
+    pub fn store_excluded(&self) -> bool {
+        let excluded = |url: &str| crate::registration::store_excluded(url.trim());
+        match self {
+            Self::Add { url }
+            | Self::Asset { url, .. }
+            | Self::Media { url, .. }
+            | Self::Inspect { url } => excluded(url),
+            Self::ReviewLinks { urls, .. } => urls.iter().any(|url| excluded(url)),
+            Self::Capture {
+                url,
+                original,
+                source_page,
+                ..
+            } => {
+                excluded(url)
+                    || original.as_deref().is_some_and(excluded)
+                    || source_page.as_deref().is_some_and(excluded)
+            }
+            _ => false,
+        }
+    }
 }
 
 // Serde otherwise ignores extra fields on internally tagged unit variants.
@@ -149,18 +255,9 @@ pub fn read(mut reader: impl Read) -> Result<Request> {
         "Invalid native request"
     );
     // Serde diagnostics can contain values from the request, including signed URLs.
-    let request = serde_json::from_slice(&body).map_err(|_| anyhow!("Invalid native request"))?;
-    if let Request::Media {
-        delivery: Some(id), ..
-    }
-    | Request::Asset {
-        delivery: Some(id), ..
-    }
-    | Request::Receipt { delivery: id } = &request
-    {
-        ensure!(valid_job_id(*id), "Invalid delivery ID");
-    }
-    Ok(request)
+    serde_json::from_slice::<Request>(&body)
+        .map_err(|_| anyhow!("Invalid native request"))?
+        .checked()
 }
 
 // Limit the encoded buffer during serialization, before sending any header.
@@ -215,10 +312,13 @@ mod tests {
             json!({"action": "control", "operation": "resume", "id": Uuid::new_v4()}),
             json!({"action": "control", "operation": "retry", "id": Uuid::new_v4()}),
             json!({"action": "add", "url": "https://example.org/a"}),
+            json!({"action": "review_links", "urls": ["https://example.org/a"]}),
+            json!({"action": "review_links", "urls": ["https://example.org/b"], "duplicates": 1, "unsupported": 2}),
             json!({"action": "asset", "url": "https://example.org/1", "kind": "image"}),
             json!({"action": "asset", "url": "https://example.org/2", "kind": "video"}),
             json!({"action": "capture", "url": "u", "name": "café", "size": u64::MAX}),
             json!({"action": "capture", "url": "u", "name": "a.zip", "size": 100, "original": "source"}),
+            json!({"action": "capture", "url": "https://example.org/a.zip", "source_page": "https://example.org/page", "name": "a.zip", "size": 100}),
             json!({"action": "media", "url": "u", "quality": "720p"}),
             json!({"action": "inspect", "url": "u"}),
         ];
@@ -240,15 +340,156 @@ mod tests {
             Request::Capture {
                 name: None,
                 size: None,
+                source_page: None,
                 ..
             }
         ));
     }
 
+    fn read_value(value: Value) -> Result<Request> {
+        read(&frame(&serde_json::to_vec(&value).unwrap())[..])
+    }
+
+    #[test]
+    fn review_preserves_link_order_and_counts_normalized_duplicates() -> Result<()> {
+        let request = read_value(json!({
+            "action":"review_links", "duplicates":3, "unsupported":2,
+            "urls":[
+                "HTTPS://B.test:443/file?b=%2B&a=1+2#first",
+                "http://a.test",
+                "https://b.test/file?b=%2B&a=1+2#second",
+                "https://b.test/file?a=1+2&b=%2B"
+            ]
+        }))?;
+        let value = serde_json::to_value(request)?;
+        assert_eq!(
+            value,
+            json!({
+                "action":"review_links", "duplicates":4, "unsupported":2,
+                "urls":["https://b.test/file?b=%2B&a=1+2","http://a.test/","https://b.test/file?a=1+2&b=%2B"]
+            })
+        );
+        assert_eq!(serde_json::to_value(read_value(value.clone())?)?, value);
+        Ok(())
+    }
+
+    #[test]
+    fn review_rejects_unexpected_fields_and_non_web_links_without_echoing_them() {
+        let url = "https://example.org/private-token";
+        for bad in [
+            json!({"action":"reviewlinks","urls":[url]}),
+            json!({"action":"reviewLinks","urls":[url]}),
+            json!({"action":"review_links","url":url}),
+            json!({"action":"review_links","urls":url}),
+            json!({"action":"review_links","urls":[]}),
+            json!({"action":"review_links","urls":[url,null]}),
+            json!({"action":"review_links","urls":[url],"delivery":Uuid::new_v4()}),
+            json!({"action":"review_links","urls":[url],"source_page":url}),
+            json!({"action":"review_links","urls":[url],"duplicates":-1}),
+            json!({"action":"review_links","urls":[url],"unsupported":1.5}),
+            json!({"action":"review_links","urls":[url],"unsupported":"2"}),
+            json!({"action":"review_links","urls":[url],"duplicates":u64::MAX}),
+            json!({"action":"review_links","urls":[url],"unsupported":9007199254740991_u64}),
+            json!({"action":"add","url":url,"source_page":url}),
+        ] {
+            let error = read_value(bad).unwrap_err();
+            assert!(!format!("{error:#}").contains("private-token"));
+        }
+        for entry in [
+            "",
+            "  ",
+            "# comment",
+            "file:///private-token",
+            "mailto:private-token",
+            "magnet:?xt=urn:btih:abcdefabcdefabcdefabcdefabcdefabcdefabcd",
+            "https://user:private-token@example.org/file",
+            "https://a.test/\nhttps://b.test/",
+            "\rhttps://a.test/",
+            "https://a.test/\n",
+            "https://a.test/\u{2028}https://b.test/",
+        ] {
+            let error =
+                read_value(json!({"action":"review_links","urls":[url,entry]})).unwrap_err();
+            assert!(!format!("{error:#}").contains("private-token"));
+        }
+    }
+
+    #[test]
+    fn review_limits_apply_before_deduplication_and_after_url_encoding() {
+        let review = |urls: Vec<String>| read_value(json!({"action":"review_links","urls":urls}));
+        let prefix = "https://example.org/";
+        let urls = vec![prefix.to_string(); links::MAX_LINKS];
+        assert!(matches!(
+            review(urls),
+            Ok(Request::ReviewLinks {
+                duplicates: 999,
+                ..
+            })
+        ));
+        assert!(review(vec![prefix.to_string(); links::MAX_LINKS + 1]).is_err());
+        let limit = format!(
+            "{prefix}{}",
+            "a".repeat(links::MAX_LINK_BYTES - prefix.len())
+        );
+        assert!(review(vec![limit.clone()]).is_ok());
+        assert!(review(vec![format!("{limit} ")]).is_err());
+        assert!(review(vec![format!("{prefix}{}", "é".repeat(3000))]).is_err());
+        assert!(review(vec![limit; 8]).is_err());
+    }
+
+    #[test]
+    fn capture_drops_unusable_source_pages_and_keeps_the_download() -> Result<()> {
+        let capture = |page: &str| -> Result<Option<String>> {
+            let request = read_value(json!({
+                "action":"capture", "url":"https://files.test/file?token=1",
+                "original":"https://origin.test/get?token=2", "source_page":page
+            }))?;
+            let Request::Capture { source_page, .. } = request else {
+                panic!()
+            };
+            Ok(source_page)
+        };
+        assert_eq!(
+            capture("HTTPS://Origin.test:443/items")?.as_deref(),
+            Some("https://origin.test/items")
+        );
+        for page in [
+            "https://files.test/file",
+            "https://ORIGIN.test:443/get",
+            "https://origin.test/items?",
+            "https://origin.test/items#private",
+            "https://user@origin.test/items",
+            "file:///private",
+        ] {
+            assert!(capture(page)?.is_none());
+        }
+        let prefix = "https://origin.test/";
+        let limit = format!("{prefix}{}", "p".repeat(8192 - prefix.len()));
+        assert!(capture(&limit)?.is_some());
+        assert!(capture(&format!("{limit}p"))?.is_none());
+        assert!(capture(&format!("{prefix}{}", "é".repeat(1400)))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn store_checks_cover_all_review_and_capture_urls() -> Result<()> {
+        let ordinary = "https://example.org/file";
+        let blocked = "HTTPS://Part.GoogleVideo.com.:443/private";
+        for request in [
+            json!({"action":"review_links","urls":[ordinary,blocked]}),
+            json!({"action":"capture","url":blocked}),
+            json!({"action":"capture","url":ordinary,"original":blocked}),
+            json!({"action":"capture","url":ordinary,"source_page":blocked}),
+        ] {
+            assert!(read_value(request)?.store_excluded());
+        }
+        assert!(!read_value(json!({"action":"review_links","urls":[ordinary]}))?.store_excluded());
+        Ok(())
+    }
+
     #[test]
     fn queue_requests_are_strictly_scoped_to_one_valid_job() {
         let id = Uuid::new_v4();
-        let read_value = |v| read(&frame(&serde_json::to_vec(&v).unwrap())[..]);
         for bad in [
             json!({"action":"queue","history":true}),
             json!({"action":"queue","id":id}),

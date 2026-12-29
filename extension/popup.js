@@ -19,6 +19,7 @@ let connection = "checking";
 let hasMedia = false;
 let hasQueue = false;
 let hasControls = false;
+let hasSourcePages = false;
 let viewingQueue = false;
 let inspection = null;
 let sending = false;
@@ -162,6 +163,8 @@ async function connect() {
   hasMedia = reply?.media === true;
   hasQueue = reply?.queue === true;
   hasControls = hasQueue && reply?.controls === true && chrome.extension?.inIncognitoContext === false;
+  hasSourcePages = connection === "online" && reply.source_pages === true;
+  updateCapture();
   byId("connection").title = reply?.version ? "Rill " + reply.version : "";
   if (reply?.ok && reply.version) void checkLocalUpdate(reply.version);
   render();
@@ -516,20 +519,30 @@ async function loadTab() {
 }
 
 const captureSize = byId("capture-size");
+const remember = byId("rememberSourcePages");
+const sourceHint = byId("source-pages-hint").textContent;
 let savedMinimum = "0";
+let savedRemember = false;
 function updateCapture() {
   captureSize.hidden = !capture.checked;
   captureSize.disabled = capture.disabled || !capture.checked;
   byId("capture-hint").hidden = capture.checked;
+  // Let an opted-in user revoke the preference even if Rill is unavailable.
+  const row = byId("source-pages");
+  row.hidden = !capture.checked || chrome.extension?.inIncognitoContext !== false || (!hasSourcePages && !savedRemember);
+  remember.disabled = capture.disabled || row.hidden;
+  updateText("source-pages-hint", hasSourcePages ? sourceHint : "Connect a supported version of Rill to remember pages.");
 }
 
 async function loadCapture() {
   try {
-    const { capture: enabled = true, captureMinMB = 0 } =
-      await chrome.storage.local.get(["capture", "captureMinMB"]);
+    const { capture: enabled = true, captureMinMB = 0, rememberSourcePages } =
+      await chrome.storage.local.get(["capture", "captureMinMB", "rememberSourcePages"]);
     captureSize.value = String(captureMinMB);
     if (captureSize.selectedIndex < 0) captureSize.value = "0";
     savedMinimum = captureSize.value;
+    savedRemember = rememberSourcePages === true && chrome.extension?.inIncognitoContext === false;
+    remember.checked = savedRemember;
     capture.checked = enabled === true;
     capture.disabled = false;
   } catch {
@@ -542,25 +555,38 @@ async function loadCapture() {
 
 async function saveCapture(event) {
   const control = event.currentTarget;
+  if (control === remember && (!event.isTrusted || remember.disabled)) {
+    remember.checked = savedRemember;
+    return;
+  }
   const focused = document.activeElement === control;
   capture.disabled = true;
   updateCapture();
   byId("setting-error").textContent = "";
   try {
-    await chrome.storage.local.set({ capture: capture.checked, captureMinMB: Number(captureSize.value) });
-    savedMinimum = captureSize.value;
+    // Changing another preference must never opt someone in from a stale popup.
+    if (control === remember) {
+      const checked = remember.checked;
+      await chrome.storage.local.set({ rememberSourcePages: checked });
+      savedRemember = checked;
+    } else {
+      await chrome.storage.local.set({ capture: capture.checked, captureMinMB: Number(captureSize.value) });
+      savedMinimum = captureSize.value;
+    }
   } catch {
     if (control === capture) capture.checked = !capture.checked;
     captureSize.value = savedMinimum;
     byId("setting-error").textContent = "Couldn’t save your preference. Try again.";
   } finally {
     capture.disabled = false;
+    remember.checked = savedRemember;
     updateCapture();
-    if (focused && document.activeElement === document.body) control.focus();
+    if (focused && document.activeElement === document.body) (control.disabled ? capture : control).focus();
   }
 }
 capture.addEventListener("change", saveCapture);
 captureSize.addEventListener("change", saveCapture);
+remember.addEventListener("change", saveCapture);
 
 address.addEventListener("input", () => useSource(readLink(address.value)));
 byId("clear").addEventListener("click", () => {

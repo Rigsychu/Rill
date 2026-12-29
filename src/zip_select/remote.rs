@@ -142,14 +142,14 @@ impl<'a> Remote<'a> {
             remaining = remaining
                 .checked_sub(data.len() as u64)
                 .context("The server sent more ZIP bytes than requested")?;
-            let rate = self.pool.limiter.rate();
+            let rate = self.pool.effective_rate();
             let quantum = if rate == 0 {
                 128 * 1024
             } else {
                 (rate / 100).clamp(32, 128 * 1024) as usize
             };
             for chunk in data.chunks(quantum) {
-                self.pool.limiter.acquire(chunk.len()).await;
+                self.pool.acquire(chunk.len()).await;
                 write(chunk)?;
             }
         }

@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 use crate::{checksum, destination, links, names, quality};
 
+const MAX_CONCURRENT: usize = 12;
+
 // Match the editor in extension/themes.js. Persist plain RGB values only. Switching
 // back to a preset leaves the user's last custom palette available.
 pub(crate) const PALETTE_KEYS: [&str; 14] = [
@@ -71,6 +73,15 @@ impl ThemeColors {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileIcons {
+    #[default]
+    Outline,
+    Matte,
+    Violet,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -83,10 +94,12 @@ pub struct Settings {
     pub limit: u64,
     pub auto_resume: bool,
     pub tray: bool,
+    pub notifications: bool,
     pub keep_awake: bool,
     pub torrent_upload: bool,
     pub torrent_limit: u64,
     pub theme: String,
+    pub file_icons: FileIcons,
     pub palette: BTreeMap<String, String>,
 }
 impl Default for Settings {
@@ -100,10 +113,12 @@ impl Default for Settings {
             limit: 0,
             auto_resume: true,
             tray: true,
+            notifications: true,
             keep_awake: false,
             torrent_upload: false,
             torrent_limit: 256 * 1024,
-            theme: "dark".into(),
+            theme: "obsidian".into(),
+            file_icons: FileIcons::default(),
             palette: BTreeMap::new(),
         }
     }
@@ -150,7 +165,11 @@ impl Settings {
 
     /// Use only when opening a saved queue. New settings remain strictly validated.
     pub(crate) fn restore(value: serde_json::Value) -> (Self, bool) {
-        let mut settings = Self::default();
+        // Queues from before theme settings existed used the original dark palette.
+        let mut settings = Self {
+            theme: "dark".into(),
+            ..Self::default()
+        };
         let mut adjusted = !value.is_object();
         macro_rules! read {
             ($field:ident) => {
@@ -174,17 +193,19 @@ impl Settings {
         read!(limit);
         read!(auto_resume);
         read!(tray);
+        read!(notifications);
         read!(keep_awake);
         read!(torrent_upload);
         read!(torrent_limit);
         read!(theme);
+        read!(file_icons);
         read!(palette);
         if destination::check_syntax(&settings.folder).is_err() {
             settings.folder = destination::default_folder();
             adjusted = true;
         }
         if settings.validate_limits().is_err() {
-            settings.concurrent = settings.concurrent.clamp(1, 12);
+            settings.concurrent = settings.concurrent.clamp(1, MAX_CONCURRENT);
             settings.connections = settings.connections.clamp(1, 16);
             settings.retries = settings.retries.min(10);
             if settings.torrent_limit != 0
@@ -214,8 +235,8 @@ impl Settings {
     pub fn validate_limits(&self) -> Result<()> {
         crate::routing::check_syntax(&self.rules)?;
         ensure!(
-            (1..=12).contains(&self.concurrent),
-            "Choose 1–12 simultaneous downloads"
+            (1..=MAX_CONCURRENT).contains(&self.concurrent),
+            "Choose 1–{MAX_CONCURRENT} simultaneous downloads"
         );
         ensure!(
             (1..=16).contains(&self.connections),
@@ -269,6 +290,9 @@ impl Status {
 #[serde(default, deny_unknown_fields)]
 pub struct Add {
     pub urls: String,
+    pub batch_limit: Option<usize>,
+    pub filenames: BTreeMap<String, String>,
+    pub speed_limit: u64,
     pub mirrors: Vec<String>,
     pub media: Option<crate::media::Options>,
     pub zip: Option<crate::zip_select::Selection>,
@@ -283,6 +307,8 @@ pub struct Add {
     pub quality: Option<String>,
     #[serde(skip)]
     pub capture: Option<Capture>,
+    #[serde(skip)]
+    pub source_page: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -304,9 +330,23 @@ impl Capture {
     }
 }
 
+/// Every multi-file submission has a stable group for completion notices.
+/// A zero limit follows the current queue setting, including through restarts.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Batch {
+    pub id: Uuid,
+    pub limit: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<Batch>,
+    #[serde(default, skip_serializing_if = "is_unlimited")]
+    pub speed_limit: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_page: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirrors: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -324,6 +364,8 @@ pub struct Job {
     pub created: u64,
     pub scheduled: Option<u64>,
     pub finished: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<u64>,
     pub done: u64,
     pub total: Option<u64>,
     pub speed: u64,
@@ -350,8 +392,33 @@ pub struct Job {
     #[serde(default)]
     pub parts: Vec<f32>,
 }
+fn is_unlimited(rate: &u64) -> bool {
+    *rate == 0
+}
+
+pub(crate) fn validate_speed_limit(rate: u64, torrent: bool) -> Result<()> {
+    ensure!(
+        rate == 0 || (1024..=10_737_418_240).contains(&rate),
+        "Use a speed limit between 1 KB/s and 10 GB/s, or zero for unlimited"
+    );
+    ensure!(
+        !torrent || rate == 0 || (16_384..=u64::from(u32::MAX)).contains(&rate),
+        "Use 16 KB/s to 4,194,303 KB/s for a torrent, or zero for unlimited"
+    );
+    Ok(())
+}
+
 impl Job {
     pub(crate) fn validate_saved(&mut self) -> Result<()> {
+        if let Some(batch) = self.batch {
+            ensure!(batch.limit <= MAX_CONCURRENT, "Invalid saved batch limit");
+        }
+        validate_speed_limit(self.speed_limit, self.torrent.is_some())?;
+        self.source_page = self
+            .source_page
+            .take()
+            .filter(|_| self.capture.is_some() && self.status != Status::Completed)
+            .and_then(|page| links::source_page(&page, &self.url));
         if let Some(media) = &self.media {
             media.validate(self.quality.as_deref())?;
         }
@@ -414,6 +481,9 @@ impl Job {
     }
     pub fn stop(&mut self, status: Status) {
         self.status = status;
+        if status != Status::Queued {
+            self.retry_at = None;
+        }
         if let Some(info) = &mut self.torrent {
             info.up_speed = 0;
         }
@@ -464,6 +534,36 @@ impl Add {
             links::parse_batch(&self.urls)?
         };
         ensure!(!urls.is_empty(), "Enter a download link");
+        validate_speed_limit(self.speed_limit, torrent.is_some())?;
+        if let Some(limit) = self.batch_limit {
+            ensure!(
+                (1..=MAX_CONCURRENT).contains(&limit),
+                "Choose 1 to {MAX_CONCURRENT} downloads at once"
+            );
+        }
+        let mut filenames = BTreeMap::new();
+        if !self.filenames.is_empty() {
+            ensure!(
+                torrent.is_none() && self.zip.is_none() && self.filenames.len() <= urls.len(),
+                "Choose names only for the selected direct links"
+            );
+            let members: std::collections::HashSet<_> = urls.iter().collect();
+            for (raw, name) in self.filenames {
+                let url = links::normalize(&raw)?;
+                ensure!(
+                    members.contains(&url) && !quality::supported(&url),
+                    "Choose names only for the selected direct links"
+                );
+                ensure!(
+                    !name.is_empty() && name == names::sanitize(&name),
+                    "Choose a valid Windows file name without a path"
+                );
+                ensure!(
+                    filenames.insert(url, name).is_none(),
+                    "Choose one name per download"
+                );
+            }
+        }
         let mut checked = std::collections::HashSet::new();
         let custom = self
             .filename
@@ -514,6 +614,11 @@ impl Add {
         } else {
             urls.into_iter().map(|url| (url, None)).collect()
         };
+        // Group the actual outputs, including chosen ZIP members and playlists.
+        let batch = (items.len() > 1).then(|| Batch {
+            id: Uuid::new_v4(),
+            limit: self.batch_limit.unwrap_or(0).min(items.len()),
+        });
         let created = now();
         let scheduled = self.scheduled.filter(|&time| time > created);
         let status = if self.paused {
@@ -524,9 +629,20 @@ impl Add {
             Status::Queued
         };
         let route = crate::routing::resolver(settings);
+        // One selection applies to all video pages in a mixed list. Direct
+        // files in that list still go through the regular HTTP engine.
+        let video_batch = self.quality.is_some()
+            && items.len() > 1
+            && items.iter().any(|(url, _)| quality::supported(url));
         items
             .into_iter()
             .map(|(url, zip)| {
+                let custom = custom.or_else(|| filenames.get(&url).map(String::as_str));
+                let source_page = self
+                    .source_page
+                    .as_deref()
+                    .filter(|_| self.capture.is_some())
+                    .and_then(|page| links::source_page(page, &url));
                 ensure!(
                     quality::playlist_url(&url).is_none() || quality::supported(&url),
                     "Choose the videos from the playlist first"
@@ -541,10 +657,10 @@ impl Add {
                         );
                         Some(q.to_owned())
                     }
-                    (false, Some(_)) => {
+                    (false, Some(_)) if !video_batch => {
                         anyhow::bail!("A video quality needs a YouTube or X post URL")
                     }
-                    (false, None) => None,
+                    (false, _) => None,
                 };
                 if let Some(media) = &self.media {
                     media.validate(quality.as_deref())?;
@@ -590,6 +706,9 @@ impl Add {
                     .or_else(|| torrent.as_ref().and_then(|t| t.size));
                 Ok(Job {
                     id: Uuid::new_v4(),
+                    batch,
+                    speed_limit: self.speed_limit,
+                    source_page,
                     mirrors: mirrors.clone(),
                     media: self.media.clone(),
                     zip,
@@ -603,6 +722,7 @@ impl Add {
                     scheduled,
                     status,
                     finished: None,
+                    retry_at: None,
                     done: 0,
                     total,
                     speed: 0,
@@ -652,22 +772,50 @@ pub(crate) struct Recovery {
 /// The transfer task owns updates. The queue actor takes brief snapshots and
 /// never holds this lock during disk or network I/O.
 #[derive(Clone)]
-pub struct Live(Arc<Mutex<Job>>);
+pub struct Live {
+    job: Arc<Mutex<Job>>,
+    pub(crate) connections: crate::http::Connections,
+}
 impl Live {
     pub fn new(job: Job) -> Self {
-        Self(Arc::new(Mutex::new(job)))
+        Self {
+            job: Arc::new(Mutex::new(job)),
+            connections: Default::default(),
+        }
     }
     pub fn get(&self) -> Job {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.job.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     pub fn update(&self, f: impl FnOnce(&mut Job)) {
-        f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        f(&mut self.job.lock().unwrap_or_else(|e| e.into_inner()));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_icons_preserve_existing_themes_and_default_to_outline() {
+        let fresh = Settings::default();
+        assert_eq!(fresh.theme, "obsidian");
+        assert_eq!(fresh.file_icons, FileIcons::Outline);
+        assert_eq!(Settings::restore(serde_json::json!({})).0.theme, "dark");
+        let (older, adjusted) = Settings::restore(serde_json::json!({"theme":"obsidian"}));
+        assert!(!adjusted);
+        assert_eq!(older.file_icons, FileIcons::Outline);
+        for style in [FileIcons::Outline, FileIcons::Matte, FileIcons::Violet] {
+            let mut saved = serde_json::to_value(&older).unwrap();
+            saved["file_icons"] = serde_json::to_value(style).unwrap();
+            let (settings, adjusted) = Settings::restore(saved);
+            assert!(!adjusted);
+            assert_eq!(settings.theme, "obsidian");
+            assert_eq!(settings.file_icons, style);
+        }
+        let (repaired, adjusted) = Settings::restore(serde_json::json!({"file_icons":"unknown"}));
+        assert!(adjusted);
+        assert_eq!(repaired.file_icons, FileIcons::Outline);
+    }
 
     #[test]
     fn themes_preserve_saved_colors_and_existing_download_preferences() {
@@ -776,5 +924,45 @@ mod tests {
         assert_eq!(jobs.len(), 2);
         assert!(jobs[0].quality.is_none());
         assert_eq!(jobs[1].quality.as_deref(), Some("best"));
+    }
+    #[test]
+    fn filenames_follow_normalized_members_and_batches_can_follow_default_slots() {
+        let settings = Settings::default();
+        let mut a = args("https://files.test/1#download\nhttps://files.test/2");
+        a.filenames
+            .insert("https://FILES.test:443/1".into(), "First.pdf".into());
+        let jobs = a.clone().prepare(&settings).unwrap();
+        assert_eq!(jobs[0].name, "First.pdf");
+        assert!(jobs[0].custom_name && !jobs[1].custom_name);
+        assert_eq!(jobs[0].batch.unwrap().id, jobs[1].batch.unwrap().id);
+        assert_eq!(jobs[1].batch.unwrap().limit, 0);
+        for (link, name) in [
+            ("https://files.test/3", "extra.zip"),
+            ("https://files.test/2", "../unsafe.bin"),
+            ("https://files.test/1#again", "conflict.png"),
+        ] {
+            let mut bad = a.clone();
+            bad.filenames.insert(link.into(), name.into());
+            assert!(bad.prepare(&settings).is_err());
+        }
+    }
+    #[test]
+    fn batch_quality_only_applies_to_video_pages() {
+        let mut a = args(
+            "https://example.org/p.bin\nhttps://youtu.be/abcdefghijk\nhttps://x.com/user/status/12345",
+        );
+        a.quality = Some("height:720".into());
+        a.batch_limit = Some(2);
+        let settings = Settings::default();
+        let jobs = a.clone().prepare(&settings).unwrap();
+        assert_eq!(jobs[0].quality, None);
+        let group = jobs[0].batch.unwrap();
+        assert_eq!(group.limit, 2);
+        for video in &jobs[1..] {
+            assert_eq!(video.quality.as_deref(), Some("height:720"));
+            assert_eq!(video.batch.unwrap().id, group.id);
+        }
+        a.urls = "https://example.org/a\nhttps://example.org/b".into();
+        assert!(a.prepare(&settings).is_err());
     }
 }

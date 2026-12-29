@@ -1,12 +1,14 @@
 //! Admit alternate copies before committing a single byte from them. ETags
 //! are scoped to origins. Size and several samples guard against mixing up
 //! releases. A publisher-supplied SHA-256 verifies the entire assembled file.
+use super::budget::{Permit, Turn};
 use super::{Arc, Duration, IF_RANGE, Pool, RANGE, Result, SegmentSession, ensure, probe};
 use futures_util::{StreamExt, stream};
 
 pub(super) struct Source {
     pub url: String,
     pub tag: String,
+    origin: url::Origin,
 }
 
 pub(super) struct Sources {
@@ -20,6 +22,7 @@ impl Sources {
         let primary = Arc::new(Source {
             url: session.meta.final_url.clone(),
             tag: session.tag.into(),
+            origin: session.origin.clone(),
         });
         let mut result = Self {
             items: vec![Some(primary.clone())],
@@ -55,6 +58,7 @@ impl Sources {
                         return None;
                     }
                     let source = Source {
+                        origin: reqwest::Url::parse(&meta.final_url).ok()?.origin(),
                         url: meta.final_url,
                         tag,
                     };
@@ -87,7 +91,7 @@ impl Sources {
 
     // Give each source a chance. Once all are busy, a productive source
     // can immediately request another block on the connection it just freed.
-    pub fn take(&mut self) -> (usize, Arc<Source>) {
+    fn take(&mut self) -> (usize, Arc<Source>) {
         let n = self.items.len();
         if self.next >= n {
             while let Some(index) = self.ready.pop() {
@@ -103,6 +107,29 @@ impl Sources {
                 return (index, source.clone());
             }
         }
+    }
+
+    /// A busy mirror must not hold up a different origin with spare capacity.
+    pub fn admit<'a>(&mut self, turn: &mut Turn<'a>) -> Option<(usize, Arc<Source>, Permit<'a>)> {
+        let (index, source) = self.take();
+        if let Some(slot) = turn.try_enter(&source.origin) {
+            return Some((index, source, slot));
+        }
+        self.items.iter().enumerate().find_map(|(i, candidate)| {
+            let fallback = candidate.as_ref()?;
+            if fallback.origin == source.origin {
+                return None;
+            }
+            let slot = turn.try_enter(&fallback.origin)?;
+            Some((i, fallback.clone(), slot))
+        })
+    }
+
+    pub fn has_spare(&self, turn: &Turn<'_>) -> bool {
+        self.items
+            .iter()
+            .flatten()
+            .any(|s| turn.has_spare(&s.origin))
     }
 
     pub fn prefer(&mut self, index: usize) {
@@ -124,7 +151,9 @@ impl Source {
     async fn samples(&self, pool: &Pool, total: u64) -> Result<Vec<u8>> {
         const WINDOW: u64 = 4096;
         let mut sample = Vec::with_capacity(3 * WINDOW as usize);
+        let mut turn = Turn::new(pool);
         for start in [0, (total - WINDOW) / 2, total - WINDOW] {
+            let _slot = turn.enter(&self.origin).await;
             let end = start + WINDOW - 1;
             let mut resp = pool
                 .client
@@ -145,7 +174,7 @@ impl Source {
                     chunk.len() <= expected - sample.len(),
                     "Oversized mirror sample"
                 );
-                pool.limiter.acquire(chunk.len()).await;
+                pool.acquire(chunk.len()).await;
                 sample.extend_from_slice(&chunk);
             }
             ensure!(sample.len() == expected, "Incomplete mirror sample");

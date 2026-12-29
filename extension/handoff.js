@@ -11,6 +11,17 @@ document.addEventListener("keydown", (event) => {
 async function showHandoff() {
   const ticket = location.hash.slice(1);
   const data = await chrome.runtime.sendMessage({ ticket }).catch(() => null);
+  const selectionNotices = {
+    selectionPrivate: ["Use a regular window", "Sending a selection of links to Rill is unavailable in private windows."],
+    selectionUnavailable: ["Couldn’t read the selection", "Select links on a regular web page and try again, or copy the addresses into New download in Rill."],
+    selectionEmpty: ["No supported links selected", "Highlight the links or their HTTP or HTTPS addresses, then right-click the selection."],
+    selectionLarge: ["Selection too large", "Select fewer or shorter links. Rill accepts up to 1,000 links, 16 KiB per address and 128 KiB per message."],
+    selectionFailed: ["No confirmation from Rill", "Check for the New download window before retrying. If it’s missing, update Rill and enable browser integration."],
+  };
+  if (Object.hasOwn(selectionNotices, data?.notice)) {
+    [heading.textContent, detail.textContent] = selectionNotices[data.notice];
+    return;
+  }
   if (data?.notice === "unsupported") {
     heading.textContent = "Rill can’t open this link";
     detail.textContent = "Choose an HTTP or HTTPS link, or a BitTorrent v1 magnet link with a valid info hash.";

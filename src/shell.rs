@@ -20,7 +20,8 @@ pub enum DownloadApp {
 }
 
 pub use platform::{
-    local_file, mark_download, open_app, open_file, open_folder, open_store, reveal, reveal_folder,
+    local_file, mark_download, open_app, open_file, open_folder, open_source_page, open_store,
+    reveal, reveal_folder,
 };
 
 #[cfg(windows)]
@@ -316,6 +317,28 @@ mod platform {
     /// cannot pass an address, parameters or a shell verb.
     pub fn open_store() -> Result<()> {
         let url = crate::registration::store_page().context("This build has no Store pairing")?;
+        browser(url.to_owned()).context("Could not open the Chrome Web Store")
+    }
+
+    /// Read the destination from a captured job. A renderer request can name
+    /// only an existing job, never a shell destination.
+    pub fn open_source_page(job: &crate::model::Job) -> Result<()> {
+        let page = job
+            .source_page
+            .as_deref()
+            .filter(|_| {
+                job.capture.is_some()
+                    && matches!(
+                        job.status,
+                        crate::model::Status::Paused | crate::model::Status::Failed
+                    )
+            })
+            .and_then(|p| crate::links::source_page(p, &job.url))
+            .context("No saved source page is available for this download")?;
+        browser(page)
+    }
+
+    fn browser(url: String) -> Result<()> {
         on_shell_thread(move || {
             let url = wide(url);
             let mut info = SHELLEXECUTEINFOW {
@@ -326,11 +349,11 @@ mod platform {
                 lpFile: url.as_ptr(),
                 ..Default::default()
             };
-            // SAFETY: this fixed, NUL-terminated URL and COM apartment remain
+            // SAFETY: this checked, NUL-terminated URL and COM apartment remain
             // live through ShellExecuteExW. Windows handles default browser selection.
             if unsafe { ShellExecuteExW(&mut info) } == 0 {
                 return Err(io::Error::last_os_error())
-                    .context("Could not open the Chrome Web Store");
+                    .context("Could not open the default browser");
             }
             Ok(())
         })
@@ -650,6 +673,9 @@ mod platform {
     }
 
     pub fn open_store() -> Result<()> {
+        bail!("Browser integration is available only on Windows")
+    }
+    pub fn open_source_page(_: &crate::model::Job) -> Result<()> {
         bail!("Browser integration is available only on Windows")
     }
 

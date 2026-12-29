@@ -5,6 +5,62 @@ dialog[data-modal=add] .dialog-main :is(button,input,textarea,select) {scroll-ma
 dialog[data-modal=add] .textlink {min-height:24px}
 #link-block>.lbl {flex-wrap:wrap}
 #link-block>.lbl>.flex {flex-wrap:wrap;gap:5px}
+#row-mode {font-weight:600}
+#link-rows {border:1px solid var(--strong);border-radius:8px;overflow:auto;max-height:clamp(138px,36vh,208px);background:var(--field)}
+.link-row {display:flex;align-items:center;gap:6px;min-height:36px;padding:0 5px}
+.link-row+.link-row {border-top:1px solid var(--border)}
+.link-index {width:25px;text-align:center;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+dialog[data-modal=add] .link-row input[type=text] {flex:1;background:transparent;box-shadow:none;border:0;outline:none;padding:6px 0;font-size:12.5px}
+.link-row .quiet {width:25px;height:25px;color:var(--muted)}
+.link-row .quiet:hover {color:var(--text);background:var(--tint-hover)}
+.link-row:has(input:focus) {background:var(--tint);box-shadow:inset 2px 0 var(--accent)}
+.link-row:focus-within .link-index {font-weight:600;color:var(--accent)}
+.link-badge {font-size:11px;color:var(--yellow)}
+.link-badge:empty {display:none}
+.link-row[data-flag=invalid] :is(.link-badge,.link-index) {color:var(--danger)}
+#batch-tools {display:flex;align-items:center;flex-wrap:wrap;gap:5px}
+#batch-tools:not(:has(> :not([hidden]))) {display:none}
+#batch-tools:not([hidden]) {margin-top:5px}
+#add-link {margin-left:-4px;flex-shrink:0}
+#batch-note {font-size:12px;color:var(--sub);margin-left:auto;min-width:0;overflow-wrap:anywhere}
+#browser-selection {margin-top:0}
+#link-block.reviewing > :is(.lbl,#urls,#link-rows,#batch-tools),#link-block.reviewing ~ #custom-name {display:none}
+#file-review {min-width:0}
+.review-toolbar {display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0;font-size:12px}
+#edit-links {margin-left:-5px;font-weight:600}
+#name-hint {font-size:11.5px;color:var(--sub);margin-right:4px}
+#edit-links svg,#review-prev svg {transform:rotate(180deg)}
+#file-review #review-filter {width:auto;max-width:100%;font-size:12px;padding:4px 6px;height:30px}
+.review-box {margin:7px 0 5px;border-radius:8px;overflow:hidden;border:1px solid var(--strong);background:var(--field)}
+.review-header {min-height:32px;background:var(--muted-bg);padding:3px 9px;border-bottom:1px solid var(--border);gap:9px}
+#review-count {font-variant-numeric:tabular-nums;font-weight:600;flex-basis:90px}
+#review-pages {gap:3px;font-size:11.5px;color:var(--sub);font-variant-numeric:tabular-nums}
+#review-pages .quiet {width:23px;height:23px;color:var(--sub)}
+#review-list {max-height:clamp(146px,100vh - 503px,245px);overflow:auto;text-align:center;color:var(--sub);font-size:12px;line-height:38px}
+.review-item {display:flex;align-items:center;gap:9px;padding:4px 9px 5px;min-width:0;text-align:left;line-height:1.35}
+.review-index {font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;min-width:15px;text-align:center}
+.review-item .file-badge {width:25px;height:25px}
+.review-item:has(input[type=checkbox]:not(:checked)) .file-badge {opacity:.55}
+.review-item+.review-item {border-top:1px solid var(--border)}
+.review-item:hover {background:var(--hover)}
+.review-item:focus-within {background:var(--tint);box-shadow:inset 2px 0 var(--accent)}
+.review-item:has(input[type=checkbox]:not(:checked)) .grow {opacity:.64}
+#file-review .review-item input[type=text] {display:block;padding:1px 2px;margin:0 0 0 -3px;height:23px;border:1px solid transparent;border-radius:4px;background:transparent;color:var(--accent);font-size:12.5px;font-weight:600;min-width:0;box-shadow:none}
+#file-review .review-item input[type=text]::placeholder {opacity:1;color:var(--text)}
+#file-review .review-item input[type=text]:enabled:hover {border-color:var(--strong)}
+#file-review .review-item input[type=text]:focus {color:var(--text);background:var(--field);border-color:var(--accent)}
+#file-review .review-item input[aria-invalid=true] {border-color:var(--danger);color:var(--danger)}
+.review-meta {font-size:11.5px;color:var(--sub);font-variant-numeric:tabular-nums}
+.review-match {max-width:33%;overflow-wrap:anywhere;text-align:right;color:var(--yellow);font-size:11px}
+.review-match:empty {display:none}
+.review-item.warning .review-meta,#review-note.warning {color:var(--danger)}
+#check-files {margin-left:-5px;font-weight:600}
+#check-files.checked {color:var(--green);opacity:1}
+#review-note {color:var(--sub);text-align:right;font-size:11.5px;line-height:1.4;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#batch-settings {width:125px}
+#batch-info {margin-top:-7px;color:var(--sub)}
+.line:has(#batch-settings:not([hidden])):has(#when:not([hidden])) {flex-wrap:wrap}
+.line:has(#batch-settings:not([hidden])) #when {flex-basis:100%}
 #linkhint,#quality-hint {overflow-wrap:anywhere}
 #source-actions {display:flex;align-items:center;gap:8px;margin-top:7px;padding:5px 7px 5px 10px;background:var(--tint);border-radius:6px;color:var(--sub);font-size:12px}
 #source-icon {display:flex;color:var(--accent)}
@@ -51,12 +107,28 @@ dialog[data-modal=add] .textlink {min-height:24px}
   dialog[data-modal=add] .end {padding-block:11px}
   #urls {min-height:58px;height:58px}
   #picker-list {max-height:112px}
+  dialog[data-modal=add] .link-row input[type=text] {height:30px;padding-block:4px}
+  .link-row {min-height:31px}
+  dialog[data-modal=add] .dialog-main:has(#link-rows:not([hidden])) {gap:9px;padding-bottom:10px}
+  #link-rows {max-height:162px}
+  dialog[data-modal=add] .dialog-main:has(#file-review) {gap:7px;padding-block:2px 8px}
+  #browser-selection {line-height:1.3}
+  #file-review #review-filter {height:26px;padding-block:2px}
+  .review-box {margin:4px 0 3px}
+  #review-list {max-height:clamp(122px,100vh - 438px,194px)}
+  .review-item {padding-block:2px}
+  #file-review .review-item input[type=text] {height:20px}
+  #link-block.reviewing ~ :is(.add-folder,.line) .lbl {margin-bottom:4px}
+  #link-block.reviewing ~ :is(.add-folder,.line) :is(#save-to,#browse,select) {height:33px;padding-block:5px}
+  #batch-info {margin-top:-4px}
 }
 @media(max-width:480px) {
   dialog[data-modal=add] .dialog-main {padding-inline:15px}
   dialog[data-modal=add] .line {flex-direction:column;gap:10px}
   dialog[data-modal=add] .line>.grow {width:100%}
   #link-block>.lbl>.flex {margin-left:-5px}
+  #batch-settings {width:100%}
+  #review-note {flex-basis:170px}
   #source-actions {flex-wrap:wrap}
   #source-actions .grow {min-width:100px}
   .picker-bar {flex-wrap:wrap;gap:5px}

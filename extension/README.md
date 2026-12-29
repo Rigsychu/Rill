@@ -30,6 +30,10 @@ The default queue summary contains only an active count, speed and combined prog
 
 ## Send a link
 
+To collect a batch, highlight links or written URLs on a regular web page, then right-click **Send selected links to Rill**. This one-time action uses access to the current tab. It works with **Download buttons** off. The desktop shows a review with counts for repeats and unsupported addresses. Filter by file type, edit direct file names and select the files to keep. **Check files** contacts the selected sites for metadata and may consume a one-time link. Simply opening the review makes no file request.
+
+For several files, **At once** sets this batch’s concurrency. Use **Speed limit** to set a cap for each file. Update both the app and extension for these features.
+
 - Right-click an HTTP or HTTPS link and choose **Download link with Rill**. On a linked image, **Download image with Rill** selects the image itself. Direct audio and video addresses work the same way.
 - In a regular window, right-click a BitTorrent v1 magnet link and choose **Download link with Rill**. Review it in Rill’s **New download** window and confirm to start. The extension leaves ordinary magnet clicks alone, even with **Take over downloads** on. Private windows cannot send magnets.
 - On a YouTube video or X/Twitter post, right-click the page background and choose **Save media with Rill**. This sends the page address. A player’s own menu can hide the browser menu.
@@ -52,6 +56,8 @@ If sending a media request gets interrupted, the extension asks Rill for a yes/n
 Buttons appear only on the main page, outside embedded frames. Protected media is unsupported. On sites outside YouTube and X/Twitter, Rill skips `blob:` streams.
 
 ## Capture and privacy
+
+**Remember source pages** starts off. When you turn it on, Rill can retain an eligible referring page for future automatic handoffs. Only the origin and path are kept. These may still identify a private page. If the link expires, use **Get a fresh link** on the partial file to return to the website. Rill clears the saved page from its queue and regular backup when the download finishes or you remove the job.
 
 Capture pauses eligible HTTP and HTTPS downloads, sends the original and final URL, filename and known size to the local `com.rill.downloads` host, and cancels the browser transfer only after Rill confirms. If confirmation fails, the extension tries to resume the browser download. Check both queues before retrying. Private windows, other extensions’ downloads and files that finish too quickly stay in the browser.
 

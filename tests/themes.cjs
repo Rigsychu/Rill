@@ -37,7 +37,7 @@ test("ids and palette keys match the native settings contract", () => {
   for (const { id, palette } of T.themes) if (id !== "system") assert.ok(T.normalize(palette), id);
 });
 
-test("the tray-only launch, live window and sidebar use the same swatches", () => {
+test("the tray-only launch and live window use the same palette swatches", () => {
   const rust = readFileSync(join(__dirname, "../src/model.rs"), "utf8");
   const root = fakeRoot();
   for (const { id, palette } of T.themes) {

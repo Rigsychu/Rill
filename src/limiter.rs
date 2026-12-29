@@ -9,6 +9,14 @@ use tokio::time::{Instant, timeout_at};
 // timer wakeups, especially when the rate is only a few bytes per second.
 const BYTE: u128 = 1_000_000_000;
 
+/// Combine two independently optional caps. A zero cap imposes no limit.
+pub(crate) fn effective(global: u64, file: u64) -> u64 {
+    match (global, file) {
+        (0, rate) | (rate, 0) => rate,
+        _ => global.min(file),
+    }
+}
+
 #[derive(Debug)]
 struct Bucket {
     updated: Instant,

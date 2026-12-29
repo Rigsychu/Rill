@@ -96,7 +96,9 @@ def run(root):
         state, files = Path(temp) / "state", Path(temp) / "files"
         state.mkdir()
         files.mkdir()
-        settings = {"folder": str(files), "tray": True, "concurrent": 2, "connections": 1, "retries": 0}
+        # Each file can ask for two ranges. Both sets must reach the gate
+        # before either response is released under the shared site budget.
+        settings = {"folder": str(files), "tray": True, "concurrent": 2, "connections": 4, "retries": 0}
         (state / "queue.json").write_text(json.dumps({"settings": settings, "jobs": []}), encoding="utf-8")
 
         name = "RillTrayTest" + uuid4().hex

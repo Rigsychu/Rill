@@ -108,6 +108,27 @@ class Origin(ThreadingHTTPServer):
         with self._lock:
             self._requests.append(entry)
 
+    @contextmanager
+    def hold_responses(self, count, *, segments=False):
+        """Block before sending headers to prove requests overlap without timing guesses."""
+        record = self.record
+        release, ready = threading.Event(), threading.Event()
+
+        def hold(entry):
+            record(entry)
+            if segments and not entry["if_range"]:
+                return
+            if sum(1 for r in self.requests if not segments or r["if_range"]) >= count:
+                ready.set()
+            release.wait(10)
+
+        self.record = hold
+        try:
+            yield ready
+        finally:
+            self.record = record
+            release.set()
+
     def handle_error(self, request, client_address):
         # Pausing or abandoning a full-body probe routinely closes the socket.
         import sys

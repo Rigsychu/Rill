@@ -85,8 +85,6 @@ window.RillMini = function RillMini(options) {
     bar = meter.firstElementChild;
     const grip = $("mini-grip");
     const mark = document.querySelector(".brand-icon").cloneNode(true);
-    mark.querySelector("linearGradient").id = "mini-shine";
-    mark.querySelector('[fill="url(#mark-shine)"]').setAttribute("fill", "url(#mini-shine)");
     grip.prepend(mark);
     if (!CSS.supports("app-region", "drag")) {
       grip.onmousedown = (e) => {

@@ -2,10 +2,80 @@
 //! The coordinator and all writes run in the same task, so changing a boundary
 //! cannot interleave with a synchronous write and counter update.
 use super::{Arc, AtomicU64, CancellationToken, Duration, Instant, Relaxed, Span};
-use std::collections::HashMap;
+use crate::speed::Speed;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Mutex,
+};
 
 pub(super) const MAX_BLOCKS: usize = 2048;
 const MIN_TAIL: u64 = 256 * 1024;
+
+/// One entry per outstanding HTTP range, including a helper that has taken
+/// the unwritten tail of a larger range. Sampling reads the existing atomic
+/// counters. No extra synchronization is needed on the write path.
+#[derive(Clone, Default)]
+pub(crate) struct Connections(Arc<Mutex<BTreeMap<usize, Reading>>>);
+
+struct Reading {
+    block: Arc<Block>,
+    meter: Speed,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct Channel {
+    done: u64,
+    total: u64,
+    speed: u64,
+}
+
+/// Scoping the registration to the fetch future also handles cancellation,
+/// sharing a slot with another job and falling back to a single stream.
+pub(super) struct Observed<'a> {
+    owner: &'a Connections,
+    index: usize,
+}
+
+impl Drop for Observed<'_> {
+    fn drop(&mut self) {
+        self.owner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.index);
+    }
+}
+
+impl Connections {
+    pub(super) fn track(&self, index: usize, block: &Arc<Block>) -> Observed<'_> {
+        let mut meter = Speed::default();
+        meter.sample(Instant::now(), block.done());
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            index,
+            Reading {
+                block: block.clone(),
+                meter,
+            },
+        );
+        Observed { owner: self, index }
+    }
+
+    pub(crate) fn snapshot(&self, now: Instant) -> Vec<Channel> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+            .map(|lane| {
+                let done = lane.block.done();
+                Channel {
+                    done,
+                    total: lane.block.length.load(Relaxed),
+                    speed: lane.meter.sample(now, done),
+                }
+            })
+            .collect()
+    }
+}
 
 struct Group {
     index: usize,
@@ -178,6 +248,35 @@ impl Balancer {
 mod tests {
     use super::*;
     const M: u64 = 1024 * 1024;
+
+    #[test]
+    fn connection_readings_follow_splits_and_expire_with_the_fetch() {
+        let lanes = Connections::default();
+        let parent = Block::new(
+            0,
+            Span {
+                start: 0,
+                end: 8 * M - 1,
+            },
+            M,
+        );
+        let first = lanes.track(0, &parent);
+        let at = Instant::now() + Duration::from_secs(1);
+        assert_eq!(lanes.snapshot(at)[0].speed, 0);
+        let helper = parent.split(2 * M);
+        let second = lanes.track(1, &helper);
+        parent.written.fetch_add(M, Relaxed);
+        let both = lanes.snapshot(at + Duration::from_secs(1));
+        assert_eq!(
+            (both[0].done, both[0].total, both[0].speed),
+            (2 * M, 3 * M, M)
+        );
+        assert_eq!((both[1].done, both[1].total, both[1].speed), (0, 5 * M, 0));
+        drop(first);
+        assert_eq!(lanes.snapshot(at + Duration::from_secs(2)).len(), 1);
+        drop(second);
+        assert!(lanes.snapshot(Instant::now()).is_empty());
+    }
 
     #[test]
     fn rebalances_only_slow_ranges_and_preserves_progress() {

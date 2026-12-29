@@ -316,6 +316,11 @@ test("names, folders, notes, errors and warnings are shown literally on every de
   literal(a);
 
   row.querySelector(".file").click();
+  assert.equal(a.get("inspect-name").textContent, label("name"));
+  assert.equal(a.get("inspect-note").textContent, label("error"));
+  assert.equal(a.get("inspect-to").textContent, label("folder"));
+  assert.equal(a.get("dialog").open, false);
+  await a.click("inspect-details");
   assert.equal(a.get("detail-name").textContent, label("name"));
   assert.equal(a.get("detail-error").textContent, label("error"));
   assert.ok(a.get("dialog").textContent.includes(label("folder")));
@@ -324,7 +329,7 @@ test("names, folders, notes, errors and warnings are shown literally on every de
   assert.ok(a.get("dialog").textContent.includes(label("name")) && a.get("dialog").textContent.includes(label("note")));
   literal(a);
   await a.click("cancel");
-  await a.click("remove");
+  await a.click("inspect-remove");
   assert.ok(a.get("dialog").textContent.includes(label("name")));
   literal(a);
   await a.click("cancel");
@@ -522,6 +527,21 @@ test("removing downloads needs confirmation and names exactly the selected items
   assert.deepEqual(a.sent("action"), [{ cmd: "action", action: "remove", ids: ["job-2"] }]);
 });
 
+test("fresh links open only the saved page for a confirmed job", async () => {
+  const j = job({ status: "failed", done: 128, total: 1024, expired: true, source_page: "https://files.example.test/original" });
+  const a = await app({ jobs: [j] });
+  a.doc.querySelectorAll(".item")[0].querySelector(".file").click();
+  await a.click("inspect-details");
+  await a.click("renew-link");
+  assert.equal(a.get("dialog-title").textContent, "Get a fresh link");
+  assert.match(a.get("dialog").textContent, /files\.example\.test/);
+  assert.equal(a.sent("open_source").length, 0);
+  await a.click("open-source");
+  assert.deepEqual(a.sent("open_source"), [{ cmd: "open_source", job: j.id, confirmed: true }]);
+  assert.ok(a.get("dialog").open);
+  assert.equal(a.sent("renew_link").length, 0);
+});
+
 test("links handed over by the browser wait in the form until the user downloads them", async () => {
   const a = await app({ answers: { add: () => ["job-9"] } });
   a.rill.prefill("https://example.test/one");
@@ -610,6 +630,7 @@ test("refreshing a partial keeps errors in the form and uses only the selected j
     answers: { renew_link: () => { if (++attempts === 1) throw new Error("Version changed"); } },
   });
   a.doc.querySelectorAll(".file")[0].click();
+  await a.click("inspect-details");
   assert.equal(a.get("renew-link").hidden, false);
   await a.click("renew-link");
   assert.equal(a.get("dialog").dataset.modal, "renew");
@@ -647,6 +668,7 @@ test("private torrent links and internal file identifiers are not offered for co
   for (const [more, offered] of [[{}, true], [{ private: true }, false], [{ from_file: true }, false]]) {
     const a = await app({ jobs: [job({ url: magnet, torrent: { ...torrent, ...more } })] });
     a.doc.querySelectorAll(".file")[0].click();
+    await a.click("inspect-details");
     assert.equal(!!a.get("copy-link"), offered);
     await a.click("cancel");
     a.doc.querySelectorAll(".more")[0].click();

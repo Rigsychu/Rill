@@ -8,6 +8,7 @@ with fixture() as f, tempfile.TemporaryDirectory(dir=base,ignore_cleanup_errors=
     profile=path/'state'
     with app(profile) as (page, errors):
         loc=page.locator
+        assert loc('html').get_attribute('data-theme') == 'obsidian'
         def click(selector):
             loc(selector).first.click()
         def wait(s):
@@ -50,6 +51,7 @@ with fixture() as f, tempfile.TemporaryDirectory(dir=base,ignore_cleanup_errors=
         page.wait_for_timeout(1900)
         screenshot(page,"transfers")
         click('.item[data-status=paused] .file')
+        click("#inspect-details")
         wait("#detail-main")
         screenshot(page,"detail")
         click('#detail-main')
@@ -62,6 +64,7 @@ with fixture() as f, tempfile.TemporaryDirectory(dir=base,ignore_cleanup_errors=
         click("[data-view='completed']")
         assert loc(".item").count()>=2
         click(".file")
+        click("#inspect-details")
         click("#verify")
         page.wait_for_timeout(550)
         loc('#sha:not(:empty)').wait_for()
@@ -77,7 +80,9 @@ with fixture() as f, tempfile.TemporaryDirectory(dir=base,ignore_cleanup_errors=
         click("#accept")
         wait("#empty")
         assert (dest/'manual.pdf').read_bytes()==payload(350485)
-        click("[data-view='all']")
+        click("#empty-button")
+        wait(".item")
+        assert loc("#search").input_value() == ""
         click('#sort')
         page.get_by_role("menuitemradio",name="Name", exact=True).click()
         click("#settings")
@@ -87,7 +92,7 @@ with fixture() as f, tempfile.TemporaryDirectory(dir=base,ignore_cleanup_errors=
         wait("html.light")
         page.set_viewport_size({"width":820,"height":560})
         screenshot(page,"compact")
-        assert not page.evaluate('''[...document.querySelectorAll('#sidebar,main,.item,.columns,header,footer')].filter(e=>e.clientWidth+1<e.scrollWidth).map(e=>[e.className,e.clientWidth,e.scrollWidth])''')
+        assert not page.evaluate('''[...document.querySelectorAll('#workspace,main,.item,.columns,header,footer')].filter(e=>e.clientWidth+1<e.scrollWidth).map(e=>[e.className,e.clientWidth,e.scrollWidth])''')
         click('#options')
         screenshot(page,"menu")
         close()

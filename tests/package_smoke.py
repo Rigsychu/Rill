@@ -90,9 +90,10 @@ def verify():
             for file in source.iterdir():
                 assert (root / "extension" / file.name).read_bytes() == file.read_bytes()
             assert (root / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
-            assert json.loads((root / "extension/manifest.json").read_text("utf-8"))["version"] == "0.5.0"
+            assert json.loads((root / "extension/manifest.json").read_text("utf-8"))["version"] == "0.6.0"
             assert request(exe,state,{"action":"ping"},"a"*32)["ok"] is False
-            assert request(exe,state,{"action":"ping"}) == {"ok":True,"media":full,"version":"0.5.0","queue":True,"controls":True}
+            assert request(exe,state,{"action":"ping"}) == {"ok":True,"media":full,"version":"0.6.0","queue":True,
+                                                       "controls":True,"review_links":True,"source_pages":True}
             if store := (ROOT / "assets/store-extension-id.txt").read_text("ascii").strip():
                 assert request(exe,state,{"action":"ping"},store)["ok"]
                 blocked = "https://www.youtube.com/watch?v=abcdefghijk"

@@ -28,6 +28,8 @@
   const torrentFile = (j) => j.status === "completed" && !j.torrent && /\.torrent$/i.test(j.name);
   const canRenew = (j) => !j.torrent && !j.quality && !j.zip && j.done > 0
     && j.total > j.done && ["paused", "failed"].includes(j.status);
+  const renewTitle = (j) => j.source_page ? "Get a fresh link" : "Refresh download link";
+  const canLimit = (j) => !["completed", "verifying"].includes(j.status);
   const hasMagnet = (raw) => /^\s*magnet:/im.test(raw);
   const source = (j) => (j.torrent || hasMagnet(j.url) ? "BitTorrent" : fmt.host(j.url));
   const plural = (n, name) => n + " " + name + (n === 1 ? "" : "s");
@@ -80,7 +82,9 @@
     status: "Status",
   };
   const filter = { view: "all", category: "all", search: "", sort: "queue", desc: false };
-  const graph = new SpeedGraph($("graph"));
+  const overview = RillOverview({ $, text, visible, label, source, active, playable, torrentFile, canRenew, renewTitle, labels: t });
+  const { graph } = overview;
+  let inspected = null, pinned = false, counts = RillList.counts([]);
   const dialog = $("dialog");
   const menu = $("menu");
   const selected = new Set();
@@ -177,10 +181,12 @@
         Object.assign(old, v);
       }
       data.free = state.free;
+      data.channels = state.channels;
+      if (!document.hidden) graph.push(state.updates);
       if (mini.update()) return;
       if (rerender) render();
       else {
-        for (const v of state.updates) if (rows.has(v.id)) updateRow(rows.get(v.id), v);
+        for (const v of state.updates) if (rows.has(v.id)) updateRow(rows.get(v.id), one(v.id));
         updateMeter(state.updates);
       }
       refreshDialog?.();
@@ -190,6 +196,7 @@
     data = state;
     byId = new Map(data.jobs.map((j) => [j.id, j]));
     applyTheme();
+    if (!document.hidden) graph.push(data.jobs);
     if (mini.update()) return;
     render();
     refreshDialog?.();
@@ -197,7 +204,8 @@
   // Settings previews an unsaved choice. State updates keep showing it until
   // the dialog closes, which always returns to what is saved.
   function applyTheme() {
-    const { theme, palette } = preview || data.settings;
+    const { theme, palette, file_icons } = preview || data.settings;
+    RillFiles.setStyle(file_icons);
     const colors = RillThemes.apply(document.documentElement, theme, palette, systemLight.matches);
     if (colors) send({
       cmd: "window", action: "theme",
@@ -212,11 +220,21 @@
   const go = (view = "all", category = "all") => {
     Object.assign(filter, { view, category, search: "" });
     $("search").value = "";
+    resetView();
+  };
+  function resetView() {
     selected.clear();
+    pinned = false;
     anchor = null;
     $("rows").scrollTop = 0;
     render();
-  };
+  }
+  function closeTypes(restore = false) {
+    if ($("types").hidden) return;
+    visible("types", false);
+    $("categories").setAttribute("aria-expanded", "false");
+    if (restore) $("categories").focus();
+  }
   // A tray click can arrive before the first visible poll, or in the middle
   // of an edit. Keep the last destination and leave open dialogs intact.
   async function locateTransfer() {
@@ -258,17 +276,27 @@
     notice(message) {
       toast(message, true);
     },
+    completed({ completed, failed }) {
+      toast([completed && plural(completed, "download") + " completed",
+        failed && plural(failed, "download") + " failed"].filter(Boolean).join(" · "), !!failed);
+    },
     refresh() {
       run(refresh);
     },
     prefill(raw) {
       // Magnets and playlists each need a separate file or video picker.
-      const lines = raw.split(/\r?\n/);
-      const special = (line) => hasMagnet(line) || RillPicker.isPlaylist(line);
+      const normalized = RillBatch.normalize(raw);
+      const lines = normalized.split("\n");
+      const multi = RillBatch.lines(normalized).length > 1;
+      const special = (line) => hasMagnet(line) || (RillPicker.isPlaylist(line) && !(multi && mediaLabel(line)));
       const singles = lines.filter(special);
       const rest = lines.filter((line) => !special(line));
       const plain = rest.some((line) => line.trim() && !line.trim().startsWith("#"));
       incoming(...(plain || !singles.length ? [rest.join("\n")] : []), ...singles);
+    },
+    reviewLinks(selection) {
+      // Keep a browser selection separate from a draft the user is editing.
+      incoming({ selection });
     },
     torrent(file) {
       if (file) incoming(file);
@@ -294,6 +322,10 @@
     if (dialog.open || !pending.length) return;
     const separate = (item) => typeof item !== "string" || hasMagnet(item) || RillPicker.isPlaylist(item);
     let item = pending.shift();
+    if (item?.selection) {
+      add(item.selection.urls.join("\n"), "best", {}, item.selection);
+      return;
+    }
     if (!separate(item)) {
       item = [item, ...pending.filter((v) => !separate(v))].join("\n");
       pending = pending.filter(separate);
@@ -352,21 +384,47 @@
     for (const [key, name] of Object.entries(views)) {
       const b = document.createElement("button");
       b.dataset.view = key;
-      b.innerHTML = label(key === "scheduled" ? "clock" : key, name) + "<span></span>";
-      b.onclick = () => go(key);
+      b.innerHTML = esc(key === "all" ? "All" : name) + " <span></span>";
+      b.onclick = () => {
+        filter.view = key;
+        resetView();
+      };
       $("library").append(b);
     }
-    for (const [key, name] of Object.entries(categories)) {
+    for (const [key, name] of Object.entries({ all: "All file types", ...categories })) {
       const b = document.createElement("button");
       b.dataset.kind = key;
-      b.innerHTML = label(key, name, 17) + "<span></span>";
-      b.onclick = () => go("all", filter.category === key ? "all" : key);
+      b.innerHTML = (key === "all" ? ico("all", 18) : '<i class="file-badge" aria-hidden="true"></i>') +
+        esc(name) + '<span class="type-count"></span>';
+      if (key !== "all") RillFiles.paint(b.firstElementChild, { category: key });
+      b.onclick = () => {
+        filter.category = key;
+        closeTypes(true);
+        resetView();
+      };
       $("types").append(b);
     }
     click("categories", () => {
-      $("types").hidden = !$("types").hidden;
-      $("categories").setAttribute("aria-expanded", String(!$("types").hidden));
+      if (!$("types").hidden) return closeTypes(true);
+      closeMenu();
+      visible("types", true);
+      $("categories").setAttribute("aria-expanded", "true");
+      $("types").querySelector('[aria-current="true"]')?.focus();
     });
+    click("clear-picked", () => selectAll(false));
+    click("pause-picked", () => act("pause"));
+    click("resume-picked", () => act("resume"));
+    const inspectClick = (key, handler) => click("inspect-" + key, () => {
+      const job = one(inspected);
+      if (job) return handler(job);
+    });
+    inspectClick("details", details);
+    inspectClick("remove", j => confirmRemove([j]));
+    inspectClick("renew", j => { if (canRenew(j)) renewLink(j); });
+    inspectClick("priority", j => data.focus === j.id ? act("restore", []) : act("prioritize", [j.id]));
+    inspectClick("reveal", j => rpc("reveal", { job: j.id }));
+    inspectClick("action", j => j.status === "completed" && !playable(j) && !j.torrent?.multi && !torrentFile(j)
+      ? confirmOpen(j) : mainAction(j));
     $("search").oninput = (e) => {
       filter.search = e.target.value;
       render();
@@ -391,8 +449,8 @@
     click("sort", () => sorting());
     click("limit", () => limitMenu());
     click("folder", () => rpc("open_downloads"));
-    click("resume", () => act(selected.size ? "resume" : "resume_all"));
-    click("pause", () => act(selected.size ? "pause" : "pause_all"));
+    click("resume", () => act("resume_all", []));
+    click("pause", () => act("pause_all", []));
     click("remove", () => confirmRemove(current()));
     $("all").onchange = () => selectAll($("all").checked);
     systemLight.onchange = () => {
@@ -413,6 +471,8 @@
     render();
   }
   function choose(id, e, toggle = false) {
+    inspected = id;
+    pinned = true;
     const range = e.shiftKey && anchor && shown.some((j) => j.id === anchor);
     if (range) {
       const bounds = [shown.findIndex((j) => j.id === anchor), shown.findIndex((j) => j.id === id)].sort(
@@ -447,12 +507,13 @@
       if (!j) return;
       if (e.target.closest(".more")) return jobMenu(j, e.target.closest("button"));
       if (e.target.closest(".main-action")) return run(() => mainAction(j));
-      if (e.target.closest(".file") && !e.ctrlKey && !e.shiftKey) {
-        choose(id, e);
-        details(j);
-        return;
-      }
-      choose(id, e, !!e.target.closest(".checkcell"));
+      if (e.ctrlKey || e.shiftKey || e.target.closest(".checkcell")) return choose(id, e, true);
+      inspected = anchor = id;
+      pinned = true;
+      if (selected.size) selected.clear();
+      render();
+      rowFor(id)?.focus({ preventScroll: true });
+      if (e.detail === 2) details(j);
     };
     row.oncontextmenu = (e) => {
       e.preventDefault();
@@ -503,20 +564,20 @@
     const checked = selected.has(j.id);
     updateBadge(row, j);
     row.classList.toggle("chosen", checked);
+    row.classList.toggle("inspected", j.id === inspected);
     q("input").checked = checked;
     q("input").ariaLabel = "Select " + j.name;
-    if (row.dataset.kind !== j.category) {
-      row.dataset.kind = j.category;
-      q(".file-badge").innerHTML = ico(j.category, 19);
-    }
+    if (row.dataset.kind !== j.category) row.dataset.kind = j.category;
+    RillFiles.paint(q(".file-badge"), j);
     text(q(".file-name"), j.name);
     text(
       q(".host"),
       source(j) + (j.torrent && active(j) && j.connections ? " · " + plural(j.connections, "peer") : ""),
     );
-    q(".file").title = j.name + " · View details";
+    q(".file").title = j.name + " · Double-click for full details";
     text(q(".amount"), fmt.bytes(j.total));
     text(q(".rate"), j.status === "downloading" ? fmt.speed(j.speed) : "—");
+    q(".rate").title = j.speed_limit && canLimit(j) ? "File limit · " + fmt.speed(j.speed_limit) : "";
     text(q(".time"), j.status === "downloading" && j.eta ? fmt.duration(j.eta) : "—");
     const finished = j.status === "completed",
       failed = j.status === "failed";
@@ -550,13 +611,12 @@
       main.ariaLabel = main.title = title;
       main.disabled = false;
     }
-    const statusText =
-      j.note === "Waiting for network"
-        ? "Offline"
-        : j.status === "verifying" && j.expected
-          ? "Verifying"
-          : (j.torrent && active(j) && torrentPhases.get(j.note)) || t[j.status];
-    const showProgress = !finished && !failed && j.status !== "queued" && j.status !== "scheduled";
+    let statusText = (j.torrent && active(j) && torrentPhases.get(j.note)) || t[j.status];
+    if (j.note === "Waiting for network") statusText = "Offline";
+    else if (j.note === "Waiting for a connection to this site") statusText = "Waiting";
+    else if (j.retry_at && j.status === "queued") statusText = "Retry pending";
+    else if (j.status === "verifying" && j.expected) statusText = "Verifying";
+    const showProgress = !finished && (!failed || j.done > 0) && j.status !== "queued" && j.status !== "scheduled";
     const percentage = showProgress && j.total ? fmt.percent(j.done, j.total) : "";
     text(phase.querySelector("b"), percentage);
     track.hidden = !showProgress;
@@ -570,7 +630,8 @@
     if (j.total) track.setAttribute("aria-valuenow", String(Math.trunc(percent)));
     else track.removeAttribute("aria-valuenow");
     q(".activity").title =
-      j.error || j.note || (j.scheduled ? fmt.date(j.scheduled) : statusText + " · " + fmt.bytes(j.done));
+      j.error || (j.retry_at && j.note === "Waiting to retry" ? "Retry at " + fmt.date(j.retry_at) : j.note)
+      || (j.scheduled ? fmt.date(j.scheduled) : statusText + " · " + fmt.bytes(j.done));
   }
   // Keep selection and keyboard navigation over the entire filtered list.
   // Only the visible rows and a small scroll margin need DOM elements.
@@ -637,47 +698,64 @@
     if (shown.length > windowThreshold) renderRows(true);
   }).observe(list);
   function render() {
-    const { jobs, settings } = data,
-      counts = RillList.counts(jobs);
+    const { jobs, settings } = data;
+    counts = RillList.counts(jobs);
     if (!jobs.length) {
+      filter.view = "all";
       filter.category = "all";
       filter.search = $("search").value = "";
     }
     document.body.classList.toggle("fresh", !jobs.length);
     visible("import-links", !jobs.length);
     visible("sort", jobs.length > 1);
-    visible("columns", !!jobs.length);
     const first = byId.get(data.focus);
     visible("priority", !!first);
     if (first) text($("priority-name"), first.name);
     shown = RillList.filter(jobs, filter);
     const ids = new Set(shown.map((j) => j.id));
     for (const id of selected) if (!ids.has(id)) selected.delete(id);
+    // Follow a running job until the user picks a file. A filter can never
+    // leave actions pointed at a different, hidden transfer.
+    if (!pinned || !ids.has(inspected)) {
+      pinned = false;
+      inspected = (shown.find(j => j.id === data.focus) || shown.find(active) || shown[0])?.id;
+    }
     const title = filter.category === "all" ? views[filter.view] : categories[filter.category];
     text($("heading"), title);
     text($("count"), shown.length);
+    visible("columns", !!shown.length);
     visible("unsearch", !!filter.search);
     $$("[data-view]").forEach((b) => {
-      b.setAttribute("aria-current", filter.view === b.dataset.view && filter.category === "all");
-      text(b.querySelector("span"), counts[b.dataset.view] || "");
+      const key = b.dataset.view;
+      b.setAttribute("aria-current", filter.view === key);
+      b.hidden = key === "scheduled" && !counts.scheduled && filter.view !== key;
+      text(b.querySelector("span"), counts[key]);
     });
-    const byType = {};
+    const byType = { all: jobs.length };
     jobs.forEach((j) => (byType[j.category] = (byType[j.category] || 0) + 1));
     $$("#types button").forEach((b) => {
       b.setAttribute("aria-current", filter.category === b.dataset.kind);
       b.hidden = !byType[b.dataset.kind] && filter.category !== b.dataset.kind;
-      text(b.querySelector("span"), byType[b.dataset.kind] || "");
+      text(b.querySelector(".type-count"), byType[b.dataset.kind] || "0");
     });
-    const chosen = current(),
-      bulk = chosen.length > 0;
+    text($("categories").querySelector("span"), categories[filter.category] || "All file types");
+    $("categories").classList.toggle("filtered", filter.category !== "all");
+    const chosen = current(), bulk = chosen.length > 0;
+    visible("library", !bulk && !!jobs.length);
+    visible("picked", bulk);
+    visible("categories", !bulk && !!jobs.length);
+    if (bulk || !jobs.length) closeTypes();
     text($("selected"), bulk ? chosen.length + " selected" : "");
-    $("resume").disabled = !(bulk ? chosen.some(resumable) : counts.paused);
-    $("pause").disabled = !(bulk ? chosen.some(pausable) : counts.active || counts.queued);
+    $("resume-picked").disabled = !chosen.some(resumable);
+    $("pause-picked").disabled = !chosen.some(pausable);
     $("remove").disabled = !bulk;
-    for (const id of ["pause", "resume", "remove"]) visible(id, !$(id).disabled);
-    text($("resume").lastChild, bulk ? "Resume" : "Resume all");
-    text($("pause").lastChild, bulk ? "Pause" : "Pause all");
+    const busy = counts.active + counts.queued > 0;
+    $("resume").disabled = !counts.paused;
+    $("pause").disabled = !busy;
+    visible("pause", busy);
+    visible("resume", !busy && !!counts.paused);
     text($("sort").querySelector("span"), sorts[filter.sort]);
+    $("sort").title = "Sort by " + sorts[filter.sort].toLowerCase();
     $$("[data-sort]").forEach((b) => {
       const on = filter.sort === b.dataset.sort;
       const flag = on ? (filter.desc ? "arrowdown" : "arrowup") : "";
@@ -704,21 +782,22 @@
       : "";
     text(
       $("limit").querySelector("span"),
-      limit ? fmt.speed(limit) + (until ? " · " + until : "") : "Unlimited",
+      limit ? fmt.speed(limit) + (until ? " · " + until : "") : "No speed limit",
     );
     $("limit").title = until ? "Temporary limit until " + until : "Direct download speed limit";
     $("limit").classList.toggle("temporary", !!until);
     text(
       $("folder").querySelector("span"),
-      settings.folder.split(/[\\/]/).filter(Boolean).pop() || "Downloads",
+      settings.folder || "Downloads",
     );
     $("folder").title = "Open " + settings.folder;
   }
   function updateMeter(jobs) {
-    const rate = jobs.reduce((s, j) => s + (j.speed || 0), 0);
-    const formatted = fmt.speed(rate);
-    if (!document.hidden && (rate || $("speed").textContent !== formatted)) graph.push(rate);
-    text($("speed"), formatted);
+    overview.summary(jobs, counts);
+    const j = one(inspected);
+    const priority = j && !["completed", "pausing", "verifying"].includes(j.status)
+      && counts.active + counts.queued + counts.scheduled > (pausable(j) ? 1 : 0);
+    overview.inspect(j, data, priority);
     text($("free"), data.free == null ? "Space unknown" : fmt.bytes(data.free) + " free");
   }
   function empty(title) {
@@ -847,6 +926,8 @@
   function options() {
     const links = linksOf(shown);
     showMenu($("options"), [
+      ...(counts.paused && (counts.active || counts.queued)
+        ? [["play", "Resume all paused downloads", () => act("resume_all", [])]] : []),
       ["restore", "Mini mode", mini.enter, false, "Ctrl M"],
       ["meter", "Download statistics", () => {
         refreshDialog = RillStats.open({ jobs: () => data.jobs, dialog, modalBox, doneButton, categories, views });
@@ -918,6 +999,8 @@
           () => act("resume", ids),
         ]);
       if (jobs.some(pausable)) items.push(["pause", "Pause", () => act("pause", ids)]);
+      const editable = jobs.filter(canLimit);
+      if (editable.length) items.push(["meter", "Speed limit…", () => fileLimit(editable)]);
       if (
         !group &&
         !["pausing", "verifying"].includes(j.status) &&
@@ -936,7 +1019,7 @@
         group ? "Copy links" : j.torrent ? "Copy magnet link" : "Copy link",
         () => copy(links.join("\n")),
       ]);
-    if (!group && canRenew(j)) items.push(["link", "Refresh download link", () => renewLink(j)]);
+    if (!group && canRenew(j)) items.push(["link", renewTitle(j), () => renewLink(j)]);
     if (!group && (!j.torrent || (done && links.length))) items.push(["refresh", done ? "Download again" : "Add a copy", () => add(j.url, j.quality, j)]);
     if (group || !done) {
       const set = new Set(ids);
@@ -1067,16 +1150,74 @@
     );
     click("accept", () => submit(fn));
   }
+  function rateField(value) {
+    return `<label class="lbl" for="file-rate">Speed limit per file <span>0 removes the limit</span></label>
+      <div class="flex"><input id="file-rate" type="number" min="0" max="10485760" step="1" required
+        aria-describedby="file-rate-help" value="${value}" placeholder="Different limits"><span>KB/s</span></div>
+      <p class="hint" id="file-rate-help">The overall speed limit still applies. For torrents, use 0 or at least 16 KB/s.</p>`;
+  }
+  function readRate(torrent) {
+    const field = $("file-rate"), kb = Number(field.value);
+    if (!field.checkValidity() || !Number.isInteger(kb))
+      rejectField(field, "Enter a whole number from 0 to 10,485,760 KB/s.");
+    if (torrent && kb && (kb < 16 || kb > 4194303))
+      rejectField(field, "For torrents, use 0 or a whole number from 16 to 4,194,303 KB/s.");
+    return kb * 1024;
+  }
+  function fileLimit(jobs) {
+    const rates = new Set(jobs.map((j) => j.speed_limit || 0));
+    const title = jobs.length === 1 ? jobs[0].name : jobs.length + " unfinished downloads";
+    const later = jobs.some((j) => j.quality && active(j));
+    modalBox(
+      "file-limit", "Speed limit", "meter",
+      `<p class="detail-name" dir="auto">${esc(title)}</p>
+       <div>${rateField(rates.size === 1 ? Math.round((jobs[0].speed_limit || 0) / 1024) : "")}</div>
+       ${later ? '<p class="hint">For active video pages, the new limit takes effect on the next start.</p>' : ""}`,
+      buttons("Apply", "check"),
+    );
+    const field = $("file-rate");
+    field.focus();
+    field.select();
+    field.onkeydown = (event) => {
+      if (event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        $("accept").click();
+      }
+    };
+    click("accept", () => submit(async () => {
+      const limit = readRate(jobs.some((j) => j.torrent));
+      const ids = jobs.map((j) => j.id).filter((id) => one(id) && canLimit(one(id)));
+      if (!ids.length) throw new Error("These downloads have finished or been removed.");
+      await rpc("file_limit", { ids, limit });
+      await refresh();
+      toast(limit ? "File limit · " + fmt.speed(limit) : "File limit removed");
+    }));
+  }
   function renewLink(job) {
     modalBox(
-      "renew", "Refresh download link", "link",
+      "renew", renewTitle(job), "link",
       `<p>Keep the ${esc(fmt.bytes(job.done))} already downloaded for <bdi>${esc(job.name)}</bdi>.</p>
+       ${job.source_page ? `<div class="source-page">
+         <button class="textlink" id="open-source">${label("external", "Open source page")}</button>
+         <bdi>${esc(fmt.host(job.source_page))}</bdi>
+         <p class="hint">${job.expired ? "Request the download again with browser takeover on, or copy a fresh link and paste it below." : "Copy a fresh download link from this page and paste it below."}</p>
+       </div>` : ""}
        <label class="lbl" for="fresh-url">Fresh link to the same file</label>
        <input id="fresh-url" type="url" spellcheck="false" autocomplete="off" placeholder="https://…" autofocus>
        <p class="hint">Rill checks the file address, version, size and samples of your saved bytes before resuming. If the check fails, your partial download stays in place.</p>`,
       buttons("Check and resume", "play"),
     );
     const field = $("fresh-url");
+    if (job.source_page) {
+      click("open-source", async () => {
+        await rpc("open_source", { job: job.id, confirmed: true });
+        field.focus();
+      });
+      refreshDialog = () => {
+        const next = one(job.id);
+        if (!actionBusy && (!next || !canRenew(next))) dismiss();
+      };
+    }
     field.onkeydown = (event) => {
       if (event.key === "Enter" && !event.isComposing) {
         event.preventDefault();
@@ -1245,6 +1386,7 @@
       ["Select all visible rows", "Ctrl A"],
       ["Move through downloads", "↑  ↓"],
       ["Extend selection", "Shift ↑  ↓"],
+      ["Toggle checkmark", "Ctrl Space"],
       ["Pause or resume selection", "Space"],
       ["View details", "Enter"],
       ["Move in queue", "Alt ↑  ↓"],
@@ -1336,6 +1478,7 @@
       : "Applies to all torrents. Each can upload without a speed cap until it finishes.";
   }
   function rejectField(field, message) {
+    if (field.closest("#new-rate")?.hidden) $("choose-rate").click();
     if (field.closest("#video-advanced")?.hidden) $("video-extra").click();
     if (field.closest("#advanced")?.hidden) $("extra").click();
     field.focus();
@@ -1378,7 +1521,7 @@
     return (hours ? hours + ":" : "") + pad(Math.floor(seconds / 60) % 60) + ":" + pad(seconds % 60) +
       (ms % 1000 ? "." + String(ms % 1000).padStart(3, "0") : "");
   }
-  function add(initial = "", quality = "best", previous = {}) {
+  function add(initial = "", quality = "best", previous = {}, selection = null) {
     let torrent = null, picker = null, lookup = null;
     const defaultFolder = data.settings.folder;
     const hasRules = data.settings.rules?.some((rule) => rule.enabled !== false);
@@ -1387,9 +1530,13 @@
       "New download",
       "download",
       `
-      <div id="link-block"><div class="lbl"><label for="urls">Download links</label>
-        <div class="flex"><button class="textlink" id="pick-torrent">${label("magnet", "Torrent file", 14)}</button><button class="textlink" id="from-file">${label("import", "Import", 14)}</button><button class="textlink" id="paste">${label("paste", "Paste", 14)}</button></div></div>
+      <p id="browser-selection" class="hint" role="status" hidden></p>
+      <div id="link-block"><div class="lbl"><label for="urls" id="links-label">Links</label>
+        <div class="flex"><button class="textlink" id="row-mode" aria-controls="link-rows" aria-pressed="false">Add rows</button><button class="textlink" id="pick-torrent">${label("magnet", "Torrent file", 14)}</button><button class="textlink" id="from-file">${label("import", "Import", 14)}</button><button class="textlink" id="paste">${label("paste", "Paste", 14)}</button></div></div>
         <textarea id="urls" autofocus rows="3" placeholder="Paste a URL or magnet link. Put multiple URLs on separate lines." spellcheck="false" autocomplete="off"></textarea>
+        <div id="link-rows" role="group" aria-labelledby="links-label" hidden></div>
+        <div id="batch-tools"><button class="textlink" id="add-link" hidden>${label("plus", "Add row", 14)}</button>
+          <span id="batch-note" role="status" hidden></span></div>
         <p id="linkhint" class="hint" dir="auto"></p>
         <div id="source-actions" hidden>
           <span id="source-icon" aria-hidden="true"></span>
@@ -1457,8 +1604,12 @@
         <input id="filename" type="text" maxlength="180" placeholder="Use the original file name" spellcheck="false"></div>
       <div class="flex line"><div class="grow"><label class="lbl" for="start">Start</label><select id="start">
         <option value="now">As soon as possible</option><option value="later">At a specific time</option><option value="paused">Add paused</option>
-      </select></div><div id="when" class="grow" hidden><label class="lbl" for="scheduled">Local date and time</label>
+      </select></div><div id="batch-settings" hidden><label class="lbl" for="batch-limit">At once</label>
+        <select id="batch-limit" aria-describedby="batch-info"></select></div>
+      <div id="when" class="grow" hidden><label class="lbl" for="scheduled">Local date and time</label>
         <input type="datetime-local" id="scheduled" value="${localDate(new Date(Date.now() + 3600000))}"></div></div>
+      <p id="batch-info" class="hint" role="status" hidden></p>
+      <div id="new-rate" hidden>${rateField(0)}</div>
       <div id="hash-block"><button id="extra" aria-expanded="false" aria-controls="advanced">${ico("chevron", 15)}Mirrors &amp; SHA-256<span id="extra-summary"></span></button>
         <div id="advanced" hidden>
           <div><label class="lbl" for="mirrors">Alternate links <span>Up to 4</span></label>
@@ -1467,12 +1618,34 @@
           <div><label class="lbl" for="checksum">Verify with SHA-256</label>
             <input id="checksum" type="text" aria-label="Expected SHA-256" placeholder="Expected 64-digit SHA-256 hash" spellcheck="false"></div>
         </div></div>`,
-      buttons("Download", "download"),
+      buttons("Download", "download", "primary",
+        `<button class="textlink" id="choose-rate" aria-expanded="false" aria-controls="new-rate">${label("meter", "Speed limit")}</button><span class="grow"></span>`),
     );
+    const rate = $("file-rate");
+    click("choose-rate", () => {
+      const expand = $("new-rate").hidden;
+      if (!expand) readRate(false);
+      visible("new-rate", expand);
+      $("choose-rate").setAttribute("aria-expanded", String(expand));
+      if (expand) {
+        rate.focus();
+        rate.select();
+        $("new-rate").scrollIntoView({ block: "nearest" });
+      }
+    });
+    rate.oninput = () => {
+      const name = rate.checkValidity() && rate.valueAsNumber ? fmt.speed(rate.valueAsNumber * 1024) + " each" : "Speed limit";
+      $("choose-rate").innerHTML = label("meter", name);
+    };
     const field = $("urls"), folder = $("save-to"), rules = $("use-rules");
     const formats = $("quality"), tracks = $("subtitle"), start = $("trim-start"), end = $("trim-end");
     const mirrors = $("mirrors"), checksum = $("checksum");
-    const values = () => field.value.split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith("#"));
+    const values = () => RillBatch.lines(field.value);
+    const editor = RillBatch.open({
+      field, jobs: data.jobs, concurrent: data.settings.concurrent, rpc,
+      freeBytes: () => folder.value.trim() === defaultFolder ? data.free : null,
+      changed() { clearPicker(); update(); },
+    });
     let revision = 0, source, subtitles = [];
     const isVideo = () => formats.value === "best" || formats.value.startsWith("height:");
     const trackId = (s) => (s.automatic ? "auto:" : "") + s.code;
@@ -1518,20 +1691,22 @@
       const info = url && magnet && readMagnet(url);
       const playlist = single && RillPicker.isPlaylist(url);
       const site = single && mediaLabel(url);
+      const videoBatch = !torrent && !magnet && batch.length > 1 && batch.some(mediaLabel);
       const zip = single && !playlist && !site && readLink(url) && /\.zip$/i.test(new URL(url).pathname);
       const action = info?.v1 ? "magnet" : playlist ? "playlist" : zip ? "zip" : "";
-      return { batch, url, single, magnet, info, site, playlist, action };
+      return { batch, url, single, magnet, info, site, playlist, videoBatch, action };
     }
     function startLabel() {
       const mode = $("start").value, button = $("accept");
       const needsList = source.playlist && !source.site && !picker;
       const separate = picker && picker.kind !== "torrent";
-      button.disabled = actionBusy || !!lookup || !!needsList || picker?.rows.count === 0;
+      button.disabled = actionBusy || !!lookup || !!needsList || picker?.rows.count === 0 ||
+        (editor.reviewing && !source.batch.length);
       button.innerHTML = label(
         mode === "later" ? "clock" : mode === "paused" ? "plus" : "download",
         mode === "later" ? "Schedule" : mode === "paused" ? "Add paused"
           : separate && picker.rows.count ? "Download " + plural(picker.rows.count, picker.kind === "zip" ? "file" : "video")
-          : !torrent && source.batch.length > 1 ? "Download all" : "Download",
+          : !torrent && source.unique > 1 ? "Download " + plural(source.unique, "file") : "Download",
       );
     }
     function showActions() {
@@ -1558,10 +1733,11 @@
       revision++;
       const last = source;
       source = describe();
-      const { batch, magnet, info, site, playlist } = source;
+      const { batch, magnet, info, site, playlist, videoBatch } = source;
       const isBatch = !torrent && !magnet && batch.length > 1;
+      source.unique = editor.review(batch, isBatch);
       const swarm = !!torrent || magnet;
-      const video = !!site || playlist;
+      const video = !!site || playlist || videoBatch;
       const individual = !!site && !picker;
       visible("dialog-error", false);
       visible("link-block", !torrent);
@@ -1571,7 +1747,7 @@
       visible("custom-name", !picker && !isBatch && !swarm && (!playlist || site));
       visible("hash-block", !picker && !isBatch && !video && !swarm);
       visible("media-options", video);
-      visible("linkhint", isBatch || magnet);
+      visible("linkhint", magnet);
       visible("picker", !!picker);
       visible("picker-top", picker?.kind !== "torrent");
       if (picker?.kind === "zip") text($("picker-back"), "Use whole ZIP");
@@ -1583,8 +1759,7 @@
         $("unpick").title = $("unpick").ariaLabel = torrent.magnet ? "Back to magnet link" : "Remove torrent file";
         text($("torrent-size"), fmt.bytes(torrent.size) + " · " + plural(torrent.files, "file") + (torrent.private ? " · Private" : ""));
       }
-      text($("linkhint"), isBatch ? batch.length + " links · One download per unique address"
-        : !magnet ? "" : !info ? oneMagnet : !info.v1 ? v1Only
+      text($("linkhint"), !magnet ? "" : !info ? oneMagnet : !info.v1 ? v1Only
         : info.name || "The name appears once Rill finds a peer.");
       $("filename").placeholder = video ? "Use the video title" : "Use the original file name";
       if (last?.url !== source.url) {
@@ -1600,11 +1775,13 @@
         summarize();
       }
       if (video) {
-        qualityOptions(last?.url === source.url ? formats.value : quality);
-        text($("media-title"), (individual ? site : "Playlist") + " · Video quality");
+        const keepQuality = last?.url === source.url || (videoBatch && last?.site);
+        qualityOptions(keepQuality && formats.value ? formats.value : quality);
+        text($("media-title"), (individual ? site : videoBatch ? "Batch" : "Playlist") + " · Video quality");
         $("media-title").title = "";
         text($("quality-hint"), links.media === false ? "The full package with media tools is required."
           : individual ? "For public videos. Check qualities to find resolutions and subtitles."
+          : videoBatch ? "Applies to YouTube and X video links. Direct files stay unchanged."
           : "One quality setting applies to all selected videos.");
         visible("inspect", individual);
         $("inspect").disabled = links.media === false;
@@ -1641,7 +1818,7 @@
       dispose: clearPicker,
       take(item) {
         const typed = field.value.trim();
-        if (torrent || picker || lookup) return false;
+        if (torrent || picker || lookup || editor.reviewing || item?.selection || selection) return false;
         if (typeof item !== "string") {
           if (typed) return false;
           useTorrent(item);
@@ -1649,8 +1826,7 @@
         }
         if (typed && (hasMagnet(typed) || hasMagnet(item) || source.playlist || RillPicker.isPlaylist(item)
           || source.site || $("filename").value || mirrors.value || checksum.value)) return false;
-        field.value = [typed, item].filter(Boolean).join("\n");
-        update();
+        editor.append(item);
         return true;
       },
     });
@@ -1659,10 +1835,8 @@
       update();
     };
     if (typeof initial === "string") {
-      field.value = initial;
-      field.focus();
-      field.setSelectionRange(initial.length, initial.length);
-      update();
+      editor.load(initial);
+      editor.focus(editor.inRows ? values().length : 0);
     } else useTorrent(initial);
     $("start").onchange = () => {
       visible("when", $("start").value === "later");
@@ -1672,9 +1846,18 @@
       rules.checked = !!hasRules && enabled;
       visible("rule-hint", rules.checked);
       if (rules.checked) folder.value = defaultFolder;
+      editor.folderChanged();
     };
     visible("rule-option", hasRules);
     setRules(true);
+    if (selection) {
+      const parts = [plural(selection.urls.length, "link") + " from your browser"];
+      if (selection.duplicates) parts.push(plural(selection.duplicates, "repeat") + " skipped");
+      if (selection.unsupported) parts.push(selection.unsupported + " unsupported");
+      text($("browser-selection"), parts.join(" · "));
+      visible("browser-selection", true);
+      if (selection.urls.length > 1 && !$("review-files").hidden) $("review-files").click();
+    }
     rules.onchange = () => setRules(rules.checked);
     folder.oninput = () => setRules(false);
     for (const box of [rules, $("torrent-share")]) box.onkeydown = (e) => {
@@ -1697,18 +1880,16 @@
       torrent = null;
       clearPicker();
       update();
-      field.focus();
+      editor.focus();
     });
-    const replace = async (cmd) => {
+    const insert = async (cmd) => {
       const id = revision;
       const raw = await rpc(cmd);
       if (id !== revision || addForm !== form || actionBusy || !raw) return;
-      field.value = cmd === "paste" ? raw.trim() : raw;
-      field.oninput();
-      field.focus();
+      editor.append(raw);
     };
-    click("paste", () => replace("paste"));
-    click("from-file", () => replace("import"));
+    click("paste", () => insert("paste"));
+    click("from-file", () => insert("import"));
     const focusAction = () => $(source.playlist ? "choose-videos" : "choose-files").focus();
     async function chooseEntries() {
       const { action: kind, url } = source;
@@ -1749,7 +1930,7 @@
     click("picker-back", () => {
       clearPicker();
       update();
-      field.focus();
+      editor.focus();
     });
     for (const [id, focus] of [["extra", mirrors], ["video-extra", start]]) {
       click(id, () => {
@@ -1801,19 +1982,21 @@
     click("accept", () =>
       submit(async () => {
         const file = torrent;
-        const { batch, url, single, magnet, site, playlist } = describe();
+        const { batch, url, single, magnet, site, playlist, videoBatch } = describe();
         if (!file && !batch.length) throw new Error("Paste an HTTP, HTTPS or magnet link, or choose a torrent file.");
         if (magnet && batch.length > 1) throw new Error(oneMagnet);
         if (magnet && !readMagnet(batch[0]).v1) throw new Error(v1Only);
-        if (!file && batch.length > 1 && batch.some(RillPicker.isPlaylist))
+        if (!file) editor.validate(batch);
+        const grouped = !file && batch.length > 1 ? batch.map(RillBatch.batchURL) : null;
+        if (grouped?.includes(null))
           throw new Error("Enter one playlist link at a time to choose videos.");
         if (picker && !file && url !== source.url) throw new Error("The link changed. Choose the items again.");
         const selected = picker?.rows.selected();
         if (picker && !selected.length) throw new Error("Select at least one item to download.");
         const zip = picker?.kind === "zip", videos = picker?.kind === "playlist";
         if (playlist && !videos && !site) throw new Error("Choose videos from this playlist first.");
-        const media = videos || site, direct = single && !media && !zip;
-        if (!file && links.media === false && (media || batch.some(mediaLabel)))
+        const media = videos || site || videoBatch, direct = single && !media && !zip;
+        if (!file && links.media === false && media)
           throw new Error("This link needs the full Rill package with media tools.");
         if (media && !formats.value) throw new Error("Choose an available quality to continue.");
         const schedule = $("start").value === "later";
@@ -1821,17 +2004,24 @@
         if (schedule && (!scheduled || scheduled <= Date.now()))
           throw new Error("Choose a start time in the future.");
         const path = folder.value.trim();
+        const speed = readRate(file || magnet);
         const input = {
-          urls: file ? "" : magnet || zip ? url : playlist ? RillPicker.videoURL(url) : field.value,
+          ...(speed && { speed_limit: speed }),
+          urls: file ? "" : grouped ? grouped.join("\n") : playlist ? RillPicker.videoURL(url) : url,
+          ...(grouped && editor.limit && { batch_limit: editor.limit }),
           ...(file && { torrent_ticket: file.ticket }),
           ...((file || magnet) && { torrent_upload: $("torrent-share").checked }),
           folder: rules.checked && path === defaultFolder ? null : path,
           scheduled,
-          filename: single && !picker ? $("filename").value.trim() || null : null,
+          filename: single && !picker && !editor.reviewing ? $("filename").value.trim() || null : null,
           quality: media ? formats.value : null,
           sha256: direct ? checksum.value.trim() || null : null,
           paused: $("start").value === "paused",
         };
+        if (!file && !picker && !magnet && !input.filename) {
+          const names = editor.filenames();
+          if (Object.keys(names).length) input.filenames = names;
+        }
         if (file && selected && selected.length < file.entries.length)
           input.torrent_files = selected.map((entry) => entry.index);
         if (zip) input.zip = { ticket: picker.preview.ticket, indices: selected.map((entry) => entry.index) };
@@ -1866,6 +2056,10 @@
   // Theme cards and Palette Studio. Every change is a preview until Save.
   function appearance(s) {
     const saved = RillThemes.normalize(s.palette);
+    let fileIcons = RillFiles.styleOf(s.file_icons);
+    const icons = Object.entries(RillFiles.styles).map(([id, name]) =>
+      `<label class="icon-choice"><input type="radio" name="file-icons" value="${id}" ${id === fileIcons ? "checked" : ""}>
+         <span>${RillFiles.sample(id)}</span><strong>${esc(name)}</strong>${ico("check", 14)}</label>`);
     const known = s.theme === "custom" ? !!saved : RillThemes.themes.some((item) => item.id === s.theme);
     let choice = known ? s.theme : "dark",
       origin = choice === "custom" ? "dark" : choice,
@@ -1888,7 +2082,9 @@
         <input type="color" id="color-${key}" data-color="${key}">
         <input type="text" data-hex="${key}" aria-label="${esc(name)} hex code" maxlength="7" spellcheck="false" autocomplete="off"></div>`;
     });
-    const html = `<div id="theme" class="theme-grid" role="radiogroup" aria-label="Theme">
+    const html = `<div class="icon-styles"><h3 class="subheading">File icons</h3>
+        <div class="icon-options" role="radiogroup" aria-label="File icons">${icons.join("")}</div></div>
+      <div id="theme" class="theme-grid" role="radiogroup" aria-label="Theme">
         ${cards.join("")}${card("custom", "Custom", "")}</div>
       <section id="palette-studio" aria-labelledby="palette-title">
         <div class="studio-head"><div class="grow"><h3 class="subheading" id="palette-title">Palette Studio</h3>
@@ -1941,7 +2137,8 @@
             : "",
       );
       // Unreadable backgrounds stay out of the preview, so the way back is always legible.
-      if (!clash) preview = { theme: choice, palette: { ...draft } };
+      if (!clash) preview = { theme: choice, palette: { ...draft }, file_icons: fileIcons };
+      else if (preview) preview.file_icons = fileIcons;
       applyTheme();
     }
     function pick(id) {
@@ -1958,6 +2155,10 @@
       paint(source);
     }
     function start() {
+      $$("input[name=file-icons]").forEach((el) => (el.onchange = () => {
+        fileIcons = RillFiles.styleOf(el.value);
+        paint();
+      }));
       const [night, day] = [shades("dark"), shades("light")];
       for (const item of RillThemes.themes) {
         const colors = item.palette ? swatches(item.palette) : [night.base, night.accent, day.base, day.accent];
@@ -2004,7 +2205,7 @@
         throw new Error("Text can’t be read on these backgrounds. Adjust them or undo your changes.");
       }
       // An edited palette is kept even when a built-in theme is chosen.
-      return { theme: choice, palette: (clash ? saved : draft) || {} };
+      return { theme: choice, palette: (clash ? saved : draft) || {}, file_icons: fileIcons };
     }
     return { html, start, result };
   }
@@ -2019,12 +2220,13 @@
       <div class="settings-panel" id="panel-general" role="tabpanel" aria-labelledby="tab-general">
       ${folderField(s.folder)}
       <div class="pref-grid">${numberSelect("concurrent", "Active downloads", 12, s.concurrent)}
-        ${numberSelect("connections", "Connections per file", 16, s.connections)}
+        ${numberSelect("connections", "Connections per site", 16, s.connections)}
         ${numberSelect("retries", "Retries", 10, s.retries, 0)}</div>
+      <p class="hint">Files from the same site share these parallel connections. Rill adjusts each share as downloads start and finish.</p>
       <div><label class="lbl" for="cap">Speed limit <span>0 for unlimited</span></label>
         <div class="flex"><input id="cap" type="number" min="0" max="10485760" step="1" value="${Math.round(s.limit / 1024)}">
           <span>KB/s</span></div>
-        <p class="hint">Shared across direct transfers. Each media download uses the limit set when it starts.</p>
+        <p class="hint">Shared across direct transfers. Each torrent has its own allowance. Video pages use the limit set when they start.</p>
       </div>
       <div class="division"></div>
       ${toggle("torrent-upload", "Allow uploads for all active torrents", "Shares finished pieces with peers until each download finishes. Applies to current and future torrents.", s.torrent_upload)}
@@ -2036,6 +2238,7 @@
       <div class="division"></div>
       ${toggle("auto", "Resume unfinished downloads on startup", "Manually paused files stay paused.", s.auto_resume)}
       ${toggle("tray-setting", "Use the system tray", "Start quietly for browser downloads and keep working when the window closes.", s.tray)}
+      ${toggle("notifications", "Download notifications", "Show one summary when a batch finishes, including any failures.", s.notifications !== false)}
       ${toggle("keep-awake", "Keep the PC awake while downloading", "The display can still turn off. Paused or scheduled jobs allow sleep.", s.keep_awake)}
       </div>
       <div class="settings-panel" id="panel-routing" role="tabpanel" aria-labelledby="tab-routing" hidden></div>
@@ -2122,6 +2325,7 @@
           retries: Number($("retries").value),
           auto_resume: $("auto").checked,
           tray: $("tray-setting").checked,
+          notifications: $("notifications").checked,
           keep_awake: $("keep-awake").checked,
           ...theme,
           torrent_upload: upload.checked,
@@ -2253,7 +2457,7 @@
       "Download details",
       "info",
       `
-      <div class="flex"><div class="file-badge" data-kind="${esc(j.category)}">${ico(j.category, 20)}</div>
+      <div class="flex"><div class="file-badge" data-kind="${esc(j.category)}"></div>
         <div class="grow"><div class="detail-name" dir="auto" id="detail-name"></div><p>${esc(source(j))}</p></div>
         ${linksOf([j]).length ? `<button class="secondary" id="copy-link">${label("link", torrent ? "Copy magnet" : "Copy link")}</button>` : ""}
       </div>
@@ -2261,12 +2465,13 @@
         <div class="flex"><strong class="grow subheading" id="detail-status"></strong><span id="detail-progress"></span></div>
         <div class="parts" id="parts"></div><p class="hint" id="detail-meter"></p>
         <div class="error-text" id="detail-error"></div>
-        <button class="textlink" id="renew-link" hidden>${label("link", "Refresh download link")}</button>
+        <button class="textlink" id="renew-link" hidden>${label("link", renewTitle(j))}</button>
       </div>
       <dl class="detail-grid">
         <dt>Save folder</dt><dd>${esc(j.folder)}</dd>
         <dt>Added</dt><dd>${esc(fmt.date(j.created))}</dd>
         <dt>Transfer</dt><dd id="detail-mode"></dd>
+        <dt id="detail-rate-label" hidden>File limit</dt><dd id="detail-rate-value" hidden><button class="textlink" id="detail-rate"></button></dd>
         ${torrent ? '<dt>Uploaded</dt><dd id="detail-upload"></dd>' : ""}
         <dt id="detail-time-kind"></dt><dd id="detail-time"></dd>
         ${torrent ? `<dt>Info hash</dt><dd class="code">${esc(j.torrent.hash)}</dd>` : ""}
@@ -2289,7 +2494,9 @@
       text($("detail-name"), j.name);
       if ($("copy-link") && j.torrent?.private) $("copy-link").remove();
       $("detail-box").dataset.status = j.status;
-      updateBadge($("dialog").querySelector(".file-badge"), j);
+      const badge = dialog.querySelector(".file-badge");
+      RillFiles.paint(badge, j);
+      updateBadge(badge, j);
       text($("detail-status"), t[j.status] + (j.status === "downloading" ? " · " + fmt.speed(j.speed) : ""));
       text($("detail-progress"), done ? "100%" : fmt.percent(j.done, j.total));
       let ratios = j.parts.length ? j.parts : [done ? 1 : j.total ? j.done / j.total : 0];
@@ -2318,11 +2525,14 @@
         j.connections > 0 && j.quality == null
           ? plural(j.connections, j.torrent ? "peer" : "connection")
           : "",
-        j.note,
+        j.retry_at && j.note === "Waiting to retry" ? "Retry at " + fmt.date(j.retry_at) : j.note,
       ].filter(Boolean);
       text($("detail-meter"), meter.join(" · "));
       text($("detail-error"), j.error);
       visible("renew-link", canRenew(j));
+      visible("detail-rate-label", canLimit(j));
+      visible("detail-rate-value", canLimit(j));
+      text($("detail-rate"), j.speed_limit ? fmt.speed(j.speed_limit) + " · Change" : "Set speed limit");
       if (j.torrent)
         text(
           $("detail-upload"),
@@ -2387,6 +2597,10 @@
       }
     };
     refreshDialog();
+    click("detail-rate", () => {
+      const job = one(id);
+      if (job && canLimit(job)) fileLimit([job]);
+    });
     click("renew-link", () => {
       const job = one(id);
       if (job && canRenew(job)) renewLink(job);
@@ -2421,12 +2635,23 @@
     click("reveal", () => rpc("reveal", { job: id }));
   }
   function keys(e) {
+    if (e.isComposing) return;
     const key = e.key.toLowerCase(),
       ctrl = e.ctrlKey || e.metaKey;
     const take = (fn) => {
       e.preventDefault();
       run(fn);
     };
+    if (!$("types").hidden) {
+      if (key === "tab") closeTypes();
+      else if (key === "escape") return take(() => closeTypes(true));
+      else if (["arrowup", "arrowdown", "home", "end"].includes(key)) return take(() => {
+        const items = $$("#types button").filter(b => !b.hidden);
+        const i = items.indexOf(document.activeElement) + (key === "arrowdown" ? 1 : -1);
+        items[key === "home" ? 0 : key === "end" ? items.length - 1 : (i + items.length) % items.length]?.focus();
+      });
+      else return;
+    }
     if (!menu.hidden) {
       if (["escape", "tab"].includes(key)) return take(() => closeMenu(true));
       if (["arrowdown", "arrowup", "home", "end"].includes(key))
@@ -2465,6 +2690,11 @@
       return;
     }
     if (editable(e.target)) return;
+    // Inspecting a row doesn't check it. Keep single-file shortcuts available
+    // while that row has keyboard focus, without targeting a hidden selection.
+    const row = e.target.closest(".item");
+    const focused = row && one(row.dataset.id);
+    const targets = () => selected.size ? current() : focused ? [focused] : [];
     if (ctrl) {
       if (key === "n") return take(() => add());
       if (key === "v") return take(() => pasteLink());
@@ -2472,25 +2702,29 @@
       if (key === "a") return take(() => selectAll(true));
       if (key === ",") return take(() => settings());
       if (key === "q") return take(quit);
-      if (key === "c" && selected.size)
+      if (key === "c" && (selected.size || focused) && !window.getSelection()?.toString())
         return take(() => {
-          const links = linksOf(current());
+          const links = linksOf(targets());
           return links.length ? copy(links.join("\n")) : toast("This torrent has no link to copy.");
         });
     }
     if (key === "?") return take(shortcuts);
-    const row = e.target.closest(".item");
-    if (key === "delete" && selected.size) return take(() => confirmRemove(current()));
+    if (key === "delete" && (selected.size || focused)) return take(() => confirmRemove(targets()));
     if (key === "enter" && row && !e.target.closest("button"))
       return take(() => details(one(row.dataset.id)));
-    if (key === " " && selected.size && !e.target.closest("button")) {
-      if (ctrl && row) return take(() => choose(row.dataset.id, e, true));
-      return take(() => act(current().some((j) => active(j) || j.status === "queued") ? "pause" : "resume"));
+    if (key === " " && !e.target.closest("button,input")) {
+      if (ctrl && focused) return take(() => choose(focused.id, e, true));
+      if (selected.size || focused) return take(() => {
+        const jobs = targets();
+        const pause = jobs.some(j => active(j) || j.status === "queued");
+        if (pause || jobs.some(resumable)) return act(pause ? "pause" : "resume", jobs.map(j => j.id));
+      });
     }
     if (key === "f10" && e.shiftKey && row) return take(() => jobMenu(one(row.dataset.id), row));
     if (["arrowdown", "arrowup"].includes(key) && shown.length) {
       const down = key === "arrowdown";
-      if (e.altKey && selected.size) return take(() => act(down ? "down" : "up"));
+      if (e.altKey && (selected.size || focused))
+        return take(() => act(down ? "down" : "up", targets().map(j => j.id)));
       return take(() => {
         const i = shown.findIndex((j) => j.id === (row?.dataset.id || anchor));
         const j = shown[i < 0 ? 0 : Math.max(0, Math.min(shown.length - 1, i + (down ? 1 : -1)))];
@@ -2501,6 +2735,7 @@
   }
   document.addEventListener("keydown", keys);
   document.addEventListener("pointerdown", (e) => {
+    if (!e.target.closest(".type-filter")) closeTypes();
     if (!menu.hidden && !menu.contains(e.target) && !menuOpener?.contains(e.target)) closeMenu();
   });
   document.addEventListener("contextmenu", (e) => {
@@ -2535,9 +2770,10 @@
     )
       dismiss();
   });
-  window.addEventListener("resize", () => closeMenu());
+  window.addEventListener("resize", () => { closeMenu(); closeTypes(); });
   window.addEventListener("blur", () => {
     closeMenu();
+    closeTypes();
     visible("drop", false);
   });
   initChrome();

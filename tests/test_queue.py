@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from pathlib import Path
 
 if __package__:
@@ -43,11 +43,11 @@ class QueueTests(unittest.TestCase):
         stack.callback(self.stop)
         self.configure()
 
-    def start(self):
+    def start(self, **overrides):
         self.proc = subprocess.Popen(
             [self.driver, self.state], cwd=self.state.parent, encoding="utf-8",
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            env={**os.environ, "NO_PROXY": "*"},
+            env={**os.environ, "NO_PROXY": "*", **overrides},
         )
         # Bound blocking JSON-line reads, including shutdown if a worker hangs.
         self.watchdog = threading.Timer(25, self.proc.kill)
@@ -126,30 +126,9 @@ class QueueTests(unittest.TestCase):
     def requests(self, path):
         return [r for r in self.origin.requests if r["path"] == path]
 
-    @contextmanager
-    def hold_responses(self, count, *, segments=False):
-        """Block before sending headers to prove requests overlap without timing guesses."""
-        record = self.origin.record
-        release, ready = threading.Event(), threading.Event()
-
-        def hold(entry):
-            record(entry)
-            if segments and not entry["if_range"]:
-                return
-            if sum(1 for r in self.origin.requests if not segments or r["if_range"]) >= count:
-                ready.set()
-            release.wait(10)
-
-        self.origin.record = hold
-        try:
-            yield ready
-        finally:
-            self.origin.record = record
-            release.set()
-
     def test_parallel_ranges(self):
         path = f"/range/parallel.bin?size={MULTIPART}"
-        with self.hold_responses(4, segments=True) as ready:
+        with self.origin.hold_responses(4, segments=True) as ready:
             job_id, = self.add(path)
             self.assertTrue(ready.wait(5), self.origin.requests)
         job = self.completed(job_id, MULTIPART)
@@ -175,7 +154,7 @@ class QueueTests(unittest.TestCase):
         size = 32 * 1024**2 + 7
         path = f"/file/live-tuning.zip?size={size}"
         self.configure(connections=1)
-        with self.hold_responses(3, segments=True) as ready:
+        with self.origin.hold_responses(3, segments=True) as ready:
             job_id, = self.add(path)
             first = self.wait_job(job_id, "downloading")
             self.assertEqual(first["connections"], 1)
@@ -485,7 +464,7 @@ class QueueTests(unittest.TestCase):
     def test_maximum_simultaneous_jobs(self):
         self.configure(concurrent=2)
         paths = [f"/no-range/{name}.bin?size=100" for name in "abc"]
-        with self.hold_responses(2) as ready:
+        with self.origin.hold_responses(2) as ready:
             ids = self.add(*paths)
             self.assertTrue(ready.wait(5), self.origin.requests)
             self.assertCountEqual([r["path"] for r in self.origin.requests], paths[:2])
@@ -493,6 +472,66 @@ class QueueTests(unittest.TestCase):
         for job_id in ids:
             self.completed(job_id, 100)
         self.assertEqual(self.origin.requests[-1]["path"], paths[2])
+
+    def test_five_at_once_is_scoped_to_the_batch(self):
+        self.configure(concurrent=3)
+        paths = [f"/no-range/group-{n}.bin?size=100" for n in range(5)]
+        with self.origin.hold_responses(5) as ready:
+            ids = self.add(*paths, batch_limit=5)
+            self.assertTrue(ready.wait(5), self.origin.requests)
+            self.assertCountEqual([r["path"] for r in self.origin.requests], paths)
+            self.assertEqual([j["status"] for j in self.jobs()], ["connecting"] * 5)
+            self.assertEqual(self.call("snapshot")["settings"]["concurrent"], 3)
+        for job_id in ids:
+            self.completed(job_id, 100)
+        # Future jobs must still use three slots. Don't let the previous group
+        # promote the entire queue to five.
+        with self.origin.hold_responses(8) as ready:
+            ordinary = self.add(*(p.replace("group-", "plain-") for p in paths))
+            self.assertTrue(ready.wait(5), self.origin.requests)
+            self.assertEqual([j["status"] for j in self.jobs()[-5:]],
+                             ["connecting"] * 3 + ["queued"] * 2)
+        for job_id in ordinary:
+            self.completed(job_id, 100)
+
+    def test_batch_limit_survives_restart_and_leaves_other_slots_free(self):
+        self.configure(concurrent=3)
+        paths = [f"/no-range/serial-{n}.bin?size=88" for n in range(3)]
+        serial = self.add(*paths, batch_limit=1, paused=True)
+        others = self.add("/no-range/b.bin?size=88", "/no-range/c.bin?size=88", paused=True)
+        self.stop()
+        self.start()
+        with self.origin.hold_responses(3) as ready:
+            self.action("resume_all")
+            self.assertTrue(ready.wait(5), self.origin.requests)
+            self.assertEqual([j["status"] for j in self.jobs()],
+                             ["connecting", "queued", "queued", "connecting", "connecting"])
+        for job_id in serial + others:
+            self.completed(job_id, 88)
+
+    def test_batch_boosts_cannot_stack_or_preempt(self):
+        self.configure(concurrent=2)
+        paths = [f"/no-range/parallel-{n}.bin?size=85" for n in range(9)]
+        with self.origin.hold_responses(4) as ready:
+            first = self.add(paths[0])
+            one = self.add(*paths[1:5], batch_limit=4)
+            two = self.add(*paths[5:], batch_limit=4)
+            self.assertTrue(ready.wait(5), self.origin.requests)
+            self.assertEqual([j["status"] for j in self.jobs()],
+                             ["connecting"] * 4 + ["queued"] * 5)
+        for job_id in first + one + two:
+            self.completed(job_id, 85)
+
+    def test_batch_limit_validation_and_duplicate_links(self):
+        url = self.origin.base_url + "/no-range/repeat.bin?size=100"
+        for n in (0, 13):
+            with self.assertRaisesRegex(AssertionError, "1 to 12"):
+                self.call("add", input={"urls": url + "\n" + url + "2", "batch_limit": n})
+        self.assertFalse(self.jobs())
+        only, = self.call("add", input={"urls": url + "\n" + url + "#copy",
+                                        "batch_limit": 5, "paused": True})
+        self.assertNotIn("batch", self.call("target", id=only))
+        self.assertFalse(self.origin.requests)
 
     def test_scheduled_job_waits_without_taking_a_slot(self):
         self.configure(concurrent=1)

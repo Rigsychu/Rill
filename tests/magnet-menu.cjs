@@ -98,11 +98,13 @@ async function handoff(data) {
   return { ...elements, opened, copied };
 }
 
-test("only link targets lose the HTTP(S) filter, without adding a menu or automatic handoff", async () => {
+test("only link targets lose the HTTP(S) filter, without automatic handoff", async () => {
   const w = worker();
   await w.chrome.runtime.onInstalled.emit();
-  assert.deepEqual(Object.keys(w.menus).sort(), ["audio", "image", "keep-next", "link", "page", "video"]);
+  assert.deepEqual(Object.keys(w.menus).sort(), ["audio", "image", "keep-next", "link", "page", "selection", "video"]);
   assert.deepEqual(w.menus.link, { id: "link", title: "Download link with Rill", contexts: ["link"] });
+  assert.deepEqual(w.menus.selection, { id: "selection", title: "Send selected links to Rill",
+    contexts: ["selection"], documentUrlPatterns: ["http://*/*", "https://*/*"] });
   for (const type of ["image", "audio", "video"]) {
     assert.deepEqual(w.menus[type].targetUrlPatterns, ["http://*/*", "https://*/*"]);
   }
@@ -116,6 +118,86 @@ test("only link targets lose the HTTP(S) filter, without adding a menu or automa
   }
   assert.deepEqual(w.sent, []);
   assert.deepEqual(w.windows, []);
+});
+
+const pageUrl = "https://example.test/index.html";
+const tab = { id: 17, incognito: false, url: pageUrl };
+const selection = { menuItemId: "selection", pageUrl };
+const signed = "https://files.example.test/asset?token=x%2By+b&part=1&part=2";
+const review = (urls, counts = {}) => ({ host: "com.rill.downloads", message: {
+  action: "review_links", urls, ...counts,
+} });
+
+test("only the clicked frame is asked for candidates and one native review opens", async () => {
+  const w = worker();
+  const page = "https://example.test/frame";
+  const calls = [];
+  w.chrome.scripting.executeScript = async ({ target, world, func, args }) => {
+    calls.push(structuredClone({ target, world, name: func.name, args }));
+    return [{ frameId: 4, result: { urls: [signed, signed + "#second", "ftp://files.test/a", page], unsupported: 1 } }];
+  };
+  await w.click({ ...selection, frameUrl: page, frameId: 4, linkUrl: "https://ignored.test/" }, tab);
+  assert.deepEqual(calls, [{ target: { tabId: 17, frameIds: [4] }, world: "ISOLATED",
+    name: "selectionCandidates", args: [page] }]);
+  assert.deepEqual(w.sent, [review([signed, page], { duplicates: 1, unsupported: 2 })]);
+  assert.deepEqual(w.windows, []);
+  assert.equal(w.timers.size, 0);
+});
+
+test("selected editable text keeps URL order and signed parameters, never unrelated form text", async () => {
+  const w = worker();
+  const selected = "Read (" + signed + ").\nhttp://bad@host.test/ ftp://example.test/a https://files.test/b?sig=abc!";
+  await w.click({ ...selection, editable: true, selectionText: selected }, tab);
+  assert.deepEqual(w.sent, [review([signed, "https://files.test/b?sig=abc!"], { unsupported: 2 })]);
+  assert.deepEqual(w.windows, []);
+});
+
+test("empty, unavailable and private selections show fixed notices without disclosing addresses", async () => {
+  for (const [fields, source, expected] of [
+    [{ editable: true, selectionText: "only words" }, tab, "selectionEmpty"],
+    [{ editable: true, selectionText: "magnet:?xt=urn:btih:a" }, tab, "selectionEmpty"],
+    [{}, tab, "selectionUnavailable"],
+    [{ frameId: 3 }, tab, "selectionUnavailable"],
+    [{}, { ...tab, incognito: true }, "selectionPrivate"],
+  ]) {
+    const w = worker();
+    w.chrome.scripting.executeScript = async () => [{ frameId: 2, result: { urls: [signed] } }];
+    await w.click({ ...selection, ...fields }, source);
+    const data = await w.read();
+    assert.deepEqual(data, { notice: expected });
+    const popup = await handoff(data);
+    assert.ok(popup.detail.textContent.length > 20);
+    assert.equal(popup.options.hidden, true);
+    assert.deepEqual(w.sent, []);
+    assert.deepEqual(w.logs, []);
+  }
+});
+
+test("selection limits count UTF-8 serialized bytes and reject the entire oversized request", async () => {
+  const w = worker();
+  const group = Array.from({ length: 1000 }, (_, i) => "https://files.test/" + i);
+  const click = urls => w.click({ ...selection, editable: true, selectionText: urls.join(" ") }, tab);
+  await click(group);
+  assert.deepEqual(w.sent, [review(group)]);
+  await click([...group, signed]);
+  await click([signed, "https://example.test/" + "a".repeat(16384)]);
+  await click([signed, "https://example.test/" + "ó".repeat(8192)]);
+  await click(group.map(url => url + "?signed=" + "x".repeat(125)));
+  assert.deepEqual(w.sent, [review(group)]);
+  assert.equal(w.windows.length, 4);
+  for (let i = 0; i < 4; i++) assert.deepEqual(await w.read(i), { notice: "selectionLarge" });
+});
+
+test("a lost batch confirmation is never retried or exposed to a fallback URL", async () => {
+  const w = worker(() => new Promise(() => {}));
+  const task = w.click({ ...selection, editable: true, selectionText: signed }, tab);
+  w.expire(15_000);
+  await task;
+  assert.deepEqual(w.sent, [review([signed])]);
+  const data = await w.read();
+  assert.deepEqual(data, { notice: "selectionFailed" });
+  assert.deepEqual(w.logs, []);
+  assert.equal((await handoff(data)).options.hidden, true);
 });
 
 test("v1 magnets use exactly one native Add, preserving encoded fields and multiple trackers", async () => {

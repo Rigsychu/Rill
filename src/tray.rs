@@ -9,6 +9,7 @@ use std::{
 
 mod badge;
 mod mark;
+mod notice;
 use crate::model::ThemeColors;
 use anyhow::{Context, Result, ensure};
 pub use mark::icon_pixels;
@@ -215,6 +216,7 @@ impl Tray {
         );
         let primary = Entry::new(image.clone(), &menu)
             .inspect_err(|_| MOUNTED.store(false, Ordering::Relaxed))?;
+        notice::listen(&primary.icon, &menu, &show);
         let targets = Arc::new(Mutex::new(HashMap::from([(
             primary.icon.id().clone(),
             None,
@@ -264,6 +266,11 @@ impl Tray {
             menu_handler,
             previous_menu_handler,
         })
+    }
+
+    /// Request one Windows notification for a finished batch on the UI thread.
+    pub fn notify(&self, completed: usize, failed: usize) {
+        notice::notify(&self.entries[0].icon, completed, failed);
     }
 
     /// Repaint in place, preserving click targets, percentages and file order.

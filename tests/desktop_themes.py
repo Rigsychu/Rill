@@ -57,14 +57,17 @@ def logo(page):
         return {body: style('.brand-icon rect').fill, arrow: style('.brand-icon path').fill,
                 button: style('#new').backgroundColor, label: style('#new').color};
     }""")
-    assert colors["body"] == colors["button"] and colors["arrow"] == colors["label"], colors
+    if page.locator("html").get_attribute("data-theme") == "obsidian":
+        assert colors["body"] == "rgb(128, 100, 201)" and colors["arrow"] == colors["button"] == "rgb(255, 255, 255)", colors
+    else:
+        assert colors["body"] == colors["button"] and colors["arrow"] == colors["label"], colors
     assert colors["body"] != colors["arrow"], colors
     return colors["body"]
 
 
 def check_bounds(page):
     overflow = page.evaluate("""() => [...document.querySelectorAll(
-        '#sidebar,main,#dialog,.dialog-main,.end,.settings-panel,.theme-grid,.theme-card,.palette-grid,.palette-row'
+        '#workspace,main,#dialog,.dialog-main,.end,.settings-panel,.icon-options,.icon-choice,.theme-grid,.theme-card,.palette-grid,.palette-row'
     )].filter(e=>e.clientWidth>0 && e.scrollWidth>e.clientWidth+1)
       .map(e=>[e.className||e.id, e.scrollWidth, e.clientWidth])""")
     assert not overflow, overflow

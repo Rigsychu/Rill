@@ -24,6 +24,7 @@ async fn preflight(
     store: bool,
     url: String,
     original: Option<String>,
+    source_page: Option<String>,
     name: Option<String>,
     size: Option<u64>,
 ) -> Result<Request> {
@@ -67,6 +68,8 @@ async fn preflight(
     };
     Ok(Request::Capture {
         url,
+        // A fresh probe can follow another redirect beyond the browser's file URL.
+        source_page: source_page.and_then(|page| links::source_page(&page, &meta.final_url)),
         name: meta.suggested.or(name),
         size: size.or(meta.total),
         original: None,
@@ -160,29 +163,14 @@ async fn asset(store: bool, url: String, kind: AssetKind) -> Result<Request> {
     Ok(Request::Capture {
         url,
         original: None,
+        source_page: None,
         name,
         size: meta.total,
     })
 }
 
-fn excluded(request: &Request) -> bool {
-    match request {
-        Request::Add { url }
-        | Request::Asset { url, .. }
-        | Request::Media { url, .. }
-        | Request::Inspect { url } => registration::store_excluded(url),
-        Request::Capture { url, original, .. } => {
-            registration::store_excluded(url)
-                || original
-                    .as_deref()
-                    .is_some_and(registration::store_excluded)
-        }
-        _ => false,
-    }
-}
-
 async fn handle(request: Request, store: bool) -> Result<Value> {
-    if store && excluded(&request) {
+    if store && request.store_excluded() {
         return Ok(
             json!({"ok":false, "keep":true, "error":"This site is unsupported in the Chrome Web Store edition."}),
         );
@@ -221,6 +209,8 @@ async fn handle(request: Request, store: bool) -> Result<Value> {
             let mut reply = json!({"ok":true,"version":env!("CARGO_PKG_VERSION"),"media":Tools::find().is_some()});
             reply["queue"] = Value::Bool(true);
             reply["controls"] = Value::Bool(true);
+            reply["review_links"] = Value::Bool(true);
+            reply["source_pages"] = Value::Bool(true);
             if let Ok(root) = app_dir() {
                 if inbox::running(&root).unwrap_or(false) {
                     reply["running"] = Value::Bool(true);
@@ -261,6 +251,8 @@ async fn handle(request: Request, store: bool) -> Result<Value> {
         Request::Add { url } => Request::Add {
             url: rill::torrent::confirmation(&url)?,
         },
+        // Explicit review only. Do not probe, resolve media or create jobs.
+        review @ Request::ReviewLinks { .. } => review,
         Request::Asset {
             url,
             kind,
@@ -279,12 +271,13 @@ async fn handle(request: Request, store: bool) -> Result<Value> {
         Request::Capture {
             url,
             original,
+            source_page,
             name,
             size,
         } => {
             match tokio::time::timeout(
                 Duration::from_millis(2500),
-                preflight(store, url, original, name, size),
+                preflight(store, url, original, source_page, name, size),
             )
             .await
             {
@@ -299,7 +292,11 @@ async fn handle(request: Request, store: bool) -> Result<Value> {
             }
         }
     };
-    if let Err(error) = inbox::submit(&app_dir()?, outgoing, delivery_id).await {
+    let review = matches!(outgoing, Request::ReviewLinks { .. });
+    if let Err(error) = inbox::submit(&app_dir()?, outgoing, delivery_id, store).await {
+        if review {
+            return Ok(json!({"ok":false,"code":"review"}));
+        }
         if delivery_id.is_some() {
             return Ok(
                 json!({"ok":false,"code":"queue","error":"Rill could not confirm the download. Check the queue."}),

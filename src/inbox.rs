@@ -12,10 +12,13 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
 use uuid::Uuid;
+
+const MAX_INBOX_BYTES: usize = 256 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Item {
@@ -153,8 +156,13 @@ fn inbox(root: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub async fn submit(root: &Path, request: Request, delivery: Option<Uuid>) -> Result<()> {
-    exchange(root, request, delivery, false).await.map(|_| ())
+pub async fn submit(
+    root: &Path,
+    request: Request,
+    delivery: Option<Uuid>,
+    store: bool,
+) -> Result<()> {
+    exchange(root, request, delivery, store).await.map(|_| ())
 }
 
 /// Receipt checks never open the app and never return queue data. If the app
@@ -214,14 +222,22 @@ async fn exchange(
     let file = dir.join(format!("{ticket}.json"));
     let ack = file.with_extension("ack");
     let background = matches!(request, Request::Capture { .. } | Request::Media { .. });
-    let needs_app = matches!(request, Request::Add { .. }) || background;
+    let needs_app =
+        matches!(request, Request::Add { .. } | Request::ReviewLinks { .. }) || background;
     let item = Item {
         created: now(),
         store,
         delivery,
         request,
     };
-    work::write_json(&file, &crate::privacy::encode(&item)?)?;
+    // Percent encoding can expand a selection after the native frame check.
+    // Bound the actual encrypted JSON before publishing it or waking Rill.
+    let bytes = serde_json::to_vec(&crate::privacy::encode(&item)?)?;
+    ensure!(
+        bytes.len() <= MAX_INBOX_BYTES,
+        "Browser request is too large"
+    );
+    crate::storage::write_atomic(&file, &bytes)?;
     if needs_app && let Err(e) = wake(root, background) {
         let _ = fs::remove_file(&file);
         return Err(e);
@@ -347,8 +363,18 @@ fn pending(dir: &Path) -> Result<Vec<(Uuid, PathBuf)>> {
     Ok(files)
 }
 
+/// Foreground requests always go through the desktop editor.
+pub enum Open {
+    Link(String),
+    Review {
+        urls: Vec<String>,
+        duplicates: usize,
+        unsupported: usize,
+    },
+}
+
 enum Accepted {
-    Open(String),
+    Open(Open),
     Queued,
     Overview(Overview),
     Received(bool),
@@ -356,19 +382,41 @@ enum Accepted {
     Changed(bool),
 }
 async fn accept(service: &Service, ticket: Uuid, path: &Path) -> Result<Accepted> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_INBOX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
     ensure!(
-        fs::metadata(path)?.len() <= 256 * 1024,
+        bytes.len() <= MAX_INBOX_BYTES,
         "Browser request is too large"
     );
-    let data: String =
-        serde_json::from_slice(&fs::read(path)?).context("Invalid browser request")?;
+    let data: String = serde_json::from_slice(&bytes).context("Invalid browser request")?;
     let item: Item = crate::privacy::decode(&data).context("Could not read the browser request")?;
     ensure!(
         now().abs_diff(item.created) < 3800,
         "This browser request has expired"
     );
-    let input = match item.request {
-        Request::Add { url } => return Ok(Accepted::Open(crate::torrent::confirmation(&url)?)),
+    let request = item.request.checked()?;
+    ensure!(
+        !item.store || !request.store_excluded(),
+        "This site is unsupported in the Chrome Web Store edition."
+    );
+    let input = match request {
+        Request::Add { url } => {
+            let link = crate::torrent::confirmation(&url)?;
+            return Ok(Accepted::Open(Open::Link(link)));
+        }
+        Request::ReviewLinks {
+            urls,
+            duplicates,
+            unsupported,
+        } => {
+            return Ok(Accepted::Open(Open::Review {
+                urls,
+                duplicates,
+                unsupported,
+            }));
+        }
         Request::Overview => {
             let activity = service.call(Command::Activity { revision: 0 }).await?;
             return Ok(Accepted::Overview(Overview::from_activity(&activity)));
@@ -409,7 +457,11 @@ async fn accept(service: &Service, ticket: Uuid, path: &Path) -> Result<Accepted
             }
         }
         Request::Capture {
-            url, name, size, ..
+            url,
+            name,
+            size,
+            source_page,
+            ..
         } => {
             let url = links::normalize(&url)?;
             ensure!(
@@ -427,6 +479,7 @@ async fn accept(service: &Service, ticket: Uuid, path: &Path) -> Result<Accepted
             Add {
                 urls: url,
                 filename,
+                source_page,
                 capture: Some(crate::model::Capture { size }),
                 ..Default::default()
             }
@@ -442,12 +495,12 @@ async fn accept(service: &Service, ticket: Uuid, path: &Path) -> Result<Accepted
     Ok(Accepted::Queued)
 }
 
-/// Some(url) opens the add dialog. None indicates the queue changed and the
+/// Some(open) opens the add dialog. None indicates the queue changed and the
 /// desktop can refresh in place without showing a window or stealing focus.
 pub async fn drain(
     root: &Path,
     service: &Service,
-    mut notify: impl FnMut(Option<String>),
+    mut notify: impl FnMut(Option<Open>),
 ) -> Result<()> {
     let dir = inbox(root)?;
     for (id, file) in pending(&dir)? {
@@ -457,7 +510,7 @@ pub async fn drain(
         }
         let mut reply = Reply::default();
         match accept(service, id, &working).await {
-            Ok(Accepted::Open(url)) => notify(Some(url)),
+            Ok(Accepted::Open(open)) => notify(Some(open)),
             Ok(Accepted::Queued) => notify(None),
             Ok(Accepted::Overview(summary)) => reply.overview = Some(summary),
             Ok(Accepted::Received(known)) => reply.received = Some(known),
@@ -488,6 +541,123 @@ mod tests {
             paused: true,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn protected_review_opens_the_editor_once_and_never_queues() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let lock = fs::File::create(root.join("instance.lock"))?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        let service = Service::start(root.into())?;
+        let request = Request::ReviewLinks {
+            urls: vec![
+                "HTTPS://EXAMPLE.test:443/file?private=1#one".into(),
+                "http://other.test".into(),
+                "https://example.test/file?private=1#two".into(),
+            ],
+            duplicates: 2,
+            unsupported: 1,
+        };
+        let mut events = Vec::new();
+        let (sent, drained) = tokio::join!(biased; submit(root, request, None, true), async {
+            let dir = inbox(root)?;
+            let (_, file) = pending(&dir)?.pop().context("Missing review request")?;
+            let protected = fs::read_to_string(&file)?;
+            assert!(!protected.contains("private") && !protected.contains("EXAMPLE.test"));
+            let item: Item = crate::privacy::decode(&serde_json::from_str::<String>(&protected)?)?;
+            assert!(item.store && item.delivery.is_none());
+            drain(root, &service, |event| events.push(event)).await?;
+            let ack = fs::read_to_string(file.with_extension("ack"))?;
+            assert!(!ack.contains("private") && !ack.contains("example.test"));
+            Ok::<_, anyhow::Error>(())
+        });
+        drained?;
+        sent?;
+        assert!(matches!(events.as_slice(),
+            [Some(Open::Review { urls, duplicates: 3, unsupported: 1 })]
+            if urls == &["https://example.test/file?private=1", "http://other.test/"]
+        ));
+
+        // Single-link extension versions still get the original confirmation path.
+        let add = Request::Add {
+            url: "https://example.test/one#fragment".into(),
+        };
+        let (sent, drained) = tokio::join!(biased; submit(root, add, None, false),
+            drain(root, &service, |event| events.push(event))
+        );
+        drained?;
+        sent?;
+        assert!(
+            matches!(events.last(), Some(Some(Open::Link(url))) if url == "https://example.test/one")
+        );
+        assert_eq!(service.call(Command::Snapshot).await?["jobs"], json!([]));
+        assert_eq!(fs::read_dir(inbox(root)?)?.count(), 0);
+        service.call(Command::Shutdown).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inbox_rechecks_store_scope_and_rejects_malformed_reviews_atomically() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let lock = fs::File::create(root.join("instance.lock"))?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        let service = Service::start(root.into())?;
+        for bad in [
+            "https://sub.youtube.com./private-token",
+            "magnet:?xt=urn:btih:abcdefabcdefabcdefabcdefabcdefabcdefabcd",
+            "https://a.test/\nhttps://b.test/",
+        ] {
+            // Bypass wire::read and submit directly to the encrypted inbox.
+            let request = Request::ReviewLinks {
+                urls: vec!["https://example.test/private-token".into(), bad.into()],
+                duplicates: 0,
+                unsupported: 0,
+            };
+            let (sent, drained) = tokio::join!(biased; submit(root, request, None, true),
+                drain(root, &service, |_| panic!("Invalid selection reached the desktop"))
+            );
+            drained?;
+            assert!(!sent.unwrap_err().to_string().contains("private-token"));
+        }
+        assert_eq!(service.call(Command::Snapshot).await?["jobs"], json!([]));
+        service.call(Command::Shutdown).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expanded_review_is_bounded_before_publication_and_on_read() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let lock = fs::File::create(root.join("instance.lock"))?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        let request = Request::ReviewLinks {
+            urls: (0..14)
+                .map(|n| format!("https://example.test/{n}/{}", "é".repeat(2500)))
+                .collect(),
+            duplicates: 0,
+            unsupported: 0,
+        };
+        assert!(serde_json::to_vec(&request)?.len() < 128 * 1024);
+        let result = submit(root, request.checked()?, None, false).await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Browser request is too large"
+        );
+        assert_eq!(fs::read_dir(inbox(root)?)?.count(), 0);
+
+        let service = Service::start(root.into())?;
+        let file = inbox(root)?.join(format!("{}.json", Uuid::new_v4()));
+        fs::write(&file, vec![0; MAX_INBOX_BYTES + 1])?;
+        drain(root, &service, |_| {
+            panic!("Oversized request reached the desktop")
+        })
+        .await?;
+        let reply: Reply = serde_json::from_slice(&fs::read(file.with_extension("ack"))?)?;
+        assert_eq!(reply.error.as_deref(), Some("Browser request is too large"));
+        service.call(Command::Shutdown).await?;
+        Ok(())
     }
 
     #[test]

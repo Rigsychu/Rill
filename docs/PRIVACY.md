@@ -1,6 +1,6 @@
 # How Rill handles your data
 
-**Rill browser extension 0.5.0 for Windows**
+**Rill browser extension 0.6.0 for Windows**
 
 The extension connects your browser to Rill on this computer through native messaging. This policy covers the Chrome Web Store edition and the separate unpacked extension included with Rill for Windows. Rill has no cloud account, advertising or analytics service. Rill does not sell your information.
 
@@ -13,6 +13,10 @@ The **Chrome Web Store edition** supports web files, direct media links, images,
 Turn off **Take over downloads**, set a minimum size or right-click the toolbar icon and select **Keep next download in Chrome**. With a minimum size, files of unknown size stay in the browser. Automatic handoff skips private windows.
 
 **Toolbar and right-click actions** use the link you paste, the active tab’s address and title, or the link or media address you select. Opening the toolbar uses the tab details locally to offer relevant actions. Sending a link or checking qualities passes the selected address and any format choice to Rill. Web addresses can include private query values. The extension does not import browser cookies, passwords or authorization headers.
+
+**Send selected links to Rill** runs only when you choose this command in a regular window. The extension reads links and written web addresses in the selection, removes repeats and sends the supported addresses and counts of skipped entries to the local app. Rill opens a review screen without contacting the sites. **Check files** requests metadata from selected sites and may follow redirects. Only confirmed downloads enter your queue.
+
+**Remember source pages** is off by default. When enabled for future automatic handoffs, the extension can send the referring page’s HTTP or HTTPS origin and path to the local app. It removes the query and fragment. Paths can still identify private pages. Rill protects the saved page with the job on this computer and clears it from the queue and its normal backup on completion or removal. Turning the option off stops future collection. **Open source page** opens that page in your browser on request.
 
 ## Optional buttons and network requests
 

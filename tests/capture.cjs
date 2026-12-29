@@ -8,11 +8,13 @@ const { runInNewContext } = require("node:vm");
 
 const filename = join(__dirname, "../extension/capture.js");
 const script = readFileSync(filename, "utf8");
+const routes = readFileSync(join(__dirname, "../extension/routes.js"), "utf8");
+const preferenceKeys = ["capture", "captureMinMB", "rememberSourcePages"];
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const never = () => new Promise(() => {});
 const fail = async () => { throw new Error("Unavailable"); };
 
-function worker(changes = {}) {
+function worker(changes = {}, { store = false, ping = () => ({ ok: true, source_pages: true }) } = {}) {
   const item = {
     id: 31, state: "in_progress", danger: "safe", incognito: false, paused: false,
     url: "https://example.org/get", finalUrl: "https://cdn.example.org/a%2Fb?sig=a%2Bb+c&k=2&k=1",
@@ -27,6 +29,7 @@ function worker(changes = {}) {
   let created, changed;
   const session = {};
   const chrome = {
+    extension: { inIncognitoContext: false },
     contextMenus: { async update() {} },
     storage: { session: {
       async get() { return {...session}; },
@@ -58,12 +61,12 @@ function worker(changes = {}) {
       async sendNativeMessage(host, message) {
         calls.push(["send", host]);
         messages.push(structuredClone(message));
-        return { ok: true };
+        return message.action === "ping" ? ping() : { ok: true };
       },
     },
   };
-  const controls = runInNewContext(script + "\nRillCapture", {
-    chrome, URL,
+  const controls = runInNewContext((store ? routes + "\n" : "") + script + "\nRillCapture", {
+    chrome, URL, TextEncoder, ...(store ? { RILL_STORE_BUILD: true } : {}),
     setTimeout(fn, ms) {
       const timer = { fn, ms };
       timers.add(timer);
@@ -126,7 +129,7 @@ test("default capture pauses first, sends only the permitted fields and waits fo
   await turn();
   assert.equal(w.item.paused, true);
   assert.deepEqual(w.calls, [
-    ["get", ["capture", "captureMinMB"]], ["search", 31], ["pause", 31], ["get", ["capture", "captureMinMB"]],
+    ["get", preferenceKeys], ["search", 31], ["pause", 31], ["get", preferenceKeys],
     ["search", 31], ["send", "com.rill.downloads"],
   ]);
   assert.deepEqual(w.messages, [{
@@ -137,6 +140,179 @@ test("default capture pauses first, sends only the permitted fields and waits fo
   assert.deepEqual(w.calls.slice(6), [["search", 31], ["cancel", 31]]);
   assert.deepEqual(w.badges, [""]);
   assert.equal(w.timers.size, 0);
+});
+
+test("remembering requires explicit consent before and after pausing, including when a setting changes", async () => {
+  for (const [before, after] of [[false, true], [true, false], [1, 1], ["true", "true"], [null, null]]) {
+    const w = worker();
+    w.prefs.rememberSourcePages = before;
+    const pause = w.chrome.downloads.pause;
+    w.chrome.downloads.pause = async id => {
+      await pause(id);
+      w.prefs.rememberSourcePages = after;
+    };
+    await w.emit();
+    assert.deepEqual(w.messages.map(m => m.action), ["capture"]);
+    assert.ok(!Object.hasOwn(w.messages[0], "source_page"));
+  }
+});
+
+test("only the latest referrer goes to a capable host, without its query or fragment", async () => {
+  const w = worker({ referrer: "" }, { ping() {
+    w.item.referrer = "HTTP://Example.Org:80/pages/../@release/%2F?key=private#section";
+    return { ok: true, source_pages: true };
+  } });
+  w.prefs.rememberSourcePages = true;
+  const pause = w.chrome.downloads.pause;
+  w.chrome.downloads.pause = async id => {
+    await pause(id);
+    w.item.referrer = "https://example.org/earlier";
+  };
+  await w.emit();
+  assert.deepEqual(w.actions(), ["pause", "send", "send", "cancel"]);
+  assert.deepEqual(w.messages, [{ action: "ping" }, {
+    action: "capture", url: w.item.finalUrl, original: w.item.url, name: "Video demo.avi", size: w.item.totalBytes,
+    source_page: "http://example.org/@release/%2F",
+  }]);
+  assert.deepEqual(w.session, {});
+  assert.equal(w.timers.size, 0);
+});
+
+test("invalid or file-equivalent referrers never prompt a ping and leave ordinary captures intact", async () => {
+  for (const referrer of [
+    null, undefined, false, "", "/local", "about:blank", "moz-extension://abc/page", "file:///a",
+    "blob:https://example.org/id", "ftp://example.org/page", "https:example.org/", "https:///example.org/",
+    "https://@example.org/", "https://user:pass@example.org/", "https://:pass@example.org/",
+    "https://example.org\\@other.org/", "https://example.org/a\\b", "https://example.org:99999/",
+    "https://exa\nmple.org/", "https://example.org/?x=\0", "https://example.org/#\x7f", "https://example.org/\x85",
+    "https://example.org/get", "https://EXAMPLE.org:443/other/../get?different#fragment",
+    "https://cdn.example.org/a%2Fb", "https://cdn.example.org/a%2Fb?token=different#section",
+    "https://cdn.example.org/a%2fb?other", "https://example.org/%67et?key=other",
+  ]) {
+    const w = worker({ referrer });
+    w.prefs.rememberSourcePages = true;
+    await w.emit();
+    assert.deepEqual(w.messages.map(m => m.action), ["capture"], String(referrer));
+    assert.ok(!Object.hasOwn(w.messages[0], "source_page"));
+    assert.equal(w.actions().at(-1), "cancel");
+  }
+});
+
+test("the raw and serialized page must each fit in 8192 UTF-8 bytes", async () => {
+  const limit = "https://example.org/".padEnd(8192, "a");
+  for (const referrer of [limit, limit + "x", "https://example.org/?q=" + "é".repeat(4100),
+    "https://example.org/" + "é".repeat(1400)]) {
+    const w = worker({ referrer, finalUrl: "" });
+    w.prefs.rememberSourcePages = true;
+    await w.emit();
+    const message = w.messages.at(-1);
+    assert.equal(message.action, "capture");
+    if (referrer === limit) assert.equal(message.source_page, limit);
+    else assert.ok(!Object.hasOwn(message, "source_page"));
+  }
+});
+
+test("private, extension-initiated, excluded and skipped downloads never trigger a capability check", async () => {
+  for (const fields of [{ incognito: true }, { byExtensionId: "other" }, { byExtensionName: "Other" },
+    { referrer: "chrome-extension://abc/file" }, { danger: "uncommon" }, { referrer: "https://www.youtube.com/watch?v=id" },
+    { url: "https://youtu.be/file" }, { finalUrl: "https://media.googlevideo.com/file" }]) {
+    const w = worker(fields, { store: true });
+    w.prefs.rememberSourcePages = true;
+    await w.emit();
+    assert.deepEqual(w.calls, []);
+  }
+  const w = worker();
+  w.prefs.rememberSourcePages = true;
+  w.chrome.extension.inIncognitoContext = true;
+  await w.emit();
+  assert.deepEqual(w.calls, []);
+  w.chrome.extension.inIncognitoContext = false;
+  w.session.keepNext = true;
+  await w.emit();
+  assert.deepEqual(w.actions(), []);
+});
+
+test("older, unavailable and malformed ping replies fall back to a single unchanged capture", async () => {
+  for (const ping of [fail, () => null, () => ({ ok: true }), () => ({ ok: false, source_pages: true }),
+    () => ({ ok: true, source_pages: "true" }), () => ({ ok: true, source_pages: false }), never]) {
+    const w = worker({}, { ping });
+    w.prefs.rememberSourcePages = true;
+    const pending = w.emit();
+    if (ping === never) await w.expire();
+    await pending;
+    assert.deepEqual(w.messages, [{ action: "ping" }, {
+      action: "capture", url: w.item.finalUrl, original: w.item.url, name: "Video demo.avi", size: w.item.totalBytes,
+    }]);
+    assert.deepEqual(w.badges, [""]);
+    assert.deepEqual(w.actions(), ["pause", "send", "send", "cancel"]);
+    assert.equal(w.timers.size, 0);
+  }
+});
+
+test("changes while pinging can revoke consent, invalidate the page or cancel a handoff", async () => {
+  for (const change of ["opt-out", "same-file", "capture", "excluded", "resume"]) {
+    const w = worker({}, { store: true, ping() {
+      if (change === "opt-out") w.prefs.rememberSourcePages = false;
+      if (change === "same-file") w.item.referrer = w.item.finalUrl;
+      if (change === "capture") w.prefs.capture = false;
+      if (change === "excluded") w.item.referrer = "https://youtu.be/file";
+      if (change === "resume") w.change({ paused: { current: false } });
+      return { ok: true, source_pages: true };
+    } });
+    w.prefs.rememberSourcePages = true;
+    await w.emit();
+    if (change === "opt-out" || change === "same-file") {
+      assert.deepEqual(w.messages.map(m => m.action), ["ping", "capture"]);
+      assert.ok(!Object.hasOwn(w.messages[1], "source_page"));
+    } else {
+      assert.deepEqual(w.messages, [{ action: "ping" }]);
+      assert.deepEqual(w.actions(), change === "resume" ? ["pause", "send"] : ["pause", "send", "resume"]);
+    }
+  }
+});
+
+test("simultaneous captures share only the pending ping, never pages or stale capabilities", async () => {
+  const handshake = Promise.withResolvers();
+  let reply = handshake.promise;
+  const w = worker({}, { ping: () => reply });
+  w.prefs.rememberSourcePages = true;
+  const items = [0, 1, 2].map(id => ({
+    ...w.item, id, filename: String(id), referrer: "https://example.org/page/" + id + "?private",
+  }));
+  const { downloads } = w.chrome;
+  downloads.search = async ({ id }) => [{ ...items[id] }];
+  downloads.pause = async id => { items[id].paused = true; };
+  downloads.cancel = async id => { items[id].state = "interrupted"; };
+  const pending = Promise.all([w.emit(items[0]), w.emit(items[1])]);
+  await turn();
+  assert.deepEqual(w.messages, [{ action: "ping" }]);
+  handshake.resolve({ ok: true, source_pages: true });
+  await pending;
+  assert.deepEqual(w.messages.slice(1).map(m => [m.name, m.source_page]).sort(), [
+    ["0", "https://example.org/page/0"], ["1", "https://example.org/page/1"],
+  ]);
+  reply = { ok: true };
+  await w.emit(items[2]);
+  assert.deepEqual(w.messages.map(m => m.action), ["ping", "capture", "capture", "ping", "capture"]);
+  assert.ok(!Object.hasOwn(w.messages.at(-1), "source_page"));
+});
+
+test("a lost confirmation after a successful ping never replays capture without its page", async () => {
+  const w = worker();
+  w.prefs.rememberSourcePages = true;
+  const send = w.chrome.runtime.sendNativeMessage;
+  w.chrome.runtime.sendNativeMessage = async (host, message) => {
+    const reply = await send(host, message);
+    return message.action === "ping" ? reply : never();
+  };
+  const pending = w.emit();
+  await w.expire();
+  await pending;
+  await w.emit();
+  assert.deepEqual(w.messages.map(m => m.action), ["ping", "capture"]);
+  assert.equal(w.messages[1].source_page, "https://example.org/private");
+  assert.deepEqual(w.actions(), ["pause", "send", "send", "resume"]);
+  assert.deepEqual(w.badges, ["!"]);
 });
 
 test("uses the paused snapshot, including late filename, size and redirect changes", async () => {
@@ -171,7 +347,7 @@ test("opt-out and invalid preferences leave Chrome alone", async () => {
     const w = worker();
     w.prefs.capture = capture;
     await w.emit();
-    assert.deepEqual(w.calls, [["get", ["capture", "captureMinMB"]]]);
+    assert.deepEqual(w.calls, [["get", preferenceKeys]]);
     assert.deepEqual(w.badges, []);
   }
 });

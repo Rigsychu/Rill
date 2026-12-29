@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use anyhow::{Context, Result, anyhow, ensure};
 use url::Url;
 
-const MAX_LINKS: usize = 1_000;
-const MAX_LINK_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_LINKS: usize = 1_000;
+pub(crate) const MAX_LINK_BYTES: usize = 16 * 1024;
 
 /// Read one URL per line, keeping the first occurrence of each normalized URL.
 /// Blank lines and comments are skipped. Repeated URLs still count toward the limit.
@@ -71,9 +71,40 @@ pub fn normalize(input: &str) -> Result<String> {
     Ok(url.into())
 }
 
+/// A browser referrer is optional. Keep the page path only. Neither a query
+/// token nor the file endpoint itself is a useful page to reopen later.
+pub fn source_page(page: &str, file: &str) -> Option<String> {
+    if page.len() > 8192 || page.contains(['?', '#', '\\']) || page != page.trim() {
+        return None;
+    }
+    let page = normalize(page).ok()?;
+    let mut endpoint = Url::parse(&normalize(file).ok()?).ok()?;
+    endpoint.set_query(None);
+    (page.len() <= 8192 && page != endpoint.as_str()).then_some(page)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_source_is_a_distinct_web_page_without_query_data() {
+        let file = "https://files.test/download?key=redacted";
+        assert_eq!(
+            source_page("https://FILES.test:443/items/1", file).as_deref(),
+            Some("https://files.test/items/1")
+        );
+        for page in [
+            "file:///local",
+            "https://files.test/download",
+            "https://files.test/a?t=x",
+            "https://files.test/#hidden",
+            "https://name@files.test/",
+            "http://a\\b/",
+        ] {
+            assert_eq!(source_page(page, file), None);
+        }
+    }
 
     #[test]
     fn preserves_query_order_and_escaping() {

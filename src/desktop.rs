@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use rill::{
     checksum,
-    engine::{Action, Command, Service},
+    engine::{Action, Command, Completion, Service},
     inbox,
     instance::Instance,
     links,
@@ -53,6 +53,14 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
             "text/javascript",
             include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/icons.js")),
         ),
+        "/files.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/files.js")),
+        ),
+        "/overview.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/overview.js")),
+        ),
         "/format.js" => (
             "text/javascript",
             include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/format.js")),
@@ -70,6 +78,10 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
         "/picker.js" => (
             "text/javascript",
             include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/picker.js")),
+        ),
+        "/batch.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/batch.js")),
         ),
         "/routing.js" => (
             "text/javascript",
@@ -162,8 +174,29 @@ fn string<'a>(arg: &'a Value, field: &str) -> Result<&'a str> {
 }
 async fn handle(service: Service, arg: Value, owner: isize) -> Result<Value> {
     match string(&arg, "cmd")? {
-        "snapshot" | "settings" | "action" | "add" | "temporary_limit" => {
+        "snapshot" | "settings" | "action" | "add" | "temporary_limit" | "file_limit" => {
             return service.call(serde_json::from_value(arg)?).await;
+        }
+        "check_files" => {
+            return rill::preflight::check_files(serde_json::from_value(arg["urls"].clone())?)
+                .await;
+        }
+        "folder_space" => {
+            let folder = PathBuf::from(string(&arg, "folder")?);
+            return tokio::task::spawn_blocking(move || {
+                rill::destination::validate(&folder)?;
+                Ok(json!(rill::destination::free_space(&folder)))
+            })
+            .await?;
+        }
+        "open_source" => {
+            ensure!(
+                arg["confirmed"] == true,
+                "Confirm before opening the source page"
+            );
+            let id = serde_json::from_value(arg["job"].clone())?;
+            let job: Job = serde_json::from_value(service.call(Command::Target { id }).await?)?;
+            tokio::task::spawn_blocking(move || shell::open_source_page(&job)).await??;
         }
         "preview_magnet" => return rill::torrent::preview_magnet(string(&arg, "url")?).await,
         "cancel_magnet_preview" => rill::torrent::cancel_magnet_preview(),
@@ -350,8 +383,9 @@ async fn handle(service: Service, arg: Value, owner: isize) -> Result<Value> {
 enum Ui {
     Request(Value),
     Update(Value),
+    Completion(Completion),
     Reply(u64, Result<Value>),
-    New(Option<String>),
+    New(Option<inbox::Open>),
     Torrent(Result<Value>),
     Tray(tray::Action),
     CloseDecision(bool),
@@ -377,6 +411,21 @@ fn monitor(
     proxy: EventLoopProxy<Ui>,
     rendering: Arc<AtomicBool>,
 ) {
+    let mut completions = app.completions();
+    let notify = proxy.clone();
+    rt.spawn(async move {
+        loop {
+            match completions.recv().await {
+                Ok(result) => {
+                    if notify.send_event(Ui::Completion(result)).is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
     rt.spawn(async move {
         let mut revision = 0;
         let mut last_visible = false;
@@ -397,7 +446,7 @@ fn monitor(
                             rill::torrent::confirmation(&s).ok()
                         }
                     });
-                    let _ = proxy.send_event(Ui::New(url));
+                    let _ = proxy.send_event(Ui::New(url.map(inbox::Open::Link)));
                     idle = 0;
                 }
             }
@@ -704,7 +753,7 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
     let mut ready = false;
     let mut initialized = false;
     let mut state = Value::Null;
-    let mut pending: Vec<_> = link.into_iter().collect();
+    let mut pending: Vec<_> = link.into_iter().map(inbox::Open::Link).collect();
     let mut pending_transfer = None;
     let mut quitting = false;
     let mut checking_close = false;
@@ -792,6 +841,13 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
                 }
                 Err(e) => send(view, "notice", json!(e.to_string())),
             },
+            Event::UserEvent(Ui::Completion(summary)) if !quitting => {
+                if !hidden && !window.is_focused() && let Some(tray) = tray.as_ref() {
+                    tray.notify(summary.completed, summary.failed);
+                } else if ready {
+                    send(view, "completed", json!({"completed": summary.completed, "failed": summary.failed}));
+                }
+            }
             Event::UserEvent(Ui::Update(mut next)) => {
                 let busy = update_native(&window, tray.as_mut(), &mut next);
                 if let Some(enabled) = next["settings"]["keep_awake"].as_bool() {
@@ -896,7 +952,14 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
             theme = next;
         }
         if ready && initialized && !pending.is_empty() {
-            for link in pending.drain(..) {
+            for item in pending.drain(..) {
+                let link = match item {
+                    inbox::Open::Link(link) => link,
+                    inbox::Open::Review { urls, duplicates, unsupported } => {
+                        send(view, "reviewLinks", json!({"urls":urls, "duplicates":duplicates, "unsupported":unsupported}));
+                        continue;
+                    }
+                };
                 if let Some(path) = link.strip_prefix("torrent-file:") {
                     let path = PathBuf::from(path);
                     let cb = proxy.clone();

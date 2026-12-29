@@ -2,6 +2,7 @@
 //! only after flushing file data. One task owns a job and drives all of its
 //! range futures concurrently, so a pause can never leave detached writers.
 mod adaptive;
+mod budget;
 mod mirrors;
 pub mod renewal;
 use crate::{
@@ -13,8 +14,10 @@ use crate::{
     ranges::{self, Span},
     work,
 };
+pub(crate) use adaptive::Connections;
 use adaptive::{Balancer, Block};
 use anyhow::{Context, Result, anyhow, ensure};
+use budget::{Budget, Turn};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use mirrors::{Source, Sources};
 use reqwest::{
@@ -40,6 +43,8 @@ use tokio_util::sync::CancellationToken;
 pub struct Pool {
     pub client: Client,
     pub limiter: Arc<Limiter>,
+    file_limiter: Option<Arc<Limiter>>,
+    budget: Arc<Budget>,
     hosts: Arc<Mutex<VecDeque<HostLimit>>>,
     connections: watch::Sender<usize>,
 }
@@ -55,9 +60,33 @@ impl Pool {
         Self {
             client,
             limiter: Arc::new(Limiter::new(limit)),
+            file_limiter: None,
+            budget: Arc::default(),
             hosts: Default::default(),
             connections: watch::channel(connections).0,
         }
+    }
+
+    /// The shared bucket and origin budgets stay global when a file is capped.
+    pub(crate) fn for_file(&self, limiter: Arc<Limiter>) -> Self {
+        Self {
+            file_limiter: Some(limiter),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn effective_rate(&self) -> u64 {
+        let global = self.limiter.rate();
+        let file = self.file_limiter.as_ref().map_or(0, |bucket| bucket.rate());
+        crate::limiter::effective(global, file)
+    }
+
+    pub(crate) async fn acquire(&self, bytes: usize) {
+        // Don't reserve global bandwidth while waiting on a slower file.
+        if let Some(bucket) = &self.file_limiter {
+            bucket.acquire(bytes).await;
+        }
+        self.limiter.acquire(bytes).await;
     }
 
     // Retain only the origin, never a path, query or redirect token. The
@@ -70,10 +99,16 @@ impl Pool {
             .map_or(requested, |item| requested.min(item.connections))
     }
 
-    fn remember_limit(&self, origin: url::Origin, connections: usize) {
+    fn remember_limit(&self, origin: url::Origin, mut connections: usize) {
         let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        hosts.retain(|item| item.until > now && item.origin != origin);
+        // Another transfer may already have observed a stricter ceiling.
+        hosts.retain(|item| {
+            if item.origin == origin && item.until > now {
+                connections = connections.min(item.connections);
+            }
+            item.until > now && item.origin != origin
+        });
         if hosts.len() >= 128 {
             hosts.pop_front();
         }
@@ -87,6 +122,7 @@ impl Pool {
     pub(crate) fn set_connections(&self, count: usize) {
         self.hosts.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.connections.send_replace(count);
+        self.budget.settings_changed();
     }
 
     pub(crate) fn streams(&self) -> Streams {
@@ -233,6 +269,11 @@ impl Plan {
     }
 }
 
+enum StreamEnd {
+    Complete,
+    Shared,
+}
+
 struct Target<'a> {
     file: File,
     progress: &'a Live,
@@ -243,10 +284,15 @@ struct Target<'a> {
     part: Option<(&'a Block, u64)>,
 }
 impl Target<'_> {
-    async fn write_stream(&mut self, mut resp: Response) -> Result<()> {
+    async fn write_stream(
+        &mut self,
+        mut resp: Response,
+        permit: Option<&budget::Permit<'_>>,
+    ) -> Result<StreamEnd> {
         let mut received = 0u64;
         let mut buf = Vec::with_capacity(128 * 1024);
         let mut last = Instant::now();
+        let mut last_share_check = last;
         while let Some(data) = resp.chunk().await.map_err(|e| {
             anyhow::Error::new(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -261,24 +307,33 @@ impl Target<'_> {
                 self.expected.is_none_or(|n| received <= n),
                 "The server sent more bytes than requested"
             );
-            let rate = self.pool.limiter.rate();
+            let rate = self.pool.effective_rate();
             let quantum = if rate == 0 {
                 128 * 1024
             } else {
                 (rate / 100).clamp(32, 128 * 1024) as usize
             };
             for chunk in data.chunks(quantum) {
-                self.pool.limiter.acquire(chunk.len()).await;
+                self.pool.acquire(chunk.len()).await;
                 buf.extend_from_slice(chunk);
                 if buf.len() >= 128 * 1024 || last.elapsed() >= Duration::from_millis(85) {
                     self.flush(&mut buf)?;
-                    if self
-                        .part
-                        .is_some_and(|(b, end)| b.remaining() == 0 && b.span().end < end)
-                    {
-                        return Ok(());
-                    }
                     last = Instant::now();
+                    if let Some((block, end)) = self.part {
+                        if block.remaining() == 0 && block.span().end < end {
+                            return Ok(StreamEnd::Complete);
+                        }
+                        // Yield only after recording every written byte. Single
+                        // streams are never interrupted or re-requested here.
+                        if block.remaining() > 0
+                            && last.duration_since(last_share_check) >= Duration::from_millis(500)
+                        {
+                            last_share_check = last;
+                            if permit.is_some_and(|p| p.should_share(self.pool, last.into())) {
+                                return Ok(StreamEnd::Shared);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -290,7 +345,7 @@ impl Target<'_> {
             )
             .into());
         }
-        Ok(())
+        Ok(StreamEnd::Complete)
     }
     fn flush(&mut self, data: &mut Vec<u8>) -> Result<()> {
         if let Some((block, _)) = self.part {
@@ -329,11 +384,16 @@ struct SegmentSession<'a> {
     origin: url::Origin,
 }
 impl SegmentSession<'_> {
-    async fn fetch(&self, block: &Block, source: &Source) -> Result<()> {
+    async fn fetch(
+        &self,
+        block: &Block,
+        source: &Source,
+        permit: &budget::Permit<'_>,
+    ) -> Result<StreamEnd> {
         let span = block.span();
         let counter = &block.written;
         let Some(rest) = span.remaining(counter.load(Relaxed)) else {
-            return Ok(());
+            return Ok(StreamEnd::Complete);
         };
         let request = || {
             self.pool
@@ -383,11 +443,16 @@ impl SegmentSession<'_> {
             pool: self.pool,
             part: Some((block, rest.end)),
         }
-        .write_stream(resp)
+        .write_stream(resp, Some(permit))
         .await
     }
 
-    async fn download(&self, streams: &mut Streams, cancel: &CancellationToken) -> Result<()> {
+    async fn download(
+        &self,
+        streams: &mut Streams,
+        cancel: &CancellationToken,
+        turn: &mut Turn<'_>,
+    ) -> Result<()> {
         let (max, mut ceiling) = streams.limits(self.pool, &self.origin);
         let side = self.path.with_file_name("ranges.json");
         let fingerprint = resource_key(&self.job.url, &self.meta.final_url, self.tag);
@@ -442,7 +507,7 @@ impl SegmentSession<'_> {
         self.live.update(|j| {
             j.status = Status::Downloading;
             j.done = saved;
-            j.connections = max.min(pending.len());
+            j.connections = 0;
             j.matched_mirrors = sources.len() - 1;
             j.resumable = true;
             j.parts = plan
@@ -466,22 +531,42 @@ impl SegmentSession<'_> {
         balance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let result = loop {
             while tasks.len() < lanes && retry.is_none() {
-                let Some(index) = pending.pop_front() else {
+                let Some(&index) = pending.front() else {
                     break;
                 };
-                let (origin, source) = sources.take();
+                let Some((origin, source, permit)) = sources.admit(turn) else {
+                    break;
+                };
+                pending.pop_front();
                 let block = blocks[index].clone();
                 let stop = balancer.start(index, &block);
                 tasks.push(async move {
+                    let _connection = self.live.connections.track(index, &block);
                     let outcome = tokio::select! {
                         biased;
                         _ = stop.cancelled() => None,
-                        result = self.fetch(&block, &source) => Some(result),
+                        result = self.fetch(&block, &source, &permit) => match result {
+                            Ok(StreamEnd::Shared) => None,
+                            Ok(StreamEnd::Complete) => Some(Ok(())),
+                            Err(error) => Some(Err(error)),
+                        },
                     };
                     (index, origin, outcome)
                 });
             }
-            self.live.update(|j| j.connections = tasks.len());
+            let queued = tasks.len() < lanes && !pending.is_empty() && retry.is_none();
+            if !queued {
+                turn.withdraw();
+            }
+            self.live.update(|j| {
+                const WAITING: &str = "Waiting for a connection to this site";
+                j.connections = tasks.len();
+                if queued && tasks.is_empty() && j.note.is_none() {
+                    j.note = Some(WAITING.into());
+                } else if !tasks.is_empty() && j.note.as_deref() == Some(WAITING) {
+                    j.note = None;
+                }
+            });
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break Ok(()),
@@ -490,11 +575,15 @@ impl SegmentSession<'_> {
                     // existing ranges finish without dropping buffered bytes.
                     streams.initial = *streams.preference.borrow_and_update();
                     (lanes, ceiling) = streams.limits(self.pool, &self.origin);
+                    turn.retune();
                     successes = 0;
                 }
+                _ = turn.wait(), if queued => {}
                 _ = balance.tick(), if retry.is_none() && !tasks.is_empty() && tasks.len() < lanes
-                    && pending.is_empty() && self.pool.limiter.rate() == 0 => {
-                    if let Some(suffix) = balancer.assist(&blocks, Instant::now()) {
+                    && pending.is_empty() && self.pool.effective_rate() == 0 => {
+                    if sources.has_spare(turn)
+                        && let Some(suffix) = balancer.assist(&blocks, Instant::now())
+                    {
                         if let Some(source) = balancer.preferred { sources.prefer(source); }
                         pending.push_back(blocks.len());
                         blocks.push(suffix);
@@ -511,7 +600,7 @@ impl SegmentSession<'_> {
                     }
                     checkpoint=plan.checkpoint(&file,&side,&blocks)?;
                 },
-                item = tasks.next() => {
+                item = tasks.next(), if !queued || !tasks.is_empty() => {
                     let Some((index, source, result)) = item else {
                         break retry.map_or(Ok(()),Err);
                     };
@@ -534,6 +623,7 @@ impl SegmentSession<'_> {
                     Some(Err(ref e)) if (source != 0 || crate::retry::retryable(e) || self.reprobe(e, lanes))
                         && sources.retire(source) => {
                         // Resume only the unfinished bytes on a surviving source.
+                        turn.withdraw();
                         if block.remaining() > 0 { pending.push_front(index); }
                     }
                     // Preserve the other in-flight ranges. A retry starts at
@@ -554,6 +644,7 @@ impl SegmentSession<'_> {
                 }
             }
         };
+        turn.withdraw();
         drop(tasks);
         // A mix of successful and refused lanes is evidence of a request
         // limit. A dead network or an outright denial must not train this.
@@ -691,6 +782,9 @@ pub(crate) async fn download(
     cancel: &CancellationToken,
 ) -> Result<(PathBuf, String)> {
     let path = job.temp().join("download.part");
+    let original = reqwest::Url::parse(&job.url)?;
+    let mut turn = Turn::new(pool);
+    turn.starting(original.origin());
     let (meta, response) = tokio::select! {
         _=cancel.cancelled()=>anyhow::bail!("Paused"),
         r=probe::open(&pool.client,&job.url)=>r?,
@@ -716,7 +810,7 @@ pub(crate) async fn download(
         job.name.clone()
     } else {
         names::response_name(
-            &reqwest::Url::parse(&job.url)?,
+            &original,
             &reqwest::Url::parse(&meta.final_url)?,
             meta.suggested.as_deref(),
             meta.mime.as_deref(),
@@ -761,6 +855,7 @@ pub(crate) async fn download(
         && total > 0
     {
         let origin = reqwest::Url::parse(&meta.final_url)?.origin();
+        turn.starting(origin.clone());
         let session = SegmentSession {
             meta: &meta,
             live,
@@ -772,7 +867,7 @@ pub(crate) async fn download(
             job,
             origin,
         };
-        match session.download(streams, cancel).await {
+        match session.download(streams, cancel, &mut turn).await {
             Ok(()) => {
                 if !cancel.is_cancelled() {
                     check_attachment(&path, &name, check_bytes)?;
@@ -787,6 +882,7 @@ pub(crate) async fn download(
             Err(e) => return Err(e),
         }
     }
+    drop(turn);
     // A full GET never appends to an old partial. Discard the old checkpoint
     // before truncating, even if the new response has exactly the same length.
     let single = async {
@@ -836,7 +932,7 @@ pub(crate) async fn download(
                 pool,
                 part: None,
             };
-            target.write_stream(response).await?;
+            target.write_stream(response, None).await?;
             target.file.sync_all()?;
         } else {
             file.sync_all()?;
@@ -860,6 +956,7 @@ mod tests {
         let other = reqwest::Url::parse("https://public.test:444/f")?.origin();
         assert_eq!(pool.connection_limit(&origin, 8), 8);
         pool.remember_limit(origin.clone(), 2);
+        pool.remember_limit(origin.clone(), 4);
         assert_eq!(pool.connection_limit(&origin, 8), 2);
         assert_eq!(pool.connection_limit(&origin, 1), 1);
         assert_eq!(pool.connection_limit(&other, 8), 8);

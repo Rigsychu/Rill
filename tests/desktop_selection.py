@@ -93,7 +93,7 @@ def run():
             loc = page.locator
             row = loc(".item[data-status=paused]")
             expect(row).to_have_count(1)
-            row.locator(".file").click()
+            row.locator(".file").dblclick()
             expect(loc("#dialog")).to_contain_text(str(root))
             page.keyboard.press("Escape")
             row.locator(".more").click()

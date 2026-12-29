@@ -29,8 +29,8 @@ const RillCapture = (() => {
   }
 
   async function allowed(transfer, paused) {
-    const { capture = true, captureMinMB = 0 } =
-      await bounded(chrome.storage.local.get(["capture", "captureMinMB"]));
+    const { capture = true, captureMinMB = 0, rememberSourcePages } =
+      await bounded(chrome.storage.local.get(["capture", "captureMinMB", "rememberSourcePages"]));
     if (capture !== true || ![0, 1, 10, 100, 1024].includes(captureMinMB)) return;
     const item = await current(transfer);
     if (!eligible(item, paused)) return;
@@ -38,7 +38,7 @@ const RillCapture = (() => {
     // Chrome. Check the latest data both before and after a browser pause.
     if (captureMinMB && !(Number.isSafeInteger(item.totalBytes)
         && item.totalBytes >= captureMinMB * 1024 * 1024)) return;
-    return item;
+    return { item, remember: rememberSourcePages === true && chrome.extension?.inIncognitoContext === false };
   }
 
   // Serialize only the one-shot decision. Two simultaneous download events
@@ -72,6 +72,44 @@ const RillCapture = (() => {
     }
   }
 
+  // Compare equivalent escapes without rewriting either address on the wire.
+  function endpoint({ origin, pathname }) {
+    return origin + pathname.replace(/%([\da-f]{2})/gi, (escape, hex) => {
+      const char = String.fromCharCode(parseInt(hex, 16));
+      return /[\w.~-]/.test(char) ? char : escape.toUpperCase();
+    });
+  }
+
+  // Only called on an eligible snapshot. A referrer can be another signed
+  // version of the file itself, including the address before a redirect.
+  function sourcePage({ referrer, url, finalUrl }) {
+    const limit = 8192;
+    if (typeof referrer !== "string" || referrer.length > limit || /[\s\\\x7f-\x9f]/.test(referrer)
+        || !webAddress(referrer)) return;
+    const encoder = new TextEncoder();
+    if (encoder.encode(referrer).length > limit) return;
+    const parsed = new URL(referrer);
+    const page = parsed.origin + parsed.pathname;
+    if (encoder.encode(page).length > limit) return;
+    const key = endpoint(parsed);
+    if ([url, finalUrl].some(file => file && endpoint(new URL(file)) === key)) return;
+    return page;
+  }
+
+  // Share only an in-flight ping. A later capture may reach a different host version.
+  let sourcePing;
+  async function supportsSourcePages() {
+    try {
+      sourcePing ??= bounded(chrome.runtime.sendNativeMessage("com.rill.downloads", { action: "ping" }))
+        .finally(() => { sourcePing = null; });
+      const reply = await sourcePing;
+      return reply?.ok === true && reply.source_pages === true;
+    } catch {
+      // An old or slow host can still accept the original capture request.
+      return false;
+    }
+  }
+
   function eligible(item, paused) {
     return (
       Number.isSafeInteger(item?.id) &&
@@ -82,6 +120,7 @@ const RillCapture = (() => {
       !item.endTime &&
       !(item.totalBytes > 0 && item.bytesReceived >= item.totalBytes) &&
       item.incognito === false &&
+      !chrome.extension?.inIncognitoContext &&
       !item.byExtensionId &&
       !item.byExtensionName &&
       !(/^https:/i.test(item.url) && /^http:/i.test(item.finalUrl)) &&
@@ -149,14 +188,25 @@ const RillCapture = (() => {
     active.set(id, transfer);
     let held = false;
     try {
-      if (!(await allowed(transfer, false))) return;
+      const initial = await allowed(transfer, false);
+      if (!initial) return;
       if (await oneShot()) return;
       await pause(transfer);
       held = true;
 
-      const item = await allowed(transfer, true);
-      if (!item) return;
+      let snapshot = await allowed(transfer, true);
+      if (!snapshot) return;
+      let page;
+      if (initial.remember && snapshot.remember && sourcePage(snapshot.item)) {
+        // Older hosts reject unknown fields. Recheck consent, pause ownership
+        // and Chrome's latest referrer after waiting for the capability reply.
+        const supported = await supportsSourcePages();
+        snapshot = await allowed(transfer, true);
+        if (!snapshot) return;
+        if (supported && snapshot.remember) page = sourcePage(snapshot.item);
+      }
 
+      const { item } = snapshot;
       const url = item.finalUrl || item.url;
       const name = typeof item.filename === "string" ? item.filename.split(/[\\/]/).pop() : "";
       const size = Number.isSafeInteger(item.totalBytes) && item.totalBytes > 0 ? item.totalBytes : null;
@@ -169,6 +219,7 @@ const RillCapture = (() => {
           action: "capture",
           url,
           ...(url !== item.url ? { original: item.url } : {}),
+          ...(page ? { source_page: page } : {}),
           name,
           size,
         }),
