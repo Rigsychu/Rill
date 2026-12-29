@@ -1,4 +1,4 @@
-"""Generate HLS renditions, split streams and a silent portrait video locally.
+"""Generate HLS renditions, captions, split streams and a local playlist.
 
 Run scripts/fetch_media.py first. No online media or external site is needed.
 """
@@ -44,12 +44,31 @@ def test():
         (folder/"split.m3u8").write_text(
             '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Tone",DEFAULT=YES,URI="audio.m3u8"\n'
             '#EXT-X-STREAM-INF:BANDWIDTH=950000,RESOLUTION=640x360,AUDIO="a",CODECS="avc1.42c01e,mp4a.40.2"\npicture.m3u8\n',"ascii")
+        (folder / "cues.vtt").write_text(
+            "WEBVTT\n\n00:00:00.200 --> 00:00:00.800\nFirst cue\n\n"
+            "00:00:01.100 --> 00:00:01.800\nFinal cue\n\n", "utf-8")
+        (folder / "auto.vtt").write_text(
+            "WEBVTT\nKind: captions\nLanguage: en\n\n"
+            "00:00:00.100 --> 00:00:00.900 align:start position:0%\n\n"
+            "Automatic cue<00:00:00.500><c> sample</c>\n\n"
+            "00:00:00.900 --> 00:00:01.500 align:start position:0%\nSecond row\n\n", "utf-8")
+        (folder / "captioned.m3u8").write_text(
+            '#EXTM3U\n#EXT-X-VERSION:3\n'
+            '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",LANGUAGE="en-US",NAME="English",'
+            'DEFAULT=NO,AUTOSELECT=YES,URI="cues.vtt"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=700000,RESOLUTION=320x180,SUBTITLES="subs",'
+            'CODECS="avc1.42c01e,mp4a.40.2"\n180.m3u8\n', "ascii")
+        # The generic HTML extractor derives its IDs from the filename,
+        # producing eleven-character IDs without contacting a media provider.
+        (folder / "rilltests.html").write_text(
+            "<!doctype html><title>Fixture list</title>"
+            + "".join(f'<video controls src="sample{i}.mp4"></video>' for i in range(3)), "ascii")
         with ThreadingHTTPServer(("127.0.0.1",0),functools.partial(LocalHandler,directory=tmp)) as server:
             threading.Thread(target=server.serve_forever,daemon=True).start()
             try:
-                subprocess.run(["cargo","test","--lib","local_media_fixture","--","--ignored","--nocapture"],
+                subprocess.run(["cargo","test","--offline","--locked","--lib","local_media_fixture","--","--ignored","--nocapture"],
                     cwd=ROOT, check=True, env={**os.environ,
-                    "RILL_FIXTURE_MEDIA_URL":f"http://127.0.0.1:{server.server_port}/variants.m3u8"},timeout=150)
+                    "RILL_FIXTURE_MEDIA_URL":f"http://127.0.0.1:{server.server_port}/variants.m3u8"},timeout=240)
             finally:
                 server.shutdown()
 

@@ -8,10 +8,13 @@ const MAX_HEIGHT: u32 = 16_384;
 
 /// Recognize individual video pages. Availability is checked by the extractor.
 pub fn supported(url: &str) -> bool {
+    let Some(url) = page(url) else { return false };
+    video_page(&url)
+}
+
+fn page(url: &str) -> Option<Url> {
     // URL parsing can repair missing slashes and discard empty credentials.
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
+    let (scheme, rest) = url.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
         || authority.is_empty()
@@ -20,15 +23,12 @@ pub fn supported(url: &str) -> bool {
         || url.contains('\\')
         || url.chars().any(char::is_control)
     {
-        return false;
+        return None;
     }
-    let Ok(url) = Url::parse(url) else {
-        return false;
-    };
-    if url.port().is_some() {
-        return false;
-    }
+    Url::parse(url).ok().filter(|url| url.port().is_none())
+}
 
+fn video_page(url: &Url) -> bool {
     let path = url.path().strip_suffix('/').unwrap_or(url.path());
     let parts: Vec<_> = path.split('/').skip(1).collect();
     match url.host_str().unwrap_or_default() {
@@ -52,12 +52,40 @@ pub fn supported(url: &str) -> bool {
     }
 }
 
-fn youtube_id(id: &str) -> bool {
+pub(crate) fn youtube_id(id: &str) -> bool {
     id.len() == 11
         && !matches!(id, "videoseries" | "live_stream")
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Playlist discovery must be explicit. A watch URL can still be queued as
+/// an individual video. Pass only the validated list ID to the extractor.
+pub fn playlist_url(url: &str) -> Option<String> {
+    let url = page(url)?;
+    let path = url.path().strip_suffix('/').unwrap_or(url.path());
+    let valid = match url.host_str()? {
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" => {
+            matches!(path, "/playlist" | "/watch" | "/embed/videoseries") || video_page(&url)
+        }
+        "youtube-nocookie.com" | "www.youtube-nocookie.com" => {
+            path == "/embed/videoseries" || video_page(&url)
+        }
+        "youtu.be" | "www.youtu.be" => video_page(&url),
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
+    let mut lists = url.query_pairs().filter(|(name, _)| name == "list");
+    let (_, id) = lists.next()?;
+    (lists.next().is_none()
+        && (2..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    .then(|| format!("https://www.youtube.com/playlist?list={id}"))
 }
 
 fn status_page(parts: &[&str]) -> bool {
@@ -134,6 +162,72 @@ pub struct Metadata {
     pub title: String,
     pub heights: Vec<u32>,
     pub duration: Option<f64>,
+    pub subtitles: Vec<Subtitle>,
+}
+
+#[derive(serde::Serialize, Debug, PartialEq, Eq)]
+pub struct Subtitle {
+    pub code: String,
+    pub name: String,
+    pub automatic: bool,
+}
+
+/// yt-dlp accepts patterns and special words in --sub-langs. Only allow a
+/// single, literal language identifier, including regional and source tags.
+pub(crate) fn subtitle_code(code: &str) -> bool {
+    let mut tags = code.split('-');
+    let language = tags.next().unwrap_or_default();
+    code.len() <= 48
+        && (2..=3).contains(&language.len())
+        && language.bytes().all(|c| c.is_ascii_alphabetic())
+        && !language.eq_ignore_ascii_case("all")
+        && tags.all(|tag| {
+            (1..=12).contains(&tag.len()) && tag.bytes().all(|c| c.is_ascii_alphanumeric())
+        })
+}
+
+pub(crate) fn label(text: &str, max: usize) -> String {
+    text.trim()
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(max)
+        .collect()
+}
+
+fn subtitles(video: &Value) -> Vec<Subtitle> {
+    let mut choices = Vec::new();
+    for (kind, automatic) in [("subtitles", false), ("automatic_captions", true)] {
+        let Some(tracks) = video[kind].as_object() else {
+            continue;
+        };
+        for (code, versions) in tracks {
+            if !subtitle_code(code) {
+                continue;
+            }
+            let Some(track) = versions.as_array().and_then(|items| {
+                items.iter().find(|item| {
+                    matches!(item["ext"].as_str(), Some("vtt" | "srt"))
+                        && item["url"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("https://") || s.starts_with("http://"))
+                })
+            }) else {
+                continue;
+            };
+            let name = label(track["name"].as_str().unwrap_or_default(), 100);
+            choices.push(Subtitle {
+                name: if name.is_empty() { code.clone() } else { name },
+                code: code.clone(),
+                automatic,
+            });
+            if choices.len() == 512 {
+                return choices;
+            }
+        }
+    }
+    choices
 }
 
 pub fn metadata(json: &str) -> Result<Metadata> {
@@ -172,9 +266,10 @@ pub fn metadata(json: &str) -> Result<Metadata> {
     heights.sort_unstable_by(|a, b| b.cmp(a));
     heights.dedup();
     Ok(Metadata {
-        title,
+        title: label(&title, 300),
         heights,
         duration,
+        subtitles: subtitles(video),
     })
 }
 
@@ -272,6 +367,78 @@ mod tests {
         ] {
             assert!(!supported(url), "{url}");
         }
+    }
+
+    #[test]
+    fn playlist_discovery_only_uses_the_canonical_youtube_list_id() {
+        for link in [
+            "https://youtube.com/playlist?list=PL_45-x&si=unused",
+            "https://music.youtube.com/playlist?list=PL_45-x",
+            "https://www.youtube.com/watch?v=abCD12_34-x&list=PL_45-x&index=2",
+            "https://m.youtube.com/watch?list=PL_45-x",
+            "https://youtu.be/abCD12_34-x?list=PL_45-x",
+            "https://www.youtube-nocookie.com/embed/videoseries?list=PL_45-x",
+        ] {
+            assert_eq!(
+                playlist_url(link).as_deref(),
+                Some("https://www.youtube.com/playlist?list=PL_45-x")
+            );
+        }
+        for link in [
+            "https://youtube.com/playlist?list=PL123&list=PL456",
+            "https://youtube.com/playlist?list=PL123%26evil",
+            "https://youtube.com/playlist?list=PL123%2F..",
+            "https://youtube.com/playlist?list=",
+            "https://youtube.com/playlist",
+            "https://x.com/user/status/1234?list=PL123",
+            "https://youtube.com/channel/profile?list=PL123",
+            "https://youtube.com.evil.test/playlist?list=PL123",
+            "https://user@youtube.com/playlist?list=PL123",
+            "https://youtube.com:8080/playlist?list=PL123",
+            "https://youtu.be/invalid?list=PL123",
+        ] {
+            assert!(playlist_url(link).is_none(), "{link}");
+        }
+        assert!(
+            playlist_url(&format!(
+                "https://youtube.com/playlist?list={}",
+                "x".repeat(129)
+            ))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn metadata_lists_literal_text_tracks_without_exposing_source_urls() -> Result<()> {
+        let meta = metadata(
+            r#"{
+            "title":"Sample",
+            "subtitles":{
+                "en-US":[{"ext":"json3"},{"ext":"vtt","url":"https://local.test/a?token=secret","name":"English"}],
+                "all":[{"ext":"srt","url":"https://local.test/a"}],
+                "en.*":[{"ext":"srt","url":"https://local.test/a"}],
+                "fr":[{"ext":"json3","url":"https://local.test/other"}],
+                "live_chat":[{"ext":"json","url":"https://local.test/chat"}]
+            },
+            "automatic_captions":{
+                "en-US":[{"ext":"srt","url":"https://local.test/auto"}],
+                "zh-Hans-orig":[{"ext":"vtt","url":"https://local.test/chinese","name":"中文"}]
+            }
+        }"#,
+        )?;
+        assert_eq!(meta.subtitles.len(), 3);
+        assert_eq!(meta.subtitles[0].name, "English");
+        assert!(!meta.subtitles[0].automatic);
+        assert_eq!(meta.subtitles[1].code, "en-US");
+        assert!(meta.subtitles[1].automatic);
+        assert_eq!(meta.subtitles[2].code, "zh-Hans-orig");
+        assert!(!serde_json::to_string(&meta)?.contains("local.test"));
+        for code in [
+            "", "a", "-en", "en,es", "all", "ALL", "he/iw", "pt_", "en--US", "../en", "en.*",
+        ] {
+            assert!(!subtitle_code(code), "{code}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -54,10 +54,19 @@ def verify():
                 expected = {p.name: p for p in (ROOT / "extension").iterdir() if p.name != "README.md"}
                 expected["LICENSE"] = ROOT / "LICENSE"
                 assert set(archive.namelist()) == set(expected)
-                manifest = json.loads(expected.pop("manifest.json").read_text("utf-8"))
-                del manifest["key"]
-                assert json.loads(archive.read("manifest.json")) == manifest
-                assert all(archive.read(key) == file.read_bytes() for key, file in expected.items())
+                manifest = json.loads(archive.read("manifest.json"))
+                bundled = json.loads(expected["manifest.json"].read_text("utf-8"))
+                assert "key" not in manifest and manifest["version"] == bundled["version"]
+                assert manifest["optional_host_permissions"] == [
+                    site for site in bundled["optional_host_permissions"] if "youtube" not in site]
+                assert manifest["permissions"] == bundled["permissions"]
+                import sys
+                sys.path.insert(0, str(ROOT / "scripts"))
+                from package import store_resources, extension_files
+                for key, data in store_resources(extension_files()).items():
+                    assert archive.read(key) == (data if isinstance(data, bytes) else data.read_bytes()), key
+                assert b"YouTube" not in archive.read("popup.html")
+                assert b"youtubePlayer" not in archive.read("page-media.js")
                 print("Web Store draft OK, root manifest and runtime files only",flush=True)
                 continue
             if name == "Rill-Source.zip":
@@ -81,11 +90,22 @@ def verify():
             for file in source.iterdir():
                 assert (root / "extension" / file.name).read_bytes() == file.read_bytes()
             assert (root / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
-            assert json.loads((root / "extension/manifest.json").read_text("utf-8"))["version"] == "0.4.2"
+            assert json.loads((root / "extension/manifest.json").read_text("utf-8"))["version"] == "0.5.0"
             assert request(exe,state,{"action":"ping"},"a"*32)["ok"] is False
-            assert request(exe,state,{"action":"ping"}) == {"ok":True,"media":full,"version":"0.4.2","queue":True}
+            assert request(exe,state,{"action":"ping"}) == {"ok":True,"media":full,"version":"0.5.0","queue":True,"controls":True}
             if store := (ROOT / "assets/store-extension-id.txt").read_text("ascii").strip():
                 assert request(exe,state,{"action":"ping"},store)["ok"]
+                blocked = "https://www.youtube.com/watch?v=abcdefghijk"
+                for message in (
+                    {"action": "add", "url": blocked},
+                    {"action": "inspect", "url": blocked},
+                    {"action": "media", "url": blocked, "quality": "best"},
+                    {"action": "asset", "url": "https://media.googlevideo.com/video.mp4", "kind": "video"},
+                    {"action": "capture", "url": "https://example.org/movie.mp4", "original": blocked},
+                ):
+                    reply = request(exe, state, message, store)
+                    assert reply.get("ok") is False and reply.get("keep") is True, reply
+                    assert "Chrome Web Store edition" in reply["error"], reply
             assert not request(exe,state,{"action":"media","url":"file:///invalid","quality":"best"})["ok"]
             if full:
                 for item in (root/"media-notices/SHA256SUMS.txt").read_text().splitlines():

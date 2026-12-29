@@ -19,12 +19,66 @@ async fn main() -> Result<()> {
     let service = Service::start(dir)?;
     for line in std::io::stdin().lock().lines() {
         let input = line?;
-        let cmd = serde_json::from_str::<Command>(&input);
-        let shutdown = matches!(cmd, Ok(Command::Shutdown));
-        let result: Result<Value> = match cmd {
-            Ok(c) => service.call(c).await,
-            Err(e) => Err(e.into()),
-        };
+        let request = serde_json::from_str::<Value>(&input).unwrap_or_default();
+        let mut shutdown = false;
+        let result: Result<Value> = async {
+            match request["cmd"].as_str() {
+                // Like the desktop picker, these keep the original metadata in
+                // this process until the queue consumes a confirmation ticket.
+                Some("browser_capture") => {
+                    let urls =
+                        rill::links::normalize(request["url"].as_str().context("Missing URL")?)?;
+                    let input = rill::model::Add {
+                        urls,
+                        capture: Some(rill::model::Capture {
+                            size: request["size"].as_u64(),
+                        }),
+                        ..Default::default()
+                    };
+                    service
+                        .call(Command::Add {
+                            input: Box::new(input),
+                            ticket: Some(serde_json::from_value(request["ticket"].clone())?),
+                        })
+                        .await
+                }
+                Some("browser_receipt") => {
+                    service
+                        .call(Command::Receipt {
+                            id: serde_json::from_value(request["ticket"].clone())?,
+                        })
+                        .await
+                }
+                Some("preview_torrent") => {
+                    let path = request["path"].as_str().context("Missing torrent path")?;
+                    rill::torrent::preview(std::path::Path::new(path))
+                }
+                Some("preview_magnet") => {
+                    let url = request["url"].as_str().context("Missing magnet link")?;
+                    rill::torrent::preview_magnet(url).await
+                }
+                Some("renew_link") => {
+                    service
+                        .renew_link(
+                            serde_json::from_value(request["id"].clone())?,
+                            request["url"]
+                                .as_str()
+                                .context("Missing replacement link")?,
+                        )
+                        .await
+                }
+                Some("inspect_zip") => {
+                    let url = request["url"].as_str().context("Missing ZIP link")?;
+                    Ok(serde_json::to_value(service.inspect_zip(url).await?)?)
+                }
+                _ => {
+                    let cmd = serde_json::from_str::<Command>(&input)?;
+                    shutdown = matches!(cmd, Command::Shutdown);
+                    service.call(cmd).await
+                }
+            }
+        }
+        .await;
         let reply = match result {
             Ok(value) => json!({"ok":true,"value":value}),
             Err(e) => json!({"ok":false,"error":format!("{e:#}")}),

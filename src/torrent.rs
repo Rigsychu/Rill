@@ -1,9 +1,12 @@
 //! User-confirmed BitTorrent jobs share the ordinary Rill queue. The native
 //! picker retains the source bytes until confirmation. The WebView receives
-//! only a short-lived ticket and a summary, never a local file-read primitive.
+//! only a short-lived ticket and validated relative names, never a local file-read
+//! primitive. File selections refer to that ticket's non-padding entries.
 mod metadata;
 mod runner;
+mod selection;
 pub(crate) use runner::{Control, download};
+pub use runner::{cancel_magnet_preview, preview_magnet};
 
 use crate::{destination, links, model::Job, privacy, storage, work};
 use anyhow::{Context, Result, ensure};
@@ -23,12 +26,18 @@ const MAX_META: u64 = 8 * 1024 * 1024;
 const TICKET_AGE: Duration = Duration::from_secs(30 * 60);
 const TICKET_LIMIT: usize = 8;
 const SOURCE: &str = "source.torrent.dpapi";
+const DATA: &str = "torrent-data";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Info {
     pub hash: String,
+    /// Published files, including any selected zero-byte members.
     pub files: usize,
+    pub available: usize,
+    /// Indices in the non-padding preview, omitted for the full torrent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<Vec<usize>>,
     pub multi: bool,
     pub private: bool,
     pub uploaded: u64,
@@ -48,6 +57,7 @@ struct Input {
     ticket: Uuid,
     created: Instant,
     data: Arc<Vec<u8>>,
+    sizes: Vec<u64>,
     draft: Draft,
 }
 
@@ -116,18 +126,41 @@ pub fn preview(path: &Path) -> Result<Value> {
     validate_path(path)?;
     let data = read_limited(path, MAX_META)?;
     let meta = metadata::parse(&data)?;
+    Ok(remember(data, meta, None))
+}
+
+fn remember(data: Vec<u8>, meta: metadata::Manifest, magnet: Option<String>) -> Value {
     let ticket = Uuid::new_v4();
-    let size = meta.files.iter().map(|(_, size)| *size).sum::<u64>();
-    let result = json!({"name":meta.name, "size":size, "files":meta.files.len(), "ticket":ticket});
+    let sizes: Vec<_> = meta.files.iter().map(|f| f.size).collect();
+    let size = sizes.iter().sum::<u64>();
+    let entries = meta
+        .files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            json!({
+                "index": index,
+                "path": file.path.to_string_lossy().replace('\\', "/"),
+                "size": file.size
+            })
+        })
+        .collect();
+    let from_file = magnet.is_none();
+    let mut result = json!({
+        "name": meta.name, "size": size, "files": meta.files.len(), "ticket": ticket,
+        "private": meta.private, "magnet": !from_file
+    });
+    result["entries"] = Value::Array(entries);
     let draft = Draft {
-        url: format!("magnet:?xt=urn:btih:{}", meta.hash),
+        url: magnet.unwrap_or_else(|| format!("magnet:?xt=urn:btih:{}", meta.hash)),
         name: meta.name,
         size: Some(size),
         info: Info {
             hash: meta.hash,
             multi: meta.multi,
             files: meta.files.len(),
-            from_file: true,
+            available: meta.files.len(),
+            from_file,
             private: meta.private,
             ..Info::default()
         },
@@ -140,21 +173,48 @@ pub fn preview(path: &Path) -> Result<Value> {
         ticket,
         created: Instant::now(),
         data: Arc::new(data),
+        sizes,
         draft,
     });
-    Ok(result)
+    result
 }
 
-pub(crate) fn draft(raw: &str, ticket: Option<Uuid>) -> Result<Option<Draft>> {
+pub(crate) fn draft(
+    raw: &str,
+    ticket: Option<Uuid>,
+    selected: Option<Vec<usize>>,
+) -> Result<Option<Draft>> {
     let input = raw.trim();
     if let Some(ticket) = ticket {
-        ensure!(input.is_empty(), "Choose either a torrent file or a link");
-        return inputs()
+        ensure!(
+            input.is_empty(),
+            "Choose either a torrent preview or a link"
+        );
+        let queue = inputs();
+        let item = queue
             .iter()
             .find(|item| item.ticket == ticket)
-            .map(|item| Some(item.draft.clone()))
-            .context("Choose the torrent file again");
+            .context("This torrent preview expired. Preview the files again.")?;
+        let mut draft = item.draft.clone();
+        if let Some(mut indices) = selected {
+            ensure!(
+                indices.len() <= item.sizes.len(),
+                "Too many torrent files selected"
+            );
+            indices.sort_unstable();
+            selection::validate(&indices, item.sizes.len())?;
+            if indices.len() < item.sizes.len() {
+                draft.size = Some(indices.iter().map(|&index| item.sizes[index]).sum());
+                draft.info.files = indices.len();
+                draft.info.selected = Some(indices);
+            }
+        }
+        return Ok(Some(draft));
     }
+    ensure!(
+        selected.is_none(),
+        "Preview the torrent before choosing files"
+    );
     if !is_magnet(input) {
         return Ok(None);
     }
@@ -175,7 +235,7 @@ pub(crate) fn stage_input(job: &Job, ticket: Uuid) -> Result<()> {
         .iter()
         .find(|item| item.ticket == ticket)
         .map(|item| item.data.clone())
-        .context("Choose the torrent file again")?;
+        .context("This torrent preview expired. Preview the files again.")?;
     work::prepare(job)?;
     write_source(job, &data)
 }

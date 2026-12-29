@@ -2,6 +2,12 @@
 
 This optional Windows companion sends links and media to Rill. **Take over downloads** is on by default. Right-click the Rill toolbar icon and check **Keep next download in Chrome** to skip just one eligible file. Switch off **Take over downloads** in the toolbar popup to keep normal downloads in the browser and use Rill only when you choose.
 
+## Choose an edition
+
+The extension in the Windows installer and Core ZIP is the **bundled edition**. The setup instructions below use that copy. The **Chrome Web Store edition** excludes YouTube downloads, including handoffs from supported YouTube domains. Both editions support direct downloads, the toolbar queue, X and Twitter controls and optional site access. The desktop app needs the optional media tools for video quality selection, GIFs and audio.
+
+Keep one edition enabled at a time. If the Store listing is unavailable, use **Set up Chrome** for the bundled copy. See the [privacy notice](https://github.com/Rigsychu/Rill/blob/main/docs/PRIVACY.md) for what the extension shares with Rill.
+
 ## Set up
 
 1. Keep Rill in its permanent folder. In Rill’s **Browser extension** panel, choose **Set up Chrome** (also for Helium) or **Set up Edge instead**. Rill enables the native messaging bridge for your Windows account if needed, copies `chrome://extensions` or `edge://extensions`, and selects the `extension` folder in File Explorer.
@@ -13,6 +19,14 @@ After a local update, open the toolbar popup and choose **Apply update**. If tha
 ## Match the desktop theme
 
 In Rill, open **Settings → Appearance**, choose a preset or customize the palette and save. Switch back to the browser or open the popup. The toolbar icon, popup, progress bar and page buttons use the saved colors. The extension checks with the local bridge on startup, installation, browser focus and when you open the popup. A theme check sends no page address. It caches only the resulting colors and light/dark mode for this feature.
+
+## Manage downloads from the toolbar
+
+Open the popup to see combined progress and speed while Rill is downloading. In a regular window, choose **Downloads** to see up to 24 unfinished files from the running desktop app. Active transfers come first. Choose **Pause** on an active or queued file, **Resume** on a paused file or **Retry** on a failed file. A broken progress line means the total size is unknown.
+
+Use **Refresh** to check again or **Back** to return to your link. The ↗ shortcut opens the full desktop queue, including scheduled and completed files. If Rill is closed, use that shortcut to start it. Reading the list does not start Rill.
+
+The default queue summary contains only an active count, speed and combined progress. The detailed view asks the local app for file names, random IDs, status, byte counts and speeds. It clears the list when you go back or hide the popup. It sends no queue details to websites, page buttons or browser storage. See [how Rill handles your data](https://github.com/Rigsychu/Rill/blob/main/docs/PRIVACY.md).
 
 ## Send a link
 
@@ -54,3 +68,4 @@ URLs can contain private query parameters. Rill receives no browser cookies or a
 5. With **Download buttons** on and default site access, refresh YouTube or X. Verify **Download** queues one job and the chevron opens **Download options**.
 6. With **All websites** enabled, refresh another site. Download a public image or video. Verify the file URL reaches the queue and the clipboard stays unchanged. Restore your preferred site access.
 7. Right-click a v1 magnet link and choose **Download link with Rill**. Check that Rill asks for confirmation, then cancel. With native integration off, repeat the command and verify the message shows no magnet address, tracker details or **Open Rill** button.
+8. With two unfinished files, open **Downloads** in the toolbar. Pause one and check its status in Rill. Resume it and verify the second file stays untouched. Choose **Back** and check that reopening the popup shows only the combined summary. Use ↗ to open the desktop queue.

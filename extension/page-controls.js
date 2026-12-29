@@ -6,7 +6,8 @@ const pageManifest = chrome.runtime.getManifest();
 const pageOrigins = pageManifest.optional_host_permissions;
 const pageScopes = {
   sites: pageOrigins.filter((origin) =>
-    /^https:\/\/(?:(?:www\.|m\.)?youtube\.com|(?:www\.)?(?:x|twitter)\.com)\/\*$/.test(origin)),
+    /^https:\/\/(?:www\.)?(?:x|twitter)\.com\/\*$/.test(origin) ||
+    (typeof RILL_STORE_BUILD === "undefined" && /^https:\/\/(?:www\.|m\.)?youtube\.com\/\*$/.test(origin))),
   all: ["https://*/*", "http://*/*"],
 };
 const pagePopup = chrome.runtime.getURL("popup.html");
@@ -37,6 +38,10 @@ async function removePageAccess() {
 function pageScript(id, file, matches) {
   return {
     id, matches, js: ["appearance.js", file], persistAcrossSessions: true,
+    ...(typeof RILL_STORE_BUILD !== "undefined" && matches.includes("https://*/*") ? {
+      excludeMatches: ["youtube.com", "youtube-nocookie.com", "youtu.be", "googlevideo.com", "ytimg.com", "youtubeeducation.com"]
+        .map(host => "*://*." + host + "/*"),
+    } : {}),
     runAt: "document_idle", allFrames: false, world: "ISOLATED",
   };
 }
@@ -45,7 +50,9 @@ function samePageScript(old, expected) {
   return old.id === expected.id && old.js?.length === expected.js.length &&
     expected.js.every((script, i) => old.js[i] === script) &&
     old.matches?.length === expected.matches.length && expected.matches.every((m) => old.matches.includes(m)) &&
-    !old.allFrames && !old.matchOriginAsFallback && !old.css?.length && !old.excludeMatches?.length &&
+    !old.allFrames && !old.matchOriginAsFallback && !old.css?.length &&
+    (old.excludeMatches?.length ?? 0) === (expected.excludeMatches?.length ?? 0) &&
+    (expected.excludeMatches ?? []).every(pattern => old.excludeMatches.includes(pattern)) &&
     old.persistAcrossSessions !== false && (old.runAt ?? "document_idle") === expected.runAt &&
     (old.world ?? "ISOLATED") === expected.world;
 }
@@ -196,7 +203,7 @@ function checkedPageRequest(input, origin) {
   if (!["inspect", "media"].includes(input.action) || !pageScopes.sites.includes(origin + "/*") ||
       !link.site || link.parsed.protocol !== "https:") return;
   // X timelines have many posts. YouTube buttons refer to this tab's site.
-  if (origin.endsWith("youtube.com")) {
+  if (typeof RILL_STORE_BUILD === "undefined" && origin.endsWith("youtube.com")) {
     if (link.site !== "YouTube" || link.parsed.origin !== origin) return;
   } else if (link.site !== "X") return;
   const message = { action: input.action, url: link.url };

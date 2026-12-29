@@ -1,63 +1,54 @@
 # Rill for the Chrome Web Store
 
-This kit prepares an upload draft. It does not publish an item, pay a fee, register a developer or host a website. Use a developer account controlled by the intended publisher.
+This kit is for **Rill 0.5.0** and the existing [developer dashboard](https://chrome.google.com/webstore/devconsole/) draft **hkmdkkbndcjdfagcnmechfimenicgmcj**. The Windows bridge is already paired with this ID in `assets/store-extension-id.txt`. Keep this item for updates.
 
-## Share a test copy today
+## Update the paired draft
 
-Give a Windows x64 tester the verified web installer from the same build, named **Rill-Setup.exe** on GitHub. It includes Core and the extension. Select the optional media tools during setup for public YouTube and X videos. The tester can use the desktop app on its own. For the local extension, open **Browser extension → Set up Chrome** in Rill, paste the copied address in the browser, enable Developer mode and drag the selected folder onto the page. Pin Rill and check for **Connected**. Never send a folder from your browser profile. The installer is unsigned, and existing installations are left alone.
-
-## Prepare a listing
-
-The **Store-Kit** folder includes the 128 × 128 icon and two [1280 × 800 screenshots](https://developer.chrome.com/docs/webstore/images). The screenshots show the actual controls over an illustrative offline gallery. The toolbar view places the captured popup over the example page. Upload these images separately in the listing editor. Only **Rill-Chrome-Web-Store.zip** belongs in the extension upload field.
-
-1. Sign in to the [developer dashboard](https://chrome.google.com/webstore/devconsole/) and [register](https://developer.chrome.com/docs/webstore/register) if necessary. Review registration terms and fees yourself. Confirm who will maintain the account, provide support and sign Windows releases.
-2. Choose **New item** and upload **Rill-Chrome-Web-Store.zip** from the release folder. Its manifest is at the root. It contains just the extension. Save a draft. Keep using that same item for updates.
-3. Copy the draft’s 32-letter item ID. In **Package → View public key**, save the displayed public key as a local text file. Do not provide a private key. Google documents this under [manifest key](https://developer.chrome.com/docs/extensions/reference/manifest/key).
-4. Pair the draft and rebuild the desktop package in the source checkout. Run the commands below with the real item ID and public key file. The script verifies the ID against the public key, leaves the local extension identity intact and refuses a different existing pairing.
-5. Have a tester use the matching desktop build and enable browser integration. Before release, test a packaged copy with the assigned identity. For a local test use an isolated directory and the Store public key as its manifest key as described in Chrome’s documentation. Keep the working development extension unchanged. Do not keep both extensions enabled for the same downloads. Check an ordinary file, the one-file exception, consent for page controls, reconnect behavior and queue status.
-6. Publish a current, accurate privacy page over HTTPS under your control. A standalone draft is included as **privacy.html**. Add real support contact details, link to the signed Windows download and list system requirements. Check every statement against the final build, including data flows to the desktop app and third-party services.
-7. Review [Web Store distribution](https://developer.chrome.com/docs/webstore/publish), [privacy](https://developer.chrome.com/docs/webstore/program-policies/privacy) and [prohibited uses](https://developer.chrome.com/docs/webstore/program-policies/malicious-and-prohibited). Do not promote unauthorized media downloads. The submitted extension must accurately describe every feature it provides, including any media actions. Resolve any review concerns before distribution. Store acceptance is not assured. Review the third-party licenses and corresponding source requirements before distributing the bundled helpers.
-8. Choose **Unlisted** if sharing by link is sufficient. Submit for Google’s review only after approval from the publisher. When the listing is available, share the Windows release and the official listing URL. Users can then enable the bridge in Rill and use **Add to Chrome** on that listing. Chrome controls approval and updates.
-
-```powershell
-python -B scripts/pair_store.py YOUR_ITEM_ID path\to\public-key.txt
-.\scripts\release.ps1
-python -B scripts/package.py
-python -B scripts/setup.py --web
-python -B tests/package_smoke.py
-```
+1. Sign in as the publisher. Open the existing Rill item and confirm its ID. In **Package → Upload new package**, select only `Rill-Chrome-Web-Store.zip`. Its Manifest V3 file is at the ZIP root. Check the version already uploaded first. If the intended package is already there, continue editing the draft. A replacement requires a higher version. Follow [Chrome’s update instructions](https://developer.chrome.com/docs/webstore/update). Creating a second item would break the pairing.
+2. In the listing editor, add `Store-Kit/icon-128.png` and verify the two 1280 × 800 examples, `01-Download-button.png` and `02-Toolbar.png`, against the actual Store UI. The gallery is illustrative and the toolbar image combines a captured popup with an example page. Replace any image that shows bundled-only features, an older label or private data. Upload the approved images separately following [Chrome’s image requirements](https://developer.chrome.com/docs/webstore/images).
+3. Set the privacy policy URL to [https://github.com/Rigsychu/Rill/blob/main/docs/PRIVACY.md](https://github.com/Rigsychu/Rill/blob/main/docs/PRIVACY.md). Check the current wording, [support page](https://github.com/Rigsychu/Rill/issues), [source](https://github.com/Rigsychu/Rill) and [Windows release](https://github.com/Rigsychu/Rill/releases) while signed out. Keep `privacy.html` synchronized with the public page. Include direct links to the matching Windows installer, checksums and source in the reviewer notes.
+4. Complete the privacy and distribution forms. Verify the package under the paired identity with only one Rill extension enabled. Choose **Unlisted** for link-only distribution if appropriate. Before submission, check the final package and disclosures against the actual build. [Chrome’s review guidance](https://developer.chrome.com/docs/webstore/troubleshooting/) identifies facilitating YouTube downloads as a common rejection. Disclose the companion software and both editions. Google decides whether to accept the item.
 
 ## Listing draft
 
 **Rill**
 
-Send downloads to Rill for Windows, choose which files stay in Chrome and check progress from your toolbar.
+Send files, images and X posts to Rill for Windows. Check progress, pause, resume or retry from your toolbar.
 
-**Description**
+Rill connects Chrome to the Rill desktop download manager. You need the matching Windows x64 app with browser integration enabled. Install it from [Rill releases](https://github.com/Rigsychu/Rill/releases).
 
-Rill connects Chrome to the Rill download manager on your Windows x64 PC. Install the matching Rill desktop app and enable browser integration before using this extension.
+- Paste a direct HTTP or HTTPS link or right-click a link, image, video or audio file. Review magnet links in Rill before starting.
+- **Take over downloads** starts on. Chrome pauses eligible transfers and sends the original and final URLs, file name and known size to the Windows app. After confirmation Chrome cancels its copy. If confirmation fails, Rill tries to resume it in Chrome. Turn this off, set a minimum size or keep the next download in Chrome.
+- See overall progress and speed. Open **Downloads** to view up to 24 eligible unfinished desktop jobs, including file names, and pause, resume or retry individual downloads.
+- Optionally allow page buttons for **X and Twitter** or use **All websites** for direct public images and videos on eligible pages. Supported public X posts require the desktop media tools for quality choices, audio or GIF output.
 
-- Send a link or a file from the right-click menu. Review magnet links on the desktop before starting.
-- Hand off eligible downloads automatically, choose a minimum file size or keep the next download in Chrome. Automatic handoff starts on and can be switched off.
-- See combined progress and speed in the toolbar. Open your queue to pause, resume or change priority.
-- Optionally enable page buttons for supported public videos and images. In the full Windows edition, choose an available resolution, audio or GIF on supported public YouTube and X posts. Only save content you have permission to download. Protected media and sign-in-only items are unsupported.
+Use only material you have permission to save. This Store extension excludes YouTube handoffs and buttons. Rill does not import browser cookies or support protected or sign-in-only media. See [how Rill handles your data](https://github.com/Rigsychu/Rill/blob/main/docs/PRIVACY.md).
 
-Chrome may show a cancelled browser download after Rill confirms that the file is in its queue. Rill does not import your browser cookies. Download speed depends on the host, network and disk.
+## Privacy practices
 
-## Privacy and reviewer notes
+**Single purpose** — Send downloads to Rill for Windows and manage them from Chrome.
 
-**Single purpose**
-
-Let the user hand downloads to the local Rill desktop queue and track the result.
-
-| Permission | Purpose |
+| Permission | Why Rill uses it |
 | --- | --- |
-| nativeMessaging | Send selected jobs to the installed local Windows host. Request connection status, the saved theme, receipts and aggregate progress. |
-| downloads | Detect eligible downloads, pause during handoff, cancel the browser copy on confirmation or request resume on failure. |
-| storage | Keep local preferences, cached appearance colors and short-lived session state, including the one-download exception. |
-| scripting | Register and remove the optional local page controls on sites the user approves. |
-| contextMenus | Offer individual link and media actions and the one-download exception. |
-| activeTab | Identify a supported media link and its title when the user opens the toolbar popup. |
-| Optional site access | YouTube and X/Twitter scopes identify the chosen media. Optional HTTP and HTTPS access extends the same controls to direct public images and videos on other sites. |
+| `nativeMessaging` | Send selected links and eligible downloads to the local Windows host, check receipts, connection, theme and progress, request queue details and actions or open Rill. |
+| `downloads` | Check new downloads for eligibility, pause for handoff, cancel Chrome’s copy on confirmation and request resume on failure. |
+| `storage` | Save preferences and theme locally. Keep the one-file exception and pending permission choices in session storage. |
+| `scripting` | Register and remove packaged page controls on approved sites. |
+| `contextMenus` | Offer right-click actions on links and media and the one-file exception on the toolbar icon. |
+| `activeTab` | Read the current address and title when the user opens the popup to identify supported media. |
+| Optional site access | The named HTTPS scopes cover `x.com` and `twitter.com` with and without `www`. Optional `http://*/*` and `https://*/*` support direct image and video controls on other eligible sites. |
 
-All browser code is packaged locally. The separate Windows app runs the bundled download and media tools. For review, supply working Windows installation instructions, test media you have permission to share and the matching paired desktop release. Disclose access to URLs, website content, download information and user-initiated native processing accurately in the dashboard. Check the exact data categories shown there. Do not claim that addresses never leave the browser.
+Review [Chrome’s privacy fields](https://developer.chrome.com/docs/webstore/cws-dashboard-privacy) and [user data FAQ](https://developer.chrome.com/docs/webstore/program-policies/user-data-faq) against the exact package. Account for **Web history** (URLs and titles), **Website content** (selected links, media and file names) and **User activity** (page interactions, download states and queue commands). Describe local processing, automatic handoff, data sent to the Windows host and subsequent requests to sites or peers. Review any other applicable categories and certifications with the publisher. Addresses may contain private query values. Local processing alone does not justify a blanket claim of no data use.
+
+## Notes for reviewers
+
+The Store ZIP contains packaged browser code and no remote scripts. The `Rill-Source.zip` archive contains the [source](https://github.com/Rigsychu/Rill) for both editions. In the source, `scripts/package.py` calls `scripts/build-store.cjs` to produce the static Store edition from `extension/`. It removes the unpacked manifest key, named YouTube permissions and YouTube provider code. Explicit domain exclusions remain. There is no runtime edition switch.
+
+The separate Windows app and its bundled unpacked extension (`joglebllcdmmpbppaflklabiapnckobb`) support public YouTube and X media with optional tools. The bundled site label is **YouTube and X**. Both extension IDs are allowed by the same local `com.rill.downloads` host. The host checks the calling extension ID. It rejects YouTube handoffs from the Store edition and excludes those jobs from its detailed list and controls. Overall progress can include work added directly to the desktop app. Review the Store item using its assigned identity. Loading the bundled extension tests a different product variant.
+
+1. On Windows x64 with WebView2, verify the matching `Rill-Setup.exe` checksum and install it on a fresh profile. The installer is unsigned. Core supports the ordinary file and queue tests without a Rill account. Selecting **Add YouTube and X media tools (optional)** downloads upstream tools and verifies them for desktop media processing.
+2. In Rill, turn on **Browser extension → Enable browser integration**. Open the paired Store extension in a regular Chrome window and check for **Connected**. The public listing may be unavailable during review.
+3. Paste a direct HTTPS link to a test file you control. Choose **Open in Rill**, then **Start → Add paused** in the desktop dialog. In the popup choose **Downloads → Resume** and try **Pause** on a large transfer. Use ↗ to inspect the desktop queue.
+4. Start a fresh browser download of a large public test file. Check the confirmed handoff, then right-click the toolbar icon and select **Keep next download in Chrome** for a second file. Turn off **Take over downloads** to leave subsequent downloads in Chrome.
+5. Try **Download buttons** with **X and Twitter** on a public post you have permission to use. With the optional tools, try **Check qualities**. Grant **All websites** to test a direct image on a permitted page. Turn the buttons off and check that access is removed. YouTube handoffs and buttons remain excluded in both scopes.
+6. Right-click a test magnet link and choose **Download link with Rill**. Cancel the desktop dialog before choosing files or starting if you want to avoid contacting the swarm.

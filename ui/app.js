@@ -26,6 +26,8 @@
     j.status === "completed" && !j.torrent?.multi && /\.(mp4|m4v|webm|m4a|mp3|wav|ogg|opus)$/i.test(j.name);
   // A finished download that is itself a .torrent file can be handed back to Rill.
   const torrentFile = (j) => j.status === "completed" && !j.torrent && /\.torrent$/i.test(j.name);
+  const canRenew = (j) => !j.torrent && !j.quality && !j.zip && j.done > 0
+    && j.total > j.done && ["paused", "failed"].includes(j.status);
   const hasMagnet = (raw) => /^\s*magnet:/im.test(raw);
   const source = (j) => (j.torrent || hasMagnet(j.url) ? "BitTorrent" : fmt.host(j.url));
   const plural = (n, name) => n + " " + name + (n === 1 ? "" : "s");
@@ -112,6 +114,7 @@
     if (!window.ipc) throw new Error("Rill lost its desktop connection. Reopen the app and try again.");
     window.ipc.postMessage(body);
   };
+  const mini = RillMini({ send, run, act, closeMenu, selected, one, jobs: () => data.jobs, labels: t });
   function rpc(cmd, args = {}) {
     return new Promise((resolve, reject) => {
       const id = ++seq;
@@ -174,6 +177,7 @@
         Object.assign(old, v);
       }
       data.free = state.free;
+      if (mini.update()) return;
       if (rerender) render();
       else {
         for (const v of state.updates) if (rows.has(v.id)) updateRow(rows.get(v.id), v);
@@ -186,6 +190,7 @@
     data = state;
     byId = new Map(data.jobs.map((j) => [j.id, j]));
     applyTheme();
+    if (mini.update()) return;
     render();
     refreshDialog?.();
   }
@@ -236,6 +241,11 @@
       else call.resolve(value);
     },
     state: receive,
+    mini(on) {
+      const wasMini = mini.active;
+      mini.set(on);
+      if (wasMini && !on) render();
+    },
     badges(next) {
       badges = next;
       for (const [id, row] of rows) updateBadge(row, one(id));
@@ -252,12 +262,13 @@
       run(refresh);
     },
     prefill(raw) {
-      // Rill may deliver several waiting links at once. Each magnet needs its own form.
+      // Magnets and playlists each need a separate file or video picker.
       const lines = raw.split(/\r?\n/);
-      const magnets = lines.filter(hasMagnet);
-      const rest = lines.filter((line) => !hasMagnet(line));
+      const special = (line) => hasMagnet(line) || RillPicker.isPlaylist(line);
+      const singles = lines.filter(special);
+      const rest = lines.filter((line) => !special(line));
       const plain = rest.some((line) => line.trim() && !line.trim().startsWith("#"));
-      incoming(...(plain || !magnets.length ? [rest.join("\n")] : []), ...magnets);
+      incoming(...(plain || !singles.length ? [rest.join("\n")] : []), ...singles);
     },
     torrent(file) {
       if (file) incoming(file);
@@ -281,7 +292,7 @@
   }
   function nextPending() {
     if (dialog.open || !pending.length) return;
-    const separate = (item) => typeof item !== "string" || hasMagnet(item);
+    const separate = (item) => typeof item !== "string" || hasMagnet(item) || RillPicker.isPlaylist(item);
     let item = pending.shift();
     if (!separate(item)) {
       item = [item, ...pending.filter((v) => !separate(v))].join("\n");
@@ -836,6 +847,11 @@
   function options() {
     const links = linksOf(shown);
     showMenu($("options"), [
+      ["restore", "Mini mode", mini.enter, false, "Ctrl M"],
+      ["meter", "Download statistics", () => {
+        refreshDialog = RillStats.open({ jobs: () => data.jobs, dialog, modalBox, doneButton, categories, views });
+      }],
+      null,
       ["magnet", "Open torrent file", openTorrent],
       ...(data.jobs.length ? [["import", "Import links from text file", loadList, false, "Ctrl O"]] : []),
       ...(links.length
@@ -920,7 +936,8 @@
         group ? "Copy links" : j.torrent ? "Copy magnet link" : "Copy link",
         () => copy(links.join("\n")),
       ]);
-    if (!group && (!j.torrent || (done && links.length))) items.push(["refresh", done ? "Download again" : "Add a copy", () => add(j.url, j.quality)]);
+    if (!group && canRenew(j)) items.push(["link", "Refresh download link", () => renewLink(j)]);
+    if (!group && (!j.torrent || (done && links.length))) items.push(["refresh", done ? "Download again" : "Add a copy", () => add(j.url, j.quality, j)]);
     if (group || !done) {
       const set = new Set(ids);
       const up = data.jobs.some((v, i, a) => set.has(v.id) && i > 0 && !set.has(a[i - 1].id));
@@ -984,6 +1001,7 @@
     if (actionBusy) return;
     stopPlayback();
     endPreview();
+    addForm?.dispose?.();
     refreshDialog = addForm = null;
     modal = "";
     dialog.close();
@@ -993,10 +1011,12 @@
     if (pending.length) queueMicrotask(nextPending);
   }
   function modalBox(type, title, icon, body, buttons, wide = false) {
+    mini.exit();
     closeMenu();
     stopPlayback();
     endPreview();
     if (!dialog.open) beforeDialog = document.activeElement;
+    addForm?.dispose?.();
     refreshDialog = addForm = null;
     modal = type;
     dialog.dataset.modal = type;
@@ -1046,6 +1066,40 @@
       buttons(accept, icon, danger ? "danger" : "primary"),
     );
     click("accept", () => submit(fn));
+  }
+  function renewLink(job) {
+    modalBox(
+      "renew", "Refresh download link", "link",
+      `<p>Keep the ${esc(fmt.bytes(job.done))} already downloaded for <bdi>${esc(job.name)}</bdi>.</p>
+       <label class="lbl" for="fresh-url">Fresh link to the same file</label>
+       <input id="fresh-url" type="url" spellcheck="false" autocomplete="off" placeholder="https://…" autofocus>
+       <p class="hint">Rill checks the file address, version, size and samples of your saved bytes before resuming. If the check fails, your partial download stays in place.</p>`,
+      buttons("Check and resume", "play"),
+    );
+    const field = $("fresh-url");
+    field.onkeydown = (event) => {
+      if (event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        $("accept").click();
+      }
+    };
+    click("accept", () => submit(async () => {
+      const url = field.value.trim();
+      if (!/^https?:\/\//i.test(url)) {
+        field.focus();
+        throw new Error("Enter an HTTP or HTTPS link to the same file.");
+      }
+      field.readOnly = true;
+      text($("accept"), "Checking…");
+      try {
+        await rpc("renew_link", { job: job.id, url });
+        await refresh();
+        toast("Link checked. Download queued to resume.");
+      } finally {
+        field.readOnly = false;
+        text($("accept"), "Check and resume");
+      }
+    }));
   }
   function confirmRemove(jobs, clear = false) {
     if (!jobs.length) return;
@@ -1184,6 +1238,7 @@
   function shortcuts() {
     const pairs = [
       ["New download", "Ctrl N"],
+      ["Toggle mini mode", "Ctrl M"],
       ["Paste links", "Ctrl V"],
       ["Import text file", "Ctrl O"],
       ["Search downloads", "Ctrl F"],
@@ -1212,7 +1267,8 @@
   async function browse() {
     const target = $("save-to");
     const dir = await rpc("choose_folder", { folder: target.value });
-    if (dir) target.value = dir;
+    if (dir && target.isConnected) target.value = dir;
+    return dir;
   }
   const mediaLabel = (raw) => readLink(raw)?.site;
   function qualityLabel(q) {
@@ -1223,7 +1279,10 @@
   }
   const heightPresets = [4320, 2160, 1440, 1080, 720, 480, 360, 240, 144];
   function qualityOptions(pick, heights) {
-    const items = heights?.length ? heights : heightPresets;
+    let items = heights?.length ? heights : heightPresets;
+    // Download again can supply an inspected resolution outside the presets.
+    const cap = /^height:(\d+)$/.exec(pick)?.[1];
+    if (!heights?.length && cap && !items.includes(+cap)) items = [...items, +cap].sort((a, b) => b - a);
     const select = $("quality");
     select.replaceChildren(
       new Option("Best available", "best"),
@@ -1239,15 +1298,16 @@
       raw = await rpc("paste");
     } catch {}
     if (!/^(https?:\/\/|magnet:)/im.test(raw.trim())) {
+      if (dialog.open) return;
       add();
       fail("Copy a download or magnet link first, or enter it above.");
       return;
     }
-    add(raw.trim());
+    window.rill.prefill(raw.trim());
   }
   async function loadList() {
     const list = await rpc("import");
-    if (list) add(list);
+    if (list) window.rill.prefill(list);
   }
   function localDate(d) {
     return new Date(d.getTime() - 60000 * d.getTimezoneOffset()).toISOString().slice(0, 16);
@@ -1275,8 +1335,53 @@
       ? `Applies to all torrents. Each can upload up to ${fmt.speed(cap)} until it finishes.`
       : "Applies to all torrents. Each can upload without a speed cap until it finishes.";
   }
-  function add(initial = "", quality = "best") {
-    let torrent = null;
+  function rejectField(field, message) {
+    if (field.closest("#video-advanced")?.hidden) $("video-extra").click();
+    if (field.closest("#advanced")?.hidden) $("extra").click();
+    field.focus();
+    throw new Error(message);
+  }
+  function readMirrors(source) {
+    const field = $("mirrors");
+    const mirrors = field.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    if (mirrors.length > 4) rejectField(field, "Enter up to four mirror links, one per line.");
+    if (!readLink(source)) rejectField($("urls"), "A mirror needs an HTTP or HTTPS download link.");
+    const key = (raw) => new URL(raw).href.split("#")[0];
+    const unique = new Set([key(source)]);
+    for (const url of mirrors) {
+      const link = readLink(url);
+      if (!link || link.site || RillPicker.isPlaylist(url))
+        rejectField(field, "Each mirror must be a direct HTTP or HTTPS file link.");
+      if (/^https:/i.test(source) && !/^https:/i.test(url))
+        rejectField(field, "Use HTTPS mirrors for an HTTPS download.");
+      if (unique.has(key(url))) rejectField(field, "Use a different link for each mirror.");
+      unique.add(key(url));
+    }
+    return mirrors;
+  }
+  function trimTime(field) {
+    const raw = field.value.trim();
+    if (!raw) return;
+    const parts = raw.split(":");
+    if (/^\d+(?::\d{1,2}){0,2}(?:\.\d{1,3})?$/.test(raw) && parts.slice(1).every((n) => +n < 60)) {
+      const [seconds, fraction = ""] = parts.pop().split(".");
+      const ms = (parts.reduce((n, unit) => n * 60 + +unit, 0) * 60 + +seconds) * 1000 + +fraction.padEnd(3, "0");
+      if (Number.isSafeInteger(ms)) return ms;
+    }
+    rejectField(field, "Enter seconds, mm:ss or hh:mm:ss, with up to 3 decimal places.");
+  }
+  function showTime(ms) {
+    if (ms == null) return "";
+    const seconds = Math.floor(ms / 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    const hours = Math.floor(seconds / 3600);
+    return (hours ? hours + ":" : "") + pad(Math.floor(seconds / 60) % 60) + ":" + pad(seconds % 60) +
+      (ms % 1000 ? "." + String(ms % 1000).padStart(3, "0") : "");
+  }
+  function add(initial = "", quality = "best", previous = {}) {
+    let torrent = null, picker = null, lookup = null;
+    const defaultFolder = data.settings.folder;
+    const hasRules = data.settings.rules?.some((rule) => rule.enabled !== false);
     modalBox(
       "add",
       "New download",
@@ -1285,136 +1390,303 @@
       <div id="link-block"><div class="lbl"><label for="urls">Download links</label>
         <div class="flex"><button class="textlink" id="pick-torrent">${label("magnet", "Torrent file", 14)}</button><button class="textlink" id="from-file">${label("import", "Import", 14)}</button><button class="textlink" id="paste">${label("paste", "Paste", 14)}</button></div></div>
         <textarea id="urls" autofocus rows="3" placeholder="Paste a URL or magnet link. Put multiple URLs on separate lines." spellcheck="false" autocomplete="off"></textarea>
-        <p id="linkhint" class="hint"></p>
+        <p id="linkhint" class="hint" dir="auto"></p>
+        <div id="source-actions" hidden>
+          <span id="source-icon" aria-hidden="true"></span>
+          <span id="source-info" class="grow" role="status"></span>
+          <button id="choose-files" class="textlink" aria-controls="picker" hidden>Choose files</button>
+          <button id="choose-videos" class="textlink" aria-controls="picker" hidden>Choose videos</button>
+          <button id="cancel-lookup" class="textlink" hidden>Cancel lookup</button>
+        </div>
       </div>
-      <div id="torrent-file" hidden><div class="lbl">Torrent file</div>
+      <div id="torrent-file" hidden><div class="lbl" id="torrent-label">Torrent file</div>
         <div class="box flex" id="torrent-card" tabindex="-1">${ico("magnet", 20)}
           <div class="grow"><strong id="torrent-name" class="ellipsis" dir="auto"></strong><p id="torrent-size"></p></div>
           <button id="unpick" class="quiet" title="Remove torrent file" aria-label="Remove torrent file">${ico("close", 16)}</button></div>
         <p id="kept" class="hint">The links you entered will open after this torrent.</p>
+      </div>
+      <div id="picker" role="group" aria-labelledby="picker-label" aria-describedby="picker-count picker-note" hidden>
+        <div class="lbl" id="picker-top">
+          <strong id="picker-label" class="ellipsis" dir="auto"></strong>
+          <button id="picker-back" class="textlink"></button>
+        </div>
+        <div class="picker-box">
+          <div class="picker-bar">
+            <label><input id="picker-all" type="checkbox"><span id="picker-bulk">All</span></label>
+            <span class="grow" id="picker-count" role="status" aria-atomic="true"></span>
+            <button id="picker-clear" class="textlink">Clear</button>
+          </div>
+          <input type="search" id="picker-search" aria-label="Filter files" spellcheck="false" autocomplete="off" hidden>
+          <p id="picker-keys">Use the up and down arrows to move. Press Space to select.</p>
+          <div id="picker-list" role="group"></div>
+          <div id="picker-pages" hidden>
+            <button id="picker-prev" class="textlink">Previous</button><span id="picker-range"></span>
+            <button id="picker-next" class="textlink">Next</button>
+          </div>
+        </div>
+        <p id="picker-note" class="hint"></p>
       </div>
       <div id="torrent-options" hidden>
         ${toggle("torrent-share", "Allow uploads for all active torrents", uploadHint(), data.settings.torrent_upload)}
         <p class="hint">Peers can see your IP address, even with uploading off.</p>
       </div>
       <div id="media-options" hidden>
-        <div class="lbl"><label for="quality" id="media-title">Video quality</label>
-          <button id="inspect" class="textlink">${label("sparkle", "Check qualities", 15)}</button></div>
-        <select id="quality"></select><p id="quality-hint" class="hint"></p>
+        <div class="lbl"><label for="quality" id="media-title" dir="auto">Video quality</label>
+          <button id="inspect" class="textlink" title="Find resolutions and subtitles">${label("sparkle", "Check qualities", 15)}</button></div>
+        <select id="quality" aria-label="Video quality"></select><p id="quality-hint" class="hint" role="status"></p>
+        <div id="video-edit" hidden>
+          <button id="video-extra" class="textlink" aria-expanded="false" aria-controls="video-advanced">${ico("chevron", 14)}Trim &amp; subtitles<span id="video-summary" class="ellipsis"></span></button>
+          <div id="video-advanced" hidden>
+            <div class="flex">
+              <div class="grow"><label class="lbl" for="trim-start">Start at</label>
+                <input id="trim-start" type="text" placeholder="00:00" maxlength="24" spellcheck="false" aria-describedby="trim-help"></div>
+              <div class="grow"><label class="lbl" for="trim-end">End at</label>
+                <input id="trim-end" type="text" placeholder="End of video" maxlength="24" spellcheck="false" aria-describedby="trim-help"></div>
+            </div>
+            <p class="hint" id="trim-help">Use seconds, mm:ss or hh:mm:ss. Both times are optional.</p>
+            <label class="lbl" for="subtitle">Embed subtitles</label>
+            <select id="subtitle" disabled></select>
+          </div>
+        </div>
       </div>
-      ${folderField(data.settings.folder)}
+      <div class="add-folder">${folderField(defaultFolder)}
+        <label id="rule-option" hidden><input type="checkbox" id="use-rules" checked>Use folder rules</label>
+        <p id="rule-hint" class="hint" hidden>Only unmatched downloads use this folder.</p>
+      </div>
       <div id="custom-name"><label class="lbl" for="filename">File name <span>Optional</span></label>
         <input id="filename" type="text" maxlength="180" placeholder="Use the original file name" spellcheck="false"></div>
       <div class="flex line"><div class="grow"><label class="lbl" for="start">Start</label><select id="start">
         <option value="now">As soon as possible</option><option value="later">At a specific time</option><option value="paused">Add paused</option>
       </select></div><div id="when" class="grow" hidden><label class="lbl" for="scheduled">Local date and time</label>
         <input type="datetime-local" id="scheduled" value="${localDate(new Date(Date.now() + 3600000))}"></div></div>
-      <div id="hash-block"><button id="extra" aria-expanded="false" aria-controls="advanced">${ico("chevron", 15)}Verify with SHA-256</button>
-        <div id="advanced" hidden><input id="checksum" type="text" aria-label="Expected SHA-256" placeholder="Expected 64-digit SHA-256 hash" spellcheck="false"></div></div>`,
+      <div id="hash-block"><button id="extra" aria-expanded="false" aria-controls="advanced">${ico("chevron", 15)}Mirrors &amp; SHA-256<span id="extra-summary"></span></button>
+        <div id="advanced" hidden>
+          <div><label class="lbl" for="mirrors">Alternate links <span>Up to 4</span></label>
+            <textarea id="mirrors" rows="2" aria-describedby="mirror-hint" placeholder="One mirror URL per line" spellcheck="false" autocomplete="off"></textarea>
+            <p id="mirror-hint" class="hint">Use identical copies. Add the publisher’s SHA-256 to verify the whole file.</p></div>
+          <div><label class="lbl" for="checksum">Verify with SHA-256</label>
+            <input id="checksum" type="text" aria-label="Expected SHA-256" placeholder="Expected 64-digit SHA-256 hash" spellcheck="false"></div>
+        </div></div>`,
       buttons("Download", "download"),
     );
-    const field = $("urls");
-    if (typeof initial === "string") {
-      field.value = initial;
-      field.focus();
-      field.setSelectionRange(initial.length, initial.length);
+    const field = $("urls"), folder = $("save-to"), rules = $("use-rules");
+    const formats = $("quality"), tracks = $("subtitle"), start = $("trim-start"), end = $("trim-end");
+    const mirrors = $("mirrors"), checksum = $("checksum");
+    const values = () => field.value.split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith("#"));
+    let revision = 0, source, subtitles = [];
+    const isVideo = () => formats.value === "best" || formats.value.startsWith("height:");
+    const trackId = (s) => (s.automatic ? "auto:" : "") + s.code;
+    const track = () => subtitles.find((s) => trackId(s) === tracks.value);
+    const expand = (id, open) => {
+      $(id).setAttribute("aria-expanded", String(open));
+      visible($(id).getAttribute("aria-controls"), open);
+    };
+    const summarize = () => {
+      const count = mirrors.value.split(/\r?\n/).filter((line) => line.trim()).length;
+      const trim = start.value.trim() || end.value.trim();
+      text($("extra-summary"), [count && plural(count, "mirror"), checksum.value.trim() && "Hash set"].filter(Boolean).join(" · "));
+      text($("video-summary"), [trim && "Trim set", track()?.code].filter(Boolean).join(" · "));
+    };
+    function setSubtitles(options, selected) {
+      subtitles = options || [];
+      const hint = options ? "No subtitles found" : "Check qualities to find subtitles";
+      tracks.replaceChildren(
+        new Option(subtitles.length ? "None" : hint, ""),
+        ...subtitles.map((item) => new Option((item.name || item.code) + (item.automatic ? " · Automatic" : ""), trackId(item))),
+      );
+      tracks.disabled = !subtitles.length;
+      tracks.value = selected && subtitles.some((s) => trackId(s) === selected) ? selected : "";
+      summarize();
     }
-    const values = () =>
-      field.value
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter((s) => s && !s.startsWith("#"));
-    let revision = 0;
-    const update = () => {
+    function mediaInput() {
+      if (!isVideo()) return;
+      const selected = track();
+      const from = trimTime(start), to = trimTime(end);
+      if (to != null && to <= (from || 0)) rejectField(end, "The end time must be after the start time.");
+      if (selected || from || to) return {
+        ...(selected && { subtitle: selected.code, automatic: !!selected.automatic }),
+        start_ms: from, end_ms: to,
+      };
+    }
+    // Classify only a single source for the specialized controls. A playlist
+    // must never be passed to the ordinary file queue as a page URL.
+    function describe() {
+      const batch = values();
+      const magnet = !torrent && batch.some(hasMagnet);
+      const url = !torrent && batch.length === 1 ? batch[0] : "";
+      const single = !!url && !magnet;
+      const info = url && magnet && readMagnet(url);
+      const playlist = single && RillPicker.isPlaylist(url);
+      const site = single && mediaLabel(url);
+      const zip = single && !playlist && !site && readLink(url) && /\.zip$/i.test(new URL(url).pathname);
+      const action = info?.v1 ? "magnet" : playlist ? "playlist" : zip ? "zip" : "";
+      return { batch, url, single, magnet, info, site, playlist, action };
+    }
+    function startLabel() {
+      const mode = $("start").value, button = $("accept");
+      const needsList = source.playlist && !source.site && !picker;
+      const separate = picker && picker.kind !== "torrent";
+      button.disabled = actionBusy || !!lookup || !!needsList || picker?.rows.count === 0;
+      button.innerHTML = label(
+        mode === "later" ? "clock" : mode === "paused" ? "plus" : "download",
+        mode === "later" ? "Schedule" : mode === "paused" ? "Add paused"
+          : separate && picker.rows.count ? "Download " + plural(picker.rows.count, picker.kind === "zip" ? "file" : "video")
+          : !torrent && source.batch.length > 1 ? "Download all" : "Download",
+      );
+    }
+    function showActions() {
+      const kind = !picker && source.action;
+      visible("source-actions", !!kind);
+      visible("choose-files", kind && kind !== "playlist" && !lookup);
+      visible("choose-videos", kind === "playlist" && !lookup);
+      visible("cancel-lookup", !!lookup);
+      $("choose-videos").disabled = links.media === false;
+      if (kind) {
+        $("source-icon").innerHTML = ico({ magnet: "magnet", zip: "archives", playlist: "video" }[kind], 16);
+        const info = lookup
+          ? { magnet: "Finding files from peers…", zip: "Reading ZIP contents…", playlist: "Finding videos…" }
+          : {
+              magnet: "Choosing files reveals your IP address to peers.",
+              zip: "ZIP archive · Entire file by default",
+              playlist: source.site ? "Playlist · This video only by default" : "YouTube playlist",
+            };
+        text($("source-info"), info[kind]);
+      }
+      startLabel();
+    }
+    function update() {
       revision++;
-      const batch = values(),
-        magnet = !torrent && batch.some(hasMagnet),
-        single = !torrent && !magnet && batch.length === 1,
-        site = single && mediaLabel(batch[0]);
-      visible("dialog-error", false);
+      const last = source;
+      source = describe();
+      const { batch, magnet, info, site, playlist } = source;
       const isBatch = !torrent && !magnet && batch.length > 1;
       const swarm = !!torrent || magnet;
+      const video = !!site || playlist;
+      const individual = !!site && !picker;
+      visible("dialog-error", false);
       visible("link-block", !torrent);
       visible("torrent-file", !!torrent);
       visible("torrent-options", swarm);
-      visible("kept", !!field.value.trim());
-      visible("custom-name", !isBatch && !swarm);
-      visible("hash-block", !isBatch && !site && !swarm);
-      visible("media-options", !!site);
+      visible("kept", !torrent?.magnet && !!field.value.trim());
+      visible("custom-name", !picker && !isBatch && !swarm && (!playlist || site));
+      visible("hash-block", !picker && !isBatch && !video && !swarm);
+      visible("media-options", video);
       visible("linkhint", isBatch || magnet);
+      visible("picker", !!picker);
+      visible("picker-top", picker?.kind !== "torrent");
+      if (picker?.kind === "zip") text($("picker-back"), "Use whole ZIP");
+      if (picker?.kind === "playlist") text($("picker-back"), site ? "Just this video" : "Edit link");
       if (torrent) {
         text($("torrent-name"), torrent.name);
         $("torrent-name").title = torrent.name;
-        text($("torrent-size"), fmt.bytes(torrent.size) + " · " + plural(torrent.files, "file"));
+        text($("torrent-label"), torrent.magnet ? "Magnet link" : "Torrent file");
+        $("unpick").title = $("unpick").ariaLabel = torrent.magnet ? "Back to magnet link" : "Remove torrent file";
+        text($("torrent-size"), fmt.bytes(torrent.size) + " · " + plural(torrent.files, "file") + (torrent.private ? " · Private" : ""));
       }
-      const info = magnet && batch.length === 1 && readMagnet(batch[0]);
-      text(
-        $("linkhint"),
-        isBatch
-          ? batch.length + " links · One download per unique address"
-          : !magnet
-            ? ""
-            : !info
-              ? oneMagnet
-              : !info.v1
-                ? v1Only
-                : info.name || "The name appears once Rill finds a peer.",
-      );
-      $("filename").placeholder = site ? "Use the video title" : "Use the original file name";
-      if (site) {
-        qualityOptions(quality);
-        text($("media-title"), site + " · Video quality");
-        text(
-          $("quality-hint"),
-          links.media === false
-            ? "The full package with media tools is required."
-            : "For public videos. Choose a resolution limit or check available formats.",
-        );
+      text($("linkhint"), isBatch ? batch.length + " links · One download per unique address"
+        : !magnet ? "" : !info ? oneMagnet : !info.v1 ? v1Only
+        : info.name || "The name appears once Rill finds a peer.");
+      $("filename").placeholder = video ? "Use the video title" : "Use the original file name";
+      if (last?.url !== source.url) {
+        // A subtitle language, trim or backup host belongs to one URL only.
+        const saved = !last && individual && previous.media;
+        start.value = showTime(saved?.start_ms);
+        end.value = showTime(saved?.end_ms);
+        const savedTrack = saved?.subtitle && { code: saved.subtitle, automatic: saved.automatic };
+        setSubtitles(savedTrack ? [savedTrack] : null, savedTrack && trackId(savedTrack));
+        expand("video-extra", !!saved);
+        mirrors.value = !last && source.single && !video && previous.mirrors?.length ? previous.mirrors.join("\n") : "";
+        expand("extra", !!mirrors.value || !!checksum.value);
+        summarize();
+      }
+      if (video) {
+        qualityOptions(last?.url === source.url ? formats.value : quality);
+        text($("media-title"), (individual ? site : "Playlist") + " · Video quality");
+        $("media-title").title = "";
+        text($("quality-hint"), links.media === false ? "The full package with media tools is required."
+          : individual ? "For public videos. Check qualities to find resolutions and subtitles."
+          : "One quality setting applies to all selected videos.");
+        visible("inspect", individual);
         $("inspect").disabled = links.media === false;
       }
-      startLabel();
-    };
-    const startLabel = () => {
-      const mode = $("start").value;
-      $("accept").innerHTML = label(
-        mode === "later" ? "clock" : mode === "paused" ? "plus" : "download",
-        mode === "later"
-          ? "Schedule"
-          : mode === "paused"
-            ? "Add paused"
-            : !torrent && values().length > 1
-              ? "Download all"
-              : "Download",
-      );
-    };
-    const useTorrent = (file) => {
+      visible("video-edit", individual && isVideo());
+      showActions();
+    }
+    function cancelLookup() {
+      const request = lookup;
+      lookup = null;
+      if (request?.kind === "magnet") rpc("cancel_magnet_preview").catch(() => {});
+    }
+    function clearPicker() {
+      cancelLookup();
+      picker?.rows.close();
+      picker = null;
+    }
+    function pick(kind, preview) {
+      const rows = RillPicker.open(kind, preview, () => {
+        visible("dialog-error", false);
+        startLabel();
+      });
+      picker = { kind, preview, rows };
+    }
+    function useTorrent(file) {
+      clearPicker();
+      if (file.entries?.length > 1) pick("torrent", file);
       torrent = file;
       update();
       // Keep focus off the button that starts the download.
       $("torrent-card").focus({ preventScroll: true });
-    };
+    }
     const form = (addForm = {
+      dispose: clearPicker,
       take(item) {
         const typed = field.value.trim();
-        if (torrent) return false;
+        if (torrent || picker || lookup) return false;
         if (typeof item !== "string") {
           if (typed) return false;
           useTorrent(item);
           return true;
         }
-        if (typed && (hasMagnet(typed) || hasMagnet(item))) return false;
+        if (typed && (hasMagnet(typed) || hasMagnet(item) || source.playlist || RillPicker.isPlaylist(item)
+          || source.site || $("filename").value || mirrors.value || checksum.value)) return false;
         field.value = [typed, item].filter(Boolean).join("\n");
         update();
         return true;
       },
     });
-    field.oninput = update;
-    if (typeof initial === "string") update();
-    else useTorrent(initial);
+    field.oninput = () => {
+      clearPicker();
+      update();
+    };
+    if (typeof initial === "string") {
+      field.value = initial;
+      field.focus();
+      field.setSelectionRange(initial.length, initial.length);
+      update();
+    } else useTorrent(initial);
     $("start").onchange = () => {
       visible("when", $("start").value === "later");
       startLabel();
     };
+    const setRules = (enabled) => {
+      rules.checked = !!hasRules && enabled;
+      visible("rule-hint", rules.checked);
+      if (rules.checked) folder.value = defaultFolder;
+    };
+    visible("rule-option", hasRules);
+    setRules(true);
+    rules.onchange = () => setRules(rules.checked);
+    folder.oninput = () => setRules(false);
+    for (const box of [rules, $("torrent-share")]) box.onkeydown = (e) => {
+      if (e.key === "Enter" && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        box.click();
+      }
+    };
+    click("browse", async () => {
+      if (await browse() && addForm === form) setRules(false);
+    });
     click("pick-torrent", async () => {
       const file = await fetchTorrent("pick_torrent");
       if (!file) return;
@@ -1423,84 +1695,156 @@
     });
     click("unpick", () => {
       torrent = null;
+      clearPicker();
       update();
       field.focus();
     });
-    click("browse", browse);
-    click("paste", async () => {
-      field.value = (await rpc("paste")).trim();
-      update();
+    const replace = async (cmd) => {
+      const id = revision;
+      const raw = await rpc(cmd);
+      if (id !== revision || addForm !== form || actionBusy || !raw) return;
+      field.value = cmd === "paste" ? raw.trim() : raw;
+      field.oninput();
       field.focus();
-    });
-    click("from-file", async () => {
-      const list = await rpc("import");
-      if (list) {
-        field.value = list;
+    };
+    click("paste", () => replace("paste"));
+    click("from-file", () => replace("import"));
+    const focusAction = () => $(source.playlist ? "choose-videos" : "choose-files").focus();
+    async function chooseEntries() {
+      const { action: kind, url } = source;
+      if (lookup || picker || !kind || actionBusy) return;
+      const request = (lookup = { kind });
+      visible("dialog-error", false);
+      showActions();
+      $("cancel-lookup").focus();
+      let result;
+      try {
+        const cmd = { magnet: "preview_magnet", zip: "inspect_zip", playlist: "playlist" }[kind];
+        result = await rpc(cmd, { url });
+      } catch (error) {
+        if (lookup !== request || addForm !== form) return;
+        lookup = null;
+        showActions();
+        focusAction();
+        throw error;
+      }
+      if (lookup !== request || addForm !== form) return;
+      lookup = null;
+      showActions();
+      if (kind === "magnet") useTorrent(result);
+      else {
+        pick(kind, result);
         update();
       }
+      picker?.rows.focus();
+      if (picker) $("picker").scrollIntoView({ block: "nearest" });
+    }
+    click("choose-files", chooseEntries);
+    click("choose-videos", chooseEntries);
+    click("cancel-lookup", () => {
+      cancelLookup();
+      showActions();
+      focusAction();
     });
-    click("extra", () => {
-      const expand = $("advanced").hidden;
-      visible("advanced", expand);
-      $("extra").setAttribute("aria-expanded", String(expand));
-      if (expand) $("checksum").focus();
+    click("picker-back", () => {
+      clearPicker();
+      update();
+      field.focus();
     });
+    for (const [id, focus] of [["extra", mirrors], ["video-extra", start]]) {
+      click(id, () => {
+        const panel = $($(id).getAttribute("aria-controls"));
+        expand(id, panel.hidden);
+        if (!panel.hidden) {
+          focus.focus();
+          panel.scrollIntoView({ block: "nearest" });
+        }
+      });
+    }
+    for (const control of [mirrors, checksum, start, end, tracks]) control.oninput = summarize;
+    // The dialog normally accepts Enter in a one-line textarea.
+    mirrors.onkeydown = (e) => {
+      if (e.key === "Enter" && !e.ctrlKey && !e.metaKey) e.stopPropagation();
+    };
+    formats.onchange = () => {
+      visible("video-edit", !picker && !!source.site && isVideo());
+      visible("dialog-error", false);
+    };
     click("inspect", async () => {
-      const id = revision,
-        button = $("inspect");
+      const id = revision, button = $("inspect");
       button.disabled = true;
       visible("dialog-error", false);
-      text($("quality-hint"), "Checking available formats…");
+      text($("quality-hint"), "Checking resolutions and subtitles…");
       try {
-        const meta = await rpc("inspect", { url: values()[0] });
-        if (id !== revision || !button.isConnected) return;
+        const url = source.playlist ? RillPicker.videoURL(source.url) : source.url;
+        const meta = await rpc("inspect", { url });
+        if (id !== revision || addForm !== form) return;
         text($("media-title"), meta.title);
         $("media-title").title = meta.title;
-        qualityOptions($("quality").value, meta.heights);
-        text(
-          $("quality-hint"),
-          meta.heights.length
-            ? meta.heights.length +
-                " available resolutions" +
-                (meta.duration ? " · " + fmt.duration(meta.duration) : "")
-            : "No resolution list. Try Best available.",
-        );
+        qualityOptions(formats.value, meta.heights);
+        visible("video-edit", isVideo());
+        const selected = tracks.value;
+        setSubtitles(meta.subtitles || [], selected);
+        const info = [
+          meta.heights.length ? plural(meta.heights.length, "resolution") : "No resolution list",
+          plural(subtitles.length, "subtitle track"),
+          meta.duration && fmt.duration(meta.duration),
+          selected && !tracks.value && "Previous subtitles unavailable",
+        ];
+        text($("quality-hint"), info.filter(Boolean).join(" · "));
       } catch (e) {
-        if (id === revision && button.isConnected) text($("quality-hint"), e.message);
+        if (id === revision && addForm === form) text($("quality-hint"), e.message);
       } finally {
-        button.disabled = false;
+        if (id === revision && addForm === form) button.disabled = false;
       }
     });
     click("accept", () =>
       submit(async () => {
-        const file = torrent,
-          batch = values(),
-          magnet = !file && batch.some(hasMagnet);
+        const file = torrent;
+        const { batch, url, single, magnet, site, playlist } = describe();
         if (!file && !batch.length) throw new Error("Paste an HTTP, HTTPS or magnet link, or choose a torrent file.");
         if (magnet && batch.length > 1) throw new Error(oneMagnet);
         if (magnet && !readMagnet(batch[0]).v1) throw new Error(v1Only);
-        const single = !file && !magnet && batch.length === 1,
-          media = single && mediaLabel(batch[0]);
-        if (!file && links.media === false && batch.some(mediaLabel))
+        if (!file && batch.length > 1 && batch.some(RillPicker.isPlaylist))
+          throw new Error("Enter one playlist link at a time to choose videos.");
+        if (picker && !file && url !== source.url) throw new Error("The link changed. Choose the items again.");
+        const selected = picker?.rows.selected();
+        if (picker && !selected.length) throw new Error("Select at least one item to download.");
+        const zip = picker?.kind === "zip", videos = picker?.kind === "playlist";
+        if (playlist && !videos && !site) throw new Error("Choose videos from this playlist first.");
+        const media = videos || site, direct = single && !media && !zip;
+        if (!file && links.media === false && (media || batch.some(mediaLabel)))
           throw new Error("This link needs the full Rill package with media tools.");
-        if (media && !$("quality").value) throw new Error("Choose an available quality to continue.");
+        if (media && !formats.value) throw new Error("Choose an available quality to continue.");
         const schedule = $("start").value === "later";
         const scheduled = schedule ? new Date($("scheduled").value).getTime() : null;
         if (schedule && (!scheduled || scheduled <= Date.now()))
           throw new Error("Choose a start time in the future.");
+        const path = folder.value.trim();
         const input = {
-          urls: file ? "" : magnet ? batch[0] : field.value,
+          urls: file ? "" : magnet || zip ? url : playlist ? RillPicker.videoURL(url) : field.value,
           ...(file && { torrent_ticket: file.ticket }),
           ...((file || magnet) && { torrent_upload: $("torrent-share").checked }),
-          folder: $("save-to").value.trim(),
+          folder: rules.checked && path === defaultFolder ? null : path,
           scheduled,
-          filename: single ? $("filename").value.trim() || null : null,
-          quality: media ? $("quality").value : null,
-          sha256: single && !media && !$("advanced").hidden ? $("checksum").value.trim() || null : null,
+          filename: single && !picker ? $("filename").value.trim() || null : null,
+          quality: media ? formats.value : null,
+          sha256: direct ? checksum.value.trim() || null : null,
           paused: $("start").value === "paused",
         };
+        if (file && selected && selected.length < file.entries.length)
+          input.torrent_files = selected.map((entry) => entry.index);
+        if (zip) input.zip = { ticket: picker.preview.ticket, indices: selected.map((entry) => entry.index) };
+        if (videos) {
+          input.urls = selected.map((entry) => {
+            const video = RillPicker.videoURL(entry.url);
+            if (!video) throw new Error("The playlist changed. Choose videos again.");
+            return video;
+          }).join("\n");
+        } else if (site) input.media = mediaInput();
+        if (direct && mirrors.value.trim()) input.mirrors = readMirrors(url);
         const ids = await rpc("add", { input });
-        if (file && field.value.trim()) pending.unshift(field.value);
+        if (file && !file.magnet && field.value.trim()) pending.unshift(field.value);
         go();
         await refresh();
         rowFor(ids[0])?.scrollIntoView({ block: "nearest" });
@@ -1694,6 +2038,7 @@
       ${toggle("tray-setting", "Use the system tray", "Start quietly for browser downloads and keep working when the window closes.", s.tray)}
       ${toggle("keep-awake", "Keep the PC awake while downloading", "The display can still turn off. Paused or scheduled jobs allow sleep.", s.keep_awake)}
       </div>
+      <div class="settings-panel" id="panel-routing" role="tabpanel" aria-labelledby="tab-routing" hidden></div>
       <div class="settings-panel" id="panel-appearance" role="tabpanel" aria-labelledby="tab-appearance" hidden>${look.html}</div>`,
       buttons("Save changes", "check", "primary", `<span class="grow code">Rill ${esc(data.version)}</span>`),
       true,
@@ -1702,12 +2047,14 @@
     tabs.className = "tabs";
     tabs.setAttribute("role", "tablist");
     tabs.ariaLabel = "Settings sections";
-    tabs.innerHTML = [["general", "settings", "General"], ["appearance", "palette", "Appearance"]]
+    const sections = [["general", "settings", "General"], ["appearance", "palette", "Appearance"], ["routing", "folder", "Folders"]];
+    const names = sections.map(([id]) => id);
+    tabs.innerHTML = sections
       .map(([id, icon, name]) => `<button role="tab" id="tab-${id}" aria-controls="panel-${id}">${label(icon, name, 15)}</button>`)
       .join("");
     dialog.querySelector(".dialog-header").after(tabs);
     const show = (name) => {
-      for (const id of ["general", "appearance"]) {
+      for (const id of names) {
         const on = id === name;
         $("tab-" + id).setAttribute("aria-selected", String(on));
         $("tab-" + id).tabIndex = on ? 0 : -1;
@@ -1716,16 +2063,23 @@
       dialog.querySelector(".dialog-main").scrollTop = 0;
       dialog.dataset.section = name;
     };
-    for (const id of ["general", "appearance"]) click("tab-" + id, () => show(id));
+    for (const id of names) click("tab-" + id, () => show(id));
     tabs.onkeydown = (e) => {
-      const next = { ArrowLeft: "general", Home: "general", ArrowRight: "appearance", End: "appearance" }[e.key];
+      const i = names.indexOf(dialog.dataset.section);
+      const next = { ArrowLeft: names[(i + names.length - 1) % names.length], Home: names[0],
+        ArrowRight: names[(i + 1) % names.length], End: names.at(-1) }[e.key];
       if (!next) return;
       e.preventDefault();
       show(next);
       $("tab-" + next).focus();
     };
+    const routing = RillRouting.mount($("panel-routing"), s.rules, {
+      categories,
+      chooseFolder: (folder) => rpc("choose_folder", { folder: folder || $("save-to").value }),
+      show: () => show("routing"),
+    });
     look.start();
-    show(section === "appearance" ? section : "general");
+    show(names.includes(section) ? section : "general");
     const upload = $("torrent-upload"),
       cap = $("torrent-cap");
     upload.onchange = () => visible("torrent-cap-block", upload.checked);
@@ -1761,6 +2115,7 @@
         await saveSettings({
           ...data.settings,
           folder: $("save-to").value.trim(),
+          rules: routing.result(),
           limit: Number($("cap").value) * 1024,
           concurrent: Number($("concurrent").value),
           connections: Number($("connections").value),
@@ -1783,6 +2138,15 @@
       "Browser extension",
       "chrome",
       `
+      ${links.store ? `<div class="box store-setup">
+        <div class="flex">
+          <div class="grow"><strong class="subheading">Chrome Web Store</strong>
+            <p>Enable the bridge and open the listing. Confirm in Chrome. If the listing is unavailable, use the bundled extension below.</p>
+          </div>
+          <button class="primary" id="install-extension">${label("external", "Install Chrome extension")}</button>
+        </div>
+        ${links.connected ? '<p class="hint">Use one copy of Rill at a time. Disable the unpacked copy when switching to the Store version.</p>' : ""}
+      </div>` : ""}
       <div class="box">
         <div class="flex">
           <div class="grow"><strong class="subheading" id="bridge-heading">${links.connected ? "Extension detected" : "Connect your browser"}</strong>
@@ -1790,7 +2154,7 @@
               ? "Updating? Open Rill in the toolbar and choose Apply update, or reload it on the extensions page. Refresh your tabs."
               : "For Chrome and Helium, setup enables the bridge, copies the extensions page address and selects the folder in Explorer."}</p>
           </div>
-          <button class="primary" id="setup-chrome">${label("chrome", links.connected ? "Set up again" : "Set up Chrome")}</button>
+          <button class="${links.store ? "secondary" : "primary"}" id="setup-chrome">${label("chrome", links.connected ? "Set up again" : "Set up Chrome")}</button>
         </div>
         <button class="textlink" id="setup-edge">Set up Edge instead</button>
       </div>
@@ -1818,8 +2182,23 @@
       true,
     );
     const chrome = $("setup-chrome"), edge = $("setup-edge"), bridge = $("bridge");
+    const store = $("install-extension");
+    if (store) click("install-extension", async () => {
+      store.disabled = chrome.disabled = edge.disabled = bridge.disabled = true;
+      visible("dialog-error", false);
+      try {
+        await rpc("install_extension");
+        if (store.isConnected) text($("setup-status"), "Choose Add to Chrome in the Store. If the listing is unavailable, use Set up Chrome.");
+      } finally {
+        await integration();
+        bridge.checked = !!links.native;
+        bridge.disabled = store.disabled = false;
+        chrome.disabled = edge.disabled = !links.extension;
+      }
+    });
     const setup = async (useEdge) => {
       visible("browser-steps", true);
+      if (store) store.disabled = true;
       chrome.disabled = edge.disabled = bridge.disabled = $("copy-folder").disabled = true;
       const status = $("setup-status"), copyFolder = $("copy-folder");
       text(status, "Preparing browser setup…");
@@ -1832,6 +2211,7 @@
         text(status, "Try again or use Load unpacked below.");
         throw error;
       } finally {
+        if (store) store.disabled = false;
         chrome.disabled = edge.disabled = bridge.disabled = copyFolder.disabled = false;
         await integration();
         bridge.checked = !!links.native;
@@ -1881,6 +2261,7 @@
         <div class="flex"><strong class="grow subheading" id="detail-status"></strong><span id="detail-progress"></span></div>
         <div class="parts" id="parts"></div><p class="hint" id="detail-meter"></p>
         <div class="error-text" id="detail-error"></div>
+        <button class="textlink" id="renew-link" hidden>${label("link", "Refresh download link")}</button>
       </div>
       <dl class="detail-grid">
         <dt>Save folder</dt><dd>${esc(j.folder)}</dd>
@@ -1941,6 +2322,7 @@
       ].filter(Boolean);
       text($("detail-meter"), meter.join(" · "));
       text($("detail-error"), j.error);
+      visible("renew-link", canRenew(j));
       if (j.torrent)
         text(
           $("detail-upload"),
@@ -1951,7 +2333,8 @@
       const mode = j.torrent
         ? [
             "BitTorrent",
-            j.torrent.files > 0 && plural(j.torrent.files, "file"),
+            j.torrent.files > 0 && (j.torrent.available > j.torrent.files
+              ? j.torrent.files + " of " + plural(j.torrent.available, "file") : plural(j.torrent.files, "file")),
             j.torrent.private && "Private torrent",
           ]
             .filter(Boolean)
@@ -1959,12 +2342,19 @@
         : j.quality
         ? qualityLabel(j.quality) +
           (j.media_height && j.quality !== "audio" ? " · " + j.media_height + "p source" : "")
-        : j.resumable
+        : j.zip
+          ? "Selected ZIP file"
+        : j.resumable || canRenew(j)
           ? "Resumable HTTP transfer"
           : done || j.status === "queued"
             ? "Direct download"
             : "Single stream · restarts from the beginning";
-      text($("detail-mode"), mode);
+      text($("detail-mode"), [
+        mode,
+        j.mirrors?.length && j.matched_mirrors ? plural(j.matched_mirrors, "matching mirror") : "",
+        j.assists ? plural(j.assists, "range split") : "",
+        j.renewal ? "Link refreshed" : "",
+      ].filter(Boolean).join(" · "));
       text($("detail-time-kind"), done ? "Finished" : j.scheduled ? "Scheduled" : "Time left");
       text(
         $("detail-time"),
@@ -1997,6 +2387,10 @@
       }
     };
     refreshDialog();
+    click("renew-link", () => {
+      const job = one(id);
+      if (job && canRenew(job)) renewLink(job);
+    });
     click("detail-main", async () => {
       const job = one(id);
       if (!job) return dismiss();

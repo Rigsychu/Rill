@@ -2,7 +2,12 @@
 
 Run after installation with Python Playwright and Chromium for Testing available.
 No registry writes, existing Chrome profiles, or application data are used.
+
+Pass --store-public-key FILE for a separate, offline dual-origin handshake test.
+Optionally pass --expected-bridge FILE to require an exact match to a build.
+The Store case uses dist/Rill-Chrome-Web-Store.zip unless --store-zip is set.
 """
+import argparse
 import ctypes as ct
 from ctypes import wintypes as w
 import json
@@ -21,6 +26,8 @@ from bridge_assets import MP4, PNG
 from chromium_handoff import ID, KEYS, ORIGINS, download, native, present, wait
 from desktop_driver import ROOT, sync_playwright
 from fixture import fixture, payload
+from package_smoke import digest
+import store_pair
 
 thread_id = win.bind(win.kernel, "GetCurrentThreadId", w.DWORD)
 thread_desktop = win.bind(win.user, "GetThreadDesktop", w.HANDLE, w.DWORD)
@@ -55,15 +62,52 @@ def find_rill(desktop, exe):
     return matches[0] if matches else None
 
 
-def isolated(base, name):
+def browser_handshake(pw, case, expected):
+    """Each ID gets its own offline Chromium profile and an empty Rill state."""
+    env = {**os.environ, "RILL_DATA_DIR": str(case.state), "NO_PROXY": "*",
+           "RILL_TORRENT_NO_DHT": "1", "TEMP": str(case.folder), "TMP": str(case.folder)}
+    for key in ("RILL_TEST_BACKGROUND", "RILL_TEST_PORT"):
+        env.pop(key, None)
+    context = pw.chromium.launch_persistent_context(
+        str(case.folder / "chromium"), channel="chromium", headless=True, env=env,
+        offline=True, accept_downloads=False, downloads_path=case.folder / "downloads",
+        args=[f"--load-extension={case.extension}", f"--disable-extensions-except={case.extension}",
+              "--disable-background-networking", "--disable-component-update",
+              "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND"],
+    )
+    try:
+        origin = f"chrome-extension://{case.extension_id}/"
+        worker = context.service_workers[0] if context.service_workers else context.wait_for_event(
+            "serviceworker", timeout=9000)
+        assert worker.url == origin + "worker.js", (case.name, worker.url)
+        assert worker.evaluate("() => chrome.runtime.id") == case.extension_id
+        assert worker.evaluate("() => chrome.runtime.getManifest().version") == expected["version"]
+        assert native(worker, {"action": "ping"}) == expected, case.name
+        assert (case.state / "browser-contact").is_file(), "Expected a real browser handshake"
+        assert native(worker, {"action": "queue"}) == {"ok": True, "queue": None}
+        popup = context.new_page()
+        popup.set_default_timeout(9000)
+        popup.goto(origin + "popup.html")
+        status = popup.locator("#connection[data-state=online]")
+        status.wait_for()
+        assert status.get_attribute("title") == "Rill " + expected["version"]
+        assert popup.locator("#queue-toggle").is_visible()
+        assert not download(worker)
+    finally:
+        context.close()
+
+
+def isolated(base, name, store_public_key=None, expected_bridge=None, store_zip=None):
     desktop = thread_desktop(thread_id())
     label = ct.create_unicode_buffer(256)
     assert object_info(desktop, 2, label, ct.sizeof(label), None)
-    assert name.startswith("RillTest") and label.value == name
+    if not name.startswith("RillTest") or label.value != name:
+        raise RuntimeError("Use a separate, non-interactive Rill test desktop")
     manifests = [present(k) for k in KEYS]
     assert manifests[0] and len(set(manifests)) == 1, "Install Rill with the browser bridge first"
     manifest = json.loads(Path(manifests[0]).read_text(encoding="utf-8"))
-    assert manifest["allowed_origins"] == ORIGINS
+    if manifest["allowed_origins"] != ORIGINS:
+        raise RuntimeError("The registered bridge does not list the current Rill extension IDs")
     bridge = Path(manifest["path"])
     assert bridge.name == "rill-bridge.exe" and bridge.is_file()
     exe = bridge.with_name("Rill.exe")
@@ -72,6 +116,17 @@ def isolated(base, name):
         extension = ROOT / "extension"
     assert exe.is_file() and (extension / "manifest.json").is_file()
     assert not find_rill(desktop, exe)
+    if store_public_key:
+        if expected_bridge and digest(expected_bridge) != digest(bridge):
+            raise RuntimeError("The registered bridge differs from the expected build")
+        with sync_playwright() as pw:
+            report = store_pair.check(base, bridge, extension, store_public_key,
+                                      lambda case, reply: browser_handshake(pw, case, reply),
+                                      store_zip=store_zip or store_pair.STORE_ZIP)
+        assert [present(k) for k in KEYS] == manifests
+        assert json.loads(Path(manifests[0]).read_text("utf-8")) == manifest
+        assert not find_rill(desktop, exe)
+        return report
     files, state = base / "files", base / "state"
     files.mkdir()
     state.mkdir()
@@ -190,7 +245,7 @@ def isolated(base, name):
                 context.close()
 
 
-def run():
+def run(store_public_key=None, expected_bridge=None, store_zip=None):
     with tempfile.TemporaryDirectory(prefix="rill-browser-", ignore_cleanup_errors=True) as tmp:
         name = "RillTest" + uuid4().hex
         desktop = win.create_desktop(name, None, None, 0, 0x10000000, None)
@@ -199,8 +254,14 @@ def run():
         proc = win.Process()
         try:
             start = win.Startup(cb=ct.sizeof(win.Startup), desktop=name)
-            args = ct.create_unicode_buffer(subprocess.list2cmdline(
-                [sys.executable, "-B", str(Path(__file__).resolve()), "--isolated", name, tmp]))
+            argv = [sys.executable, "-B", str(Path(__file__).resolve()), "--isolated", name, tmp]
+            if store_public_key:
+                argv.extend(["--store-public-key", str(store_public_key.resolve(strict=True))])
+            if expected_bridge:
+                argv.extend(["--expected-bridge", str(expected_bridge.resolve(strict=True))])
+            if store_zip:
+                argv.extend(["--store-zip", str(store_zip.resolve(strict=True))])
+            args = ct.create_unicode_buffer(subprocess.list2cmdline(argv))
             if not win.create_process(sys.executable, args, None, None, False, 0x08000000, None,
                                       str(ROOT), ct.byref(start), ct.byref(proc)):
                 raise ct.WinError(ct.get_last_error())
@@ -211,7 +272,10 @@ def run():
             report = (Path(tmp) / "result.txt").read_text(encoding="utf-8")
             code = w.DWORD()
             assert win.exit_code(proc.process, ct.byref(code)) and code.value == 0, report
-            print("Cold Chrome handoff passed with the registered bridge. Eight ranges and exact bytes.", report)
+            if store_public_key:
+                print("Chromium accepted both extension IDs with one registered bridge.", report)
+            else:
+                print("Cold Chrome handoff passed with the registered bridge. Eight ranges and exact bytes.", report)
         finally:
             if proc.process:
                 win.close_handle(proc.process)
@@ -219,14 +283,23 @@ def run():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "--isolated":
-        folder = Path(sys.argv[3])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--store-public-key", type=Path, help="Test both extension IDs using the public key in PEM or base64")
+    parser.add_argument("--expected-bridge", type=Path, help="Require the registered bridge to match this executable")
+    parser.add_argument("--store-zip", type=Path, help="Override dist/Rill-Chrome-Web-Store.zip")
+    parser.add_argument("--isolated", nargs=2, help=argparse.SUPPRESS)
+    options = parser.parse_args()
+    if (options.expected_bridge or options.store_zip) and not options.store_public_key:
+        parser.error("--expected-bridge and --store-zip require --store-public-key")
+    if options.isolated:
+        name, directory = options.isolated
+        folder = Path(directory)
         report = folder / "result.txt"
         try:
-            result = isolated(folder, sys.argv[2])
+            result = isolated(folder, name, options.store_public_key, options.expected_bridge, options.store_zip)
         except Exception:
             report.write_text(traceback.format_exc(), encoding="utf-8")
             raise
         report.write_text(json.dumps(result), encoding="utf-8")
     else:
-        run()
+        run(options.store_public_key, options.expected_bridge, options.store_zip)

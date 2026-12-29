@@ -20,7 +20,7 @@ pub enum DownloadApp {
 }
 
 pub use platform::{
-    local_file, mark_download, open_app, open_file, open_folder, reveal, reveal_folder,
+    local_file, mark_download, open_app, open_file, open_folder, open_store, reveal, reveal_folder,
 };
 
 #[cfg(windows)]
@@ -309,10 +309,45 @@ mod platform {
     }
 
     fn dispatch(path: PathBuf, action: Action) -> Result<()> {
+        on_shell_thread(move || shell_action(&path, action))
+    }
+
+    /// The extension listing is a fixed application destination. Callers
+    /// cannot pass an address, parameters or a shell verb.
+    pub fn open_store() -> Result<()> {
+        let url = crate::registration::store_page().context("This build has no Store pairing")?;
+        on_shell_thread(move || {
+            let url = wide(url);
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+                nShow: SW_SHOWNORMAL,
+                lpVerb: windows_sys::core::w!("open"),
+                lpFile: url.as_ptr(),
+                ..Default::default()
+            };
+            // SAFETY: this fixed, NUL-terminated URL and COM apartment remain
+            // live through ShellExecuteExW. Windows handles default browser selection.
+            if unsafe { ShellExecuteExW(&mut info) } == 0 {
+                return Err(io::Error::last_os_error())
+                    .context("Could not open the Chrome Web Store");
+            }
+            Ok(())
+        })
+    }
+
+    fn on_shell_thread(task: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
         // A fresh STA works even if the calling runtime uses multithreaded COM.
         thread::Builder::new()
             .name("rill-shell".into())
-            .spawn(move || shell_action(&path, action))
+            .spawn(move || {
+                let flags = (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32;
+                // SAFETY: the reserved argument is null. Both S_OK and S_FALSE need cleanup.
+                let hr = unsafe { CoInitializeEx(null(), flags) };
+                ensure!(hr >= 0, "Cannot initialize Windows Shell (0x{hr:08X})");
+                let _apartment = Apartment;
+                task()
+            })
             .context("Cannot start the Windows Shell worker")?
             .join()
             .map_err(|_| anyhow!("Windows Shell worker stopped unexpectedly"))?
@@ -335,11 +370,6 @@ mod platform {
     }
 
     fn shell_action(path: &Path, action: Action) -> Result<()> {
-        let flags = (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32;
-        // SAFETY: the reserved argument is null. Both S_OK and S_FALSE need cleanup.
-        let hr = unsafe { CoInitializeEx(null(), flags) };
-        ensure!(hr >= 0, "Cannot initialize Windows Shell (0x{hr:08X})");
-        let _apartment = Apartment;
         let name = wide(path);
         let mut pidl = null_mut();
         let mut attributes = 0;
@@ -617,6 +647,10 @@ mod platform {
 
     pub fn reveal_folder(_: &Path) -> Result<()> {
         bail!("Folder selection in Explorer is available only on Windows")
+    }
+
+    pub fn open_store() -> Result<()> {
+        bail!("Browser integration is available only on Windows")
     }
 
     pub fn open_folder(_: &Path) -> Result<()> {

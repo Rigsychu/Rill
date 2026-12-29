@@ -1,21 +1,35 @@
 "use strict";
 const maxLinkLength = 16 * 1024;
+// The Web Store build removes the bundled YouTube routes at build time. The
+// remaining exclusions also cover manually pasted links and CDN media.
+function excludedDownload(value) {
+  if (typeof RILL_STORE_BUILD === "undefined" || !value) return false;
+  try {
+    const url = new URL(value);
+    return /(^|\.)(?:youtube\.com|youtube-nocookie\.com|youtu\.be|googlevideo\.com|ytimg\.com|youtubeeducation\.com)\.?$/i.test(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
 // Mirror the individual page routes and ID rules in src/quality.rs.
 function mediaSite(url, authority) {
   if (url.port || /[^\x00-\x7f]|%/.test(authority)) return null;
   const host = url.hostname;
   const path = url.pathname.replace(/\/$/, "");
-  const videoId = (id) => id && /^[\w-]{11}$/.test(id) && id !== "videoseries" && id !== "live_stream";
-  if (/^(?:(?:www|m|music)\.)?youtube\.com$/.test(host)) {
-    if (path === "/watch") {
-      const ids = url.searchParams.getAll("v");
-      if (ids.length === 1 && videoId(ids[0])) return "YouTube";
+  if (typeof RILL_STORE_BUILD === "undefined") {
+    const videoId = (id) => id && /^[\w-]{11}$/.test(id) && id !== "videoseries" && id !== "live_stream";
+    if (/^(?:(?:www|m|music)\.)?youtube\.com$/.test(host)) {
+      if (path === "/watch") {
+        const ids = url.searchParams.getAll("v");
+        if (ids.length === 1 && videoId(ids[0])) return "YouTube";
+      }
+      if (videoId(/^\/(?:shorts|live|embed)\/([^/]+)$/.exec(path)?.[1])) return "YouTube";
     }
-    if (videoId(/^\/(?:shorts|live|embed)\/([^/]+)$/.exec(path)?.[1])) return "YouTube";
+    if (/^(?:www\.)?youtu\.be$/.test(host) && videoId(path.slice(1))) return "YouTube";
+    if (/^(?:www\.)?youtube-nocookie\.com$/.test(host) && videoId(/^\/embed\/([^/]+)$/.exec(path)?.[1]))
+      return "YouTube";
   }
-  if (/^(?:www\.)?youtu\.be$/.test(host) && videoId(path.slice(1))) return "YouTube";
-  if (/^(?:www\.)?youtube-nocookie\.com$/.test(host) && videoId(/^\/embed\/([^/]+)$/.exec(path)?.[1]))
-    return "YouTube";
   if (/^(?:(?:www|m|mobile)\.)?(?:x|twitter)\.com$/.test(host)) {
     const post = /^\/(?:(?:\w+|i\/web)\/status|statuses)\/(\d+)(?:\/(?:video|photo)\/(\d+))?$/.exec(path);
     const positiveId = (id) => {
@@ -30,7 +44,7 @@ function mediaSite(url, authority) {
 function readLink(value) {
   if (typeof value !== "string") return null;
   const url = value.trim();
-  if (url.length > maxLinkLength) return null;
+  if (url.length > maxLinkLength || excludedDownload(url)) return null;
   const authority = /^https?:\/\/([^/?#]+)/i.exec(url)?.[1];
   // Reject empty hosts and credentials before URL() can silently repair them.
   if (!authority || /[@\\]/.test(authority) || /[\x00-\x1f\x7f-\x9f]/.test(url)) return null;

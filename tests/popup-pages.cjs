@@ -16,20 +16,31 @@ const all = ["https://*/*", "http://*/*"];
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const command = { type: "rill-pages" };
 
-async function popup({ enabled = false, scope = "sites", incognito = false, url = "https://x.com/home" } = {}) {
+async function popup({ enabled = false, scope = "sites", incognito = false, url = "https://x.com/home", bridge } = {}) {
   const elements = {};
   const document = {
-    body: {}, getElementById: id => elements[id], addEventListener() {},
+    body: {}, getElementById: id => elements[id], addEventListener(name, listener) { this[name] = listener; },
   };
   document.activeElement = document.body;
-  for (const [, tag, id] of html.matchAll(/(<[^>]*\bid="([^"]+)"[^>]*>)/g)) {
-    elements[id] = {
-      dataset: {}, value: "", disabled: /\bdisabled\b/.test(tag), checked: /\bchecked\b/.test(tag),
+  function element(tag = "") {
+    return {
+      dataset: {}, value: "", hidden: /\bhidden\b/.test(tag), disabled: /\bdisabled\b/.test(tag), checked: /\bchecked\b/.test(tag),
       addEventListener(name, listener) { this[name] = listener; },
       focus() { document.activeElement = this; },
-      setAttribute(name, value) { this[name] = value; }, toggleAttribute() {}, removeAttribute() {}, replaceChildren() {}, querySelector() {},
+      setAttribute(name, value) { this[name] = value; }, toggleAttribute() {}, removeAttribute(name) { delete this[name]; },
+      replaceChildren() {}, querySelector() {},
     };
   }
+  for (const [, tag, id] of html.matchAll(/(<[^>]*\bid="([^"]+)"[^>]*>)/g)) elements[id] = element(tag);
+  const rows = [], timers = new Map();
+  elements["queue-list"].append = row => rows.push(row);
+  elements["queue-row"].content = { firstElementChild: { cloneNode() {
+    const children = {};
+    const row = element();
+    row.querySelector = key => children[key] ??= element();
+    row.remove = () => rows.splice(rows.indexOf(row), 1);
+    return row;
+  } } };
   const { pageButtons: toggle, pageScope, "scope-sites": named, "scope-all": broad } = elements;
   function selected() {
     assert.notEqual(named["aria-pressed"], broad["aria-pressed"]);
@@ -43,7 +54,7 @@ async function popup({ enabled = false, scope = "sites", incognito = false, url 
       getManifest: () => manifest,
       async sendNativeMessage(host, data) {
         native.push(structuredClone(data));
-        return { ok: true, media: true };
+        return bridge ? bridge(data) : { ok: true, media: true };
       },
       async sendMessage(data) {
         messages.push(structuredClone(data));
@@ -73,12 +84,195 @@ async function popup({ enabled = false, scope = "sites", incognito = false, url 
   }
   runInNewContext(code, {
     chrome, document, URL, crypto, setTimeout, clearTimeout, Option: function () {},
+    ...(bridge ? {
+      setTimeout(fn, delay) { timers.set(fn, delay); return fn; },
+      clearTimeout(fn) { timers.delete(fn); },
+    } : {}),
     navigator: { clipboard: { async writeText(value) { copies.push(value); } } },
   });
   await turn();
   return { toggle, pageScope, named, broad, selected, session, requests, messages, injections, native, copies, active, chrome, change,
-    error: elements["setting-error"], hint: elements["pages-hint"] };
+    error: elements["setting-error"], hint: elements["pages-hint"], elements, rows, document, timers };
 }
+
+const file = (status, fields) => ({
+  id: crypto.randomUUID(), name: status + ".zip", status, done: 512, total: 2048, speed: 0, ...fields,
+});
+const click = async (button, isTrusted = true) => {
+  button.click({ isTrusted, currentTarget: button });
+  await turn();
+};
+
+async function toolbar(items = [], options = {}) {
+  const state = {
+    ping: { ok: true, controls: true, queue: true, running: true, ...options.ping },
+    overview: { ok: true, activity: { active: 1, percent: 25, speed: 2048 } },
+    queue: { ok: true, queue: { items, more: false } },
+    control: { ok: true, changed: true },
+    show: { ok: true },
+  };
+  const fixture = await popup({ incognito: options.incognito, bridge: data => state[data.action] });
+  const e = fixture.elements;
+  return { ...fixture, state, e, toggle: e["queue-toggle"], refresh: e["queue-refresh"], note: e["queue-note"] };
+}
+
+test("the popup asks for filenames only on a trusted click and clears them on Back", async () => {
+  const items = [
+    file("downloading", { name: "A & B.zip", speed: 1024 }),
+    file("paused", { total: null }), file("failed"), file("pausing"), file("queued"),
+  ];
+  const p = await toolbar(items);
+  const { e, rows, state } = p;
+  await click(p.toggle, false);
+  assert.deepEqual(p.native, [{ action: "ping" }, { action: "overview" }]);
+  assert.equal(e["active-count"].textContent, "1 active download");
+  assert.equal(e["active-rate"].textContent, "25% · 2 KB/s");
+  assert.ok(e.queue.hidden && !e.activity.hidden);
+  state.queue.queue.more = true;
+  e.url.value = "https://example.invalid/unsent";
+  await click(p.toggle);
+  assert.deepEqual(p.native.at(-1), { action: "queue" });
+  assert.ok(e.activity.hidden && e.compose.hidden && e.preferences.hidden && !e.queue.hidden);
+  assert.ok(!e["queue-more"].hidden);
+  assert.equal(p.toggle["aria-expanded"], "true");
+  assert.deepEqual(rows.map(row => row.querySelector("button").textContent), ["Pause", "Resume", "Retry", "Wait…", "Pause"]);
+  assert.ok(rows[3].querySelector("button").disabled);
+  assert.equal(rows[0].querySelector(".queue-name").textContent, "A & B.zip");
+  assert.equal(rows[0].querySelector("button")["aria-label"], "Pause A & B.zip");
+  assert.equal(rows[0].querySelector("progress").value, 25);
+  assert.equal(rows[0].querySelector(".queue-stats").textContent, "25% · 512 B of 2 KB · 1 KB/s");
+  assert.equal(rows[1].querySelector("progress").value, undefined);
+  assert.equal(rows[1].querySelector(".queue-stats").textContent, "512 B");
+  const old = rows[0].querySelector("button");
+  await click(old, false);
+  await click(p.toggle);
+  await click(old);
+  assert.equal(rows.length, 0);
+  assert.ok(!e.compose.hidden && !e.preferences.hidden && e.queue.hidden);
+  assert.equal(e.url.value, "https://example.invalid/unsent");
+  assert.deepEqual(p.native.map(m => m.action), ["ping", "overview", "queue", "overview"]);
+  assert.deepEqual(p.messages, [command]);
+  assert.deepEqual(p.session, {});
+  assert.deepEqual(p.injections, []);
+  assert.deepEqual(p.copies, []);
+  await click(e["open-queue"]);
+  assert.deepEqual(p.native.at(-1), { action: "show" });
+});
+
+test("pause, resume and retry send one job ID, then redraw from the live queue", async () => {
+  const job = file("downloading");
+  const p = await toolbar([job]);
+  await click(p.toggle);
+  const button = p.rows[0].querySelector("button");
+  for (const [operation, next] of [["pause", "paused"], ["resume", "failed"], ["retry", "connecting"]]) {
+    let release;
+    p.state.control = new Promise(resolve => { release = resolve; });
+    await click(button);
+    await click(button);
+    assert.ok(button.disabled && p.refresh.disabled);
+    assert.deepEqual(p.native.at(-1), { action: "control", operation, id: job.id });
+    assert.equal(p.rows[0].dataset.state, job.status);
+    job.status = next;
+    release({ ok: true, changed: true });
+    await turn();
+    assert.deepEqual(p.native.at(-1), { action: "queue" });
+    assert.equal(p.rows[0].dataset.state, next);
+    assert.equal(p.rows[0].querySelector("button"), button);
+    assert.ok(!button.disabled && !p.refresh.disabled);
+    assert.equal(p.timers.size, next === "connecting" ? 1 : 0);
+  }
+  assert.deepEqual(p.native.filter(m => m.action === "control").map(m => m.operation), ["pause", "resume", "retry"]);
+  assert.deepEqual(p.messages, [command]);
+});
+
+test("hiding the toolbar invalidates late reads and stops polling until the next explicit view", async () => {
+  const p = await toolbar([file("downloading")]);
+  await click(p.toggle);
+  let release;
+  p.state.queue = new Promise(resolve => { release = resolve; });
+  const [[poll, delay]] = p.timers;
+  assert.equal(delay, 2000);
+  const pending = poll();
+  p.document.hidden = true;
+  p.document.visibilitychange();
+  assert.equal(p.rows.length, 0);
+  assert.ok(p.e.queue.hidden);
+  release({ ok: true, queue: { items: [file("paused")], more: false } });
+  await pending;
+  assert.equal(p.rows.length, 0);
+  assert.equal(p.timers.size, 0);
+  p.document.hidden = false;
+  p.document.visibilitychange();
+  await turn();
+  assert.deepEqual(p.native.map(m => m.action), ["ping", "overview", "queue", "queue", "overview"]);
+});
+
+test("an in-flight poll cannot undo a command, and a missing confirmation never triggers a replay", async () => {
+  const job = file("downloading");
+  const p = await toolbar([job]);
+  await click(p.toggle);
+  let release;
+  p.state.queue = new Promise(resolve => { release = resolve; });
+  const [[poll]] = p.timers;
+  const pending = poll();
+  p.state.queue = { ok: true, queue: { items: [{ ...job, status: "paused" }], more: false } };
+  p.state.control = { ok: false, error: "private native diagnostic" };
+  await click(p.rows[0].querySelector("button"));
+  release({ ok: true, queue: { items: [job], more: false } });
+  await pending;
+  assert.match(p.note.textContent, /didn’t confirm/);
+  assert.doesNotMatch(p.note.textContent, /private/);
+  assert.equal(p.rows[0].dataset.state, "paused");
+  assert.equal(p.native.filter(m => m.action === "control").length, 1);
+  p.state.control = { ok: true, changed: false };
+  p.state.queue.queue.items = [];
+  await click(p.rows[0].querySelector("button"));
+  assert.equal(p.rows.length, 0);
+  assert.match(p.note.textContent, /already changed/);
+  assert.equal(p.timers.size, 0);
+});
+
+test("queue details stay unavailable in private windows and on older bridges", async () => {
+  for (const options of [{ incognito: true }, { ping: { controls: false } }]) {
+    const p = await toolbar([], options);
+    assert.ok(p.toggle.hidden);
+    await click(p.toggle);
+    await click(p.refresh);
+    assert.deepEqual(p.native.map(m => m.action), ["ping", "overview"]);
+    assert.equal(p.rows.length, 0);
+    assert.ok(!p.e["open-queue"].hidden);
+  }
+});
+
+test("a stopped app, empty queue and malformed results never produce an action button", async () => {
+  const p = await toolbar([], { ping: { running: false } });
+  assert.deepEqual(p.native, [{ action: "ping" }]);
+  p.state.queue.queue = null;
+  await click(p.toggle);
+  assert.match(p.note.textContent, /closed/);
+  assert.equal(p.e["queue-more"].hidden, false);
+  await click(p.e["queue-more"], false);
+  assert.deepEqual(p.native.at(-1), { action: "queue" });
+  await click(p.e["queue-more"]);
+  assert.deepEqual(p.native.at(-1), { action: "show" });
+  p.state.queue.queue = { items: [], more: false };
+  await click(p.refresh);
+  assert.match(p.note.textContent, /No active/);
+  const job = file("paused");
+  for (const items of [
+    [file("paused", { id: "private" })], [file("completed")], [file("scheduled")], [file("constructor")],
+    [file("failed", { name: "C:\\private\\item.zip" })], [file("failed", { done: -1 })],
+    [job, job], Array.from({ length: 25 }, () => file("queued")),
+  ]) {
+    p.state.queue.queue.items = items;
+    await click(p.refresh);
+    assert.match(p.note.textContent, /Couldn’t read/);
+    assert.equal(p.rows.length, 0);
+    assert.equal(p.timers.size, 0);
+  }
+  assert.deepEqual(p.native.slice(0, 3).map(m => m.action), ["ping", "queue", "show"]);
+  assert.ok(p.native.slice(3).every(m => m.action === "queue"));
+});
 
 test("Download buttons has a separate scope picker and starts without a permission prompt", async () => {
   const label = html.match(/<label class="setting"[^>]*>[\s\S]*?<\/label>/)[0];

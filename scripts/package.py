@@ -138,16 +138,22 @@ def extension_files():
     return files
 
 
-def web_store(files):
+def store_resources(files):
     # The Web Store creates its own public identity. Keep the development key
     # in the bundled directory so unpacked installations retain their settings.
     resources = {name.removeprefix("extension/"): path for name, path in files.items()
                  if name != "extension/README.md"}
-    manifest = json.loads(resources["manifest.json"].read_text("utf-8"))
-    del manifest["key"]
-    resources["manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+    overrides = json.loads(subprocess.check_output(
+        ["node", "scripts/build-store.cjs"], cwd=ROOT, timeout=45))
+    if not overrides.keys() <= resources.keys() or not {"manifest.json", "popup.html"} <= overrides.keys():
+        raise ValueError("Unexpected Store resources")
+    resources.update({name: source.encode("utf-8") for name, source in overrides.items()})
     resources["LICENSE"] = ROOT / "LICENSE"
-    return write_zip("Rill-Chrome-Web-Store.zip", "", resources)
+    return resources
+
+
+def web_store(files):
+    return write_zip("Rill-Chrome-Web-Store.zip", "", store_resources(files))
 
 
 def media_files():

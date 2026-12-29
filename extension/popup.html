@@ -29,8 +29,12 @@
       </svg>
       <h1>Rill</h1>
       <span id="connection" role="status">Connecting…</span>
-      <button type="button" id="open-queue" class="link" hidden title="Open the Rill desktop app">
-        Open queue
+      <button type="button" id="queue-toggle" class="link" hidden aria-expanded="false" aria-controls="queue">
+        <span id="queue-label">Downloads</span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+      <button type="button" id="open-queue" class="link" hidden aria-label="Open desktop queue" title="Open desktop queue">
+        <span id="desktop-label">Open queue</span>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg>
       </button>
     </header>
@@ -39,7 +43,34 @@
       <progress id="active-progress" max="100" aria-label="Combined download progress"></progress>
     </section>
 
-    <main>
+    <section id="queue" aria-labelledby="queue-title" hidden>
+      <div class="row">
+        <h2 id="queue-title">Downloads</h2>
+        <button id="queue-refresh" class="link" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>
+          Refresh
+        </button>
+      </div>
+      <p id="queue-note" role="status"></p>
+      <ul id="queue-list" aria-label="Unfinished downloads"></ul>
+      <button type="button" id="queue-more" hidden>
+        View full queue in Rill
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg>
+      </button>
+      <template id="queue-row">
+        <li>
+          <bdi class="queue-name"></bdi>
+          <button type="button"></button>
+          <progress max="100"></progress>
+          <div class="queue-meta">
+            <span class="queue-state"></span>
+            <span class="queue-stats"></span>
+          </div>
+        </li>
+      </template>
+    </section>
+
+    <main id="compose">
       <aside id="update" hidden>
         <p role="status">New Rill buttons are ready. Refresh open pages after updating.</p>
         <button id="apply-update" type="button" class="link">Apply update</button>
@@ -103,7 +134,7 @@
       </form>
     </main>
 
-    <footer>
+    <footer id="preferences">
       <div class="setting capture">
         <span><label id="capture-label" for="capture">Take over downloads</label>
           <select id="capture-size" disabled aria-label="Minimum download size"

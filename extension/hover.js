@@ -31,6 +31,8 @@
         /^(?:https?:)?\/\/[^/?#]*@/i.test(raw) || /^https?:(?!\/\/[^/])/i.test(raw)) return;
     try {
       const url = new URL(raw, document.baseURI);
+      if (typeof RILL_STORE_BUILD !== "undefined" &&
+          /(^|\.)(?:youtube\.com|youtube-nocookie\.com|youtu\.be|googlevideo\.com|ytimg\.com|youtubeeducation\.com)\.?$/i.test(url.hostname)) return;
       if (/^https?:$/.test(url.protocol) && !url.username && !url.password &&
           url.href.length <= 16384 && publicHost(url.hostname)) return url;
     } catch { /* A malformed or unresolved source has no direct download. */ }
@@ -41,7 +43,7 @@
   globalThis.__rillHover = true;
   const domain = location.hostname.replace(/\.$/, "");
   const x = /(^|\.)(?:x|twitter)\.com$/.test(domain);
-  const youtube = /(^|\.)(?:youtube\.com|youtube-nocookie\.com|youtu\.be)$/.test(domain);
+  const youtube = typeof RILL_STORE_BUILD === "undefined" && /(^|\.)(?:youtube\.com|youtube-nocookie\.com|youtu\.be)$/.test(domain);
   const named = chrome.runtime.getManifest?.().optional_host_permissions?.includes(location.origin + "/*") ??
     (location.protocol === "https:" && !location.port && (x || youtube));
 
@@ -66,9 +68,10 @@
 
   const avatar = '[class*="avatar" i], [id*="avatar" i], [data-testid*="avatar" i], [alt="avatar" i]';
   const player = 'video, [data-testid="videoPlayer"], [data-testid="videoComponent"], ' +
-    '[data-testid="videoPoster"], a[href*="/video/"], .html5-video-player, #movie_player, ytd-player, ytm-player, ' +
+    '[data-testid="videoPoster"], a[href*="/video/"]' + (typeof RILL_STORE_BUILD === "undefined" ?
+    ', .html5-video-player, #movie_player, ytd-player, ytm-player, ' +
     'ytd-video-preview, ytd-moving-thumbnail-renderer, ytd-thumbnail, ytd-miniplayer, #video-preview, ' +
-    'yt-thumbnail-view-model, .ytp-cued-thumbnail-overlay, a[href*="/watch?"], a[href*="/shorts/"]';
+    'yt-thumbnail-view-model, .ytp-cued-thumbnail-overlay, a[href*="/watch?"], a[href*="/shorts/"]' : "");
   const manifestType = /mpegurl|dash\+xml|vnd\.mpeg\.dash/i;
   function direct(url) {
     if (!url) return false;

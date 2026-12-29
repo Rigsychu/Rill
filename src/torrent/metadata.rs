@@ -16,13 +16,23 @@ const MAX_TOTAL: u64 = 4 * 1024_u64.pow(4);
 const MAX_PIECE: u32 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
+pub(crate) struct Entry {
+    pub path: PathBuf,
+    pub size: u64,
+    /// rqbit indexes the original dictionary, including BEP 47 padding.
+    pub id: usize,
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct Manifest {
     pub hash: String,
     pub name: String,
     pub private: bool,
     pub multi: bool,
     /// Paths relative to an explicit output_folder. Padding is never materialized.
-    pub files: Vec<(PathBuf, u64)>,
+    pub files: Vec<Entry>,
+    pub piece_length: u64,
     /// Protocol byte count, including BEP 47 padding.
     pub total: u64,
 }
@@ -163,7 +173,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Manifest> {
     ensure!(valid_component(&name), "Unsupported Windows torrent name");
     let mut files = Vec::new();
     let mut paths = HashSet::new();
-    for file in validated.iter_file_details() {
+    for (id, details) in validated.iter_file_details_ext().enumerate() {
+        let file = details.details;
         let attrs = file.attrs();
         ensure!(
             !attrs.symlink && file.symlink_path.is_none(),
@@ -190,14 +201,19 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Manifest> {
             paths.insert(path.to_string_lossy().to_uppercase()),
             "Torrent filenames collide on Windows"
         );
-        files.push((path, file.len));
+        files.push(Entry {
+            path,
+            size: file.len,
+            id,
+            offset: details.offset,
+        });
     }
     ensure!(
-        files.iter().any(|(_, len)| *len > 0),
+        files.iter().any(|file| file.size > 0),
         "Torrent contains no file data"
     );
-    for (path, _) in &files {
-        for folder in path.ancestors().skip(1) {
+    for file in &files {
+        for folder in file.path.ancestors().skip(1) {
             ensure!(
                 !paths.contains(&folder.to_string_lossy().to_uppercase()),
                 "A torrent path is both a file and a folder"
@@ -210,6 +226,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Manifest> {
         private,
         multi,
         files,
+        piece_length: u64::from(validated.info().piece_length),
         total,
     })
 }
@@ -256,6 +273,15 @@ fn btih(value: &str) -> Result<String> {
     )
 }
 
+// Some hybrid links number their exact topics (xt.1, xt.2, ...). Normalize
+// these to the same single v1 hash as an unnumbered xt before peer lookup.
+fn exact_topic(key: &str) -> bool {
+    key == "xt"
+        || key
+            .strip_prefix("xt.")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Return a canonical v1 link, its lowercase hex info hash and a display name.
 pub(crate) fn magnet(raw: &str) -> Result<(String, String, String)> {
     ensure!(raw.len() <= MAX_LINK, "Magnet link exceeds 16 KiB");
@@ -275,9 +301,10 @@ pub(crate) fn magnet(raw: &str) -> Result<(String, String, String)> {
             "Magnet link contains control characters"
         );
         match key.to_ascii_lowercase().as_str() {
-            "xt" if value
-                .get(..9)
-                .is_some_and(|s| s.eq_ignore_ascii_case("urn:btih:")) =>
+            key if exact_topic(key)
+                && value
+                    .get(..9)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("urn:btih:")) =>
             {
                 let next = btih(&value[9..])?;
                 ensure!(
@@ -342,7 +369,9 @@ mod tests {
         let parsed = parse(&single(LOCAL))?;
         assert_eq!(parsed.hash, HASH);
         assert_eq!(parsed.name, "demo.txt");
-        assert_eq!(parsed.files, [(PathBuf::from("demo.txt"), 5)]);
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].path, PathBuf::from("demo.txt"));
+        assert_eq!(parsed.files[0].size, 5);
         assert!(parsed.private && !parsed.multi);
         assert_eq!(parsed.total, 5);
         assert!(parse(&single("")).is_err());
@@ -371,11 +400,14 @@ mod tests {
         assert_eq!(meta.name, "Bundle");
         assert_eq!(meta.total, 7);
         assert_eq!(
-            meta.files,
+            meta.files
+                .iter()
+                .map(|f| (f.path.clone(), f.size, f.id, f.offset))
+                .collect::<Vec<_>>(),
             [
-                (PathBuf::from("one"), 1),
-                (PathBuf::from("dir").join("two"), 2),
-                (PathBuf::from("empty"), 0)
+                (PathBuf::from("one"), 1, 0, 0),
+                (PathBuf::from("dir").join("two"), 2, 2, 3),
+                (PathBuf::from("empty"), 0, 4, 7)
             ]
         );
         Ok(())
@@ -457,6 +489,8 @@ mod tests {
         assert_eq!(parsed.trackers, [LOCAL, "udp://localhost:9999/announce"]);
         assert_eq!(parsed.name.as_deref(), Some(label.as_str()));
         assert_eq!(magnet(&url)?.0, url);
+        let hybrid = format!("magnet:?xt.1=urn:btmh:1220&XT.2=urn:btih:{HASH}");
+        assert_eq!(magnet(&hybrid)?.0, bare);
         Ok(())
     }
 
@@ -471,6 +505,7 @@ mod tests {
         }
         for suffix in [
             "&xt=urn:btih:0000000000000000000000000000000000000000",
+            "&xt.2=urn:btih:0000000000000000000000000000000000000000",
             "&dn=bad%0Atext",
             "&dn=bad\0text",
             "&tr=file:///local",

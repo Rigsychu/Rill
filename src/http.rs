@@ -1,6 +1,9 @@
 //! HTTP transfers use one random-access file. Confirmed offsets are committed
 //! only after flushing file data. One task owns a job and drives all of its
 //! range futures concurrently, so a pause can never leave detached writers.
+mod adaptive;
+mod mirrors;
+pub mod renewal;
 use crate::{
     destination,
     limiter::Limiter,
@@ -10,8 +13,10 @@ use crate::{
     ranges::{self, Span},
     work,
 };
+use adaptive::{Balancer, Block};
 use anyhow::{Context, Result, anyhow, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use mirrors::{Source, Sources};
 use reqwest::{
     Client, Response,
     header::{IF_RANGE, RANGE},
@@ -181,7 +186,7 @@ impl Plan {
         self.tag == tag
             && self.resource == resource
             && self.total == total
-            && self.spans.len() <= 1040
+            && self.spans.len() <= adaptive::MAX_BLOCKS
             && self.saved.len() == self.spans.len()
             && ranges::validate(total, &self.spans)
             && self
@@ -200,14 +205,22 @@ impl Plan {
         &self,
         f: &File,
         path: &Path,
-        counts: &[AtomicU64],
+        blocks: &[Arc<Block>],
     ) -> Result<Option<Checkpoint>> {
-        let new: Vec<_> = counts.iter().map(|n| n.load(Relaxed)).collect();
-        if self.saved == new {
+        // Helpers append out of order. Persist sorted, disjoint intervals and
+        // their committed byte counts together, never a half-applied split.
+        let mut spans: Vec<_> = blocks.iter().map(|b| (b.span(), b.done())).collect();
+        spans.sort_unstable_by_key(|(s, _)| s.start);
+        let (spans, saved): (Vec<_>, Vec<_>) = spans.into_iter().unzip();
+        if self.saved == saved {
             return Ok(None);
         }
-        let mut snapshot = self.clone();
-        snapshot.saved = new;
+        debug_assert!(ranges::validate(self.total, &spans));
+        let snapshot = Self {
+            spans,
+            saved,
+            ..self.clone()
+        };
         let path = path.to_owned();
         let file = f.try_clone()?;
         // Snapshot after the writes. Flush and atomically replace the sidecar
@@ -226,7 +239,8 @@ struct Target<'a> {
     counter: &'a AtomicU64,
     expected: Option<u64>,
     pool: &'a Pool,
-    part: Option<(usize, u64)>,
+    // The original requested end can be beyond our current write boundary.
+    part: Option<(&'a Block, u64)>,
 }
 impl Target<'_> {
     async fn write_stream(&mut self, mut resp: Response) -> Result<()> {
@@ -258,6 +272,12 @@ impl Target<'_> {
                 buf.extend_from_slice(chunk);
                 if buf.len() >= 128 * 1024 || last.elapsed() >= Duration::from_millis(85) {
                     self.flush(&mut buf)?;
+                    if self
+                        .part
+                        .is_some_and(|(b, end)| b.remaining() == 0 && b.span().end < end)
+                    {
+                        return Ok(());
+                    }
                     last = Instant::now();
                 }
             }
@@ -273,6 +293,10 @@ impl Target<'_> {
         Ok(())
     }
     fn flush(&mut self, data: &mut Vec<u8>) -> Result<()> {
+        if let Some((block, _)) = self.part {
+            // Re-read after every await. A helper may own part of the buffer.
+            data.truncate(block.remaining() as usize);
+        }
         if data.is_empty() {
             return Ok(());
         }
@@ -280,11 +304,12 @@ impl Target<'_> {
             .write_all(data)
             .context("Could not write to the download folder")?;
         let n = data.len() as u64;
-        let count = self.counter.fetch_add(n, Relaxed) + n;
+        self.counter.fetch_add(n, Relaxed);
         self.progress.update(|j| {
             j.done += n;
-            if let Some((i, len)) = self.part {
-                j.parts[i] = count as f32 / len as f32;
+            if let Some((block, _)) = self.part {
+                let (i, fraction) = block.record(n);
+                j.parts[i] = fraction;
             }
         });
         data.clear();
@@ -300,20 +325,22 @@ struct SegmentSession<'a> {
     tag: &'a str,
     total: u64,
     capture: Option<Capture>,
-    original: &'a str,
+    job: &'a Job,
     origin: url::Origin,
 }
 impl SegmentSession<'_> {
-    async fn fetch(&self, index: usize, span: Span, counter: &AtomicU64) -> Result<()> {
+    async fn fetch(&self, block: &Block, source: &Source) -> Result<()> {
+        let span = block.span();
+        let counter = &block.written;
         let Some(rest) = span.remaining(counter.load(Relaxed)) else {
             return Ok(());
         };
         let request = || {
             self.pool
                 .client
-                .get(&self.meta.final_url)
+                .get(&source.url)
                 .header(RANGE, format!("bytes={}-{}", rest.start, rest.end))
-                .header(IF_RANGE, self.tag)
+                .header(IF_RANGE, &source.tag)
                 .send()
         };
         let mut resp = request()
@@ -323,8 +350,8 @@ impl SegmentSession<'_> {
         // A transient non-range reply must never be appended. Give just
         // this lane one more chance before reverting to a full stream.
         if resp.status() == reqwest::StatusCode::OK
-            && resp.url().as_str() == self.meta.final_url
-            && probe::validator(resp.headers()).as_deref() == Some(self.tag)
+            && resp.url().as_str() == source.url
+            && probe::validator(resp.headers()).as_deref() == Some(&source.tag)
             && probe::check_full(&resp)? == Some(self.total)
         {
             drop(resp);
@@ -338,9 +365,9 @@ impl SegmentSession<'_> {
         {
             return Err(anyhow!(RangeLost));
         }
-        probe::check_range(&resp, rest.start, rest.end, self.total, Some(self.tag))?;
+        probe::check_range(&resp, rest.start, rest.end, self.total, Some(&source.tag))?;
         ensure!(
-            resp.url().as_str() == self.meta.final_url,
+            resp.url().as_str() == source.url,
             "A segment redirected to a different file"
         );
         if let Some(capture) = self.capture {
@@ -354,7 +381,7 @@ impl SegmentSession<'_> {
             counter,
             expected: Some(rest.length()),
             pool: self.pool,
-            part: Some((index, span.length())),
+            part: Some((block, rest.end)),
         }
         .write_stream(resp)
         .await
@@ -363,16 +390,24 @@ impl SegmentSession<'_> {
     async fn download(&self, streams: &mut Streams, cancel: &CancellationToken) -> Result<()> {
         let (max, mut ceiling) = streams.limits(self.pool, &self.origin);
         let side = self.path.with_file_name("ranges.json");
-        let fingerprint = resource_key(self.original, &self.meta.final_url, self.tag);
-        let mut plan = Plan::load(&side)
-            .filter(|p| {
-                p.matches(self.tag, self.total, &fingerprint)
-                    && fs::metadata(self.path).is_ok_and(|f| f.len() == self.total)
-                    && p.identity.is_some_and(|id| {
-                        id[1..] != [0, 0] && work::file_id(self.path).ok() == Some(id)
-                    })
-            })
-            .unwrap_or_else(|| Plan::new(self.tag.into(), self.total, max, fingerprint));
+        let fingerprint = resource_key(&self.job.url, &self.meta.final_url, self.tag);
+        let reusable = Plan::load(&side).filter(|p| {
+            (p.matches(self.tag, self.total, &fingerprint)
+                || self.job.renewal.as_ref().is_some_and(|proof| {
+                    proof.matches_previous(p, &fingerprint, self.tag, self.total)
+                }))
+                && fs::metadata(self.path).is_ok_and(|f| f.len() == self.total)
+                && p.identity.is_some_and(|id| {
+                    id[1..] != [0, 0] && work::file_id(self.path).ok() == Some(id)
+                })
+        });
+        ensure!(
+            self.job.renewal.is_none() || self.job.done == 0 || reusable.is_some(),
+            "The partial file changed after the link was verified. Add a copy to start over."
+        );
+        let mut plan = reusable
+            .unwrap_or_else(|| Plan::new(self.tag.into(), self.total, max, fingerprint.clone()));
+        plan.resource = fingerprint;
         let saved = plan.saved.iter().sum::<u64>();
         let file = OpenOptions::new()
             .create(true)
@@ -388,17 +423,27 @@ impl SegmentSession<'_> {
             plan.identity = Some(work::file_id(self.path)?);
             work::write_json(&side, &plan)?;
         }
-        let todo: Vec<_> = plan
+        let mut blocks = plan
             .spans
             .iter()
-            .copied()
+            .zip(&plan.saved)
             .enumerate()
-            .filter(|(i, s)| plan.saved[*i] < s.length())
-            .collect();
+            .map(|(i, (&span, &saved))| Block::new(i, span, saved))
+            .collect::<Vec<_>>();
+        let mut pending = blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| (b.remaining() != 0).then_some(i))
+            .collect::<VecDeque<_>>();
+        let mut sources = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            result = Sources::discover(self, max, pending.len()) => result,
+        };
         self.live.update(|j| {
             j.status = Status::Downloading;
             j.done = saved;
-            j.connections = max.min(todo.len());
+            j.connections = max.min(pending.len());
+            j.matched_mirrors = sources.len() - 1;
             j.resumable = true;
             j.parts = plan
                 .spans
@@ -407,8 +452,7 @@ impl SegmentSession<'_> {
                 .map(|(s, n)| *n as f32 / s.length() as f32)
                 .collect();
         });
-        let counts: Vec<_> = plan.saved.iter().copied().map(AtomicU64::new).collect();
-        let mut pending = todo.into_iter();
+        let mut balancer = Balancer::default();
         let mut tasks = FuturesUnordered::new();
         let mut retry = None;
         let mut checkpoint: Option<Checkpoint> = None;
@@ -418,12 +462,24 @@ impl SegmentSession<'_> {
         let mut finished = 0usize;
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut balance = tokio::time::interval(Duration::from_millis(200));
+        balance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let result = loop {
             while tasks.len() < lanes && retry.is_none() {
-                let Some((index, span)) = pending.next() else {
+                let Some(index) = pending.pop_front() else {
                     break;
                 };
-                tasks.push(self.fetch(index, span, &counts[index]));
+                let (origin, source) = sources.take();
+                let block = blocks[index].clone();
+                let stop = balancer.start(index, &block);
+                tasks.push(async move {
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => None,
+                        result = self.fetch(&block, &source) => Some(result),
+                    };
+                    (index, origin, outcome)
+                });
             }
             self.live.update(|j| j.connections = tasks.len());
             tokio::select! {
@@ -436,6 +492,15 @@ impl SegmentSession<'_> {
                     (lanes, ceiling) = streams.limits(self.pool, &self.origin);
                     successes = 0;
                 }
+                _ = balance.tick(), if retry.is_none() && !tasks.is_empty() && tasks.len() < lanes
+                    && pending.is_empty() && self.pool.limiter.rate() == 0 => {
+                    if let Some(suffix) = balancer.assist(&blocks, Instant::now()) {
+                        if let Some(source) = balancer.preferred { sources.prefer(source); }
+                        pending.push_back(blocks.len());
+                        blocks.push(suffix);
+                        self.live.update(|j| j.assists = j.assists.saturating_add(1));
+                    }
+                }
                 _ = tick.tick() => {
                     if checkpoint.as_ref().is_some_and(|h|!h.is_finished()){continue;}
                     if let Some(h) = checkpoint.take() {
@@ -444,10 +509,21 @@ impl SegmentSession<'_> {
                             Err(_) => self.live.update(|j| j.note = Some("Could not save resume points. Retrying soon.".into())),
                         }
                     }
-                    checkpoint=plan.checkpoint(&file,&side,&counts)?;
+                    checkpoint=plan.checkpoint(&file,&side,&blocks)?;
                 },
-                item=tasks.next()=>match item {
+                item = tasks.next() => {
+                    let Some((index, source, result)) = item else {
+                        break retry.map_or(Ok(()),Err);
+                    };
+                    let block = &blocks[index];
+                    balancer.finish(index, block, matches!(result, Some(Ok(()))), source);
+                    match result {
+                    None => {
+                        if let Some(faster) = balancer.preferred { sources.prefer(faster); }
+                        pending.push_front(index);
+                    }
                     Some(Ok(()))=>{
+                        sources.prefer(source);
                         finished += 1;
                         successes += 1;
                         if successes >= 2 * lanes && lanes < ceiling {
@@ -455,10 +531,15 @@ impl SegmentSession<'_> {
                             successes = 0;
                         }
                     },
+                    Some(Err(ref e)) if (source != 0 || crate::retry::retryable(e) || self.reprobe(e, lanes))
+                        && sources.retire(source) => {
+                        // Resume only the unfinished bytes on a surviving source.
+                        if block.remaining() > 0 { pending.push_front(index); }
+                    }
                     // Preserve the other in-flight ranges. A retry starts at
                     // the first unwritten byte with fewer connections.
                     Some(Err(e)) if self.reprobe(&e, lanes) => {
-                        let mode = if self.original == self.meta.final_url {
+                        let mode = if self.job.url == self.meta.final_url {
                             refused += 1;
                             Reprobe::Single
                         } else { Reprobe::Refresh };
@@ -469,7 +550,7 @@ impl SegmentSession<'_> {
                         if retry.is_none() || e.downcast_ref::<probe::Wait>().is_some(){retry=Some(e);}
                     }
                     Some(Err(e))=>break Err(e),
-                    None=>break retry.map_or(Ok(()),Err),
+                    }
                 }
             }
         };
@@ -487,8 +568,8 @@ impl SegmentSession<'_> {
         {
             plan.saved = saved;
         }
-        let complete = counts.iter().map(|n| n.load(Relaxed)).sum::<u64>() == self.total;
-        if let Some(h) = plan.checkpoint(&file, &side, &counts)? {
+        let complete = blocks.iter().all(|block| block.remaining() == 0);
+        if let Some(h) = plan.checkpoint(&file, &side, &blocks)? {
             // A failed final sidecar is harmless after a complete, durable file.
             // A partial file still needs accurate progress for the next attempt.
             if let Err(e) = h.await? {
@@ -511,7 +592,7 @@ impl SegmentSession<'_> {
             // Check the public original link again for an expired redirect.
             // Also try a single lane when a server refuses parallel transfers.
             Some(403) if lanes > 1 => true,
-            Some(401 | 403 | 404 | 410) => self.original != self.meta.final_url,
+            Some(400 | 401 | 403 | 404 | 410) => self.job.url != self.meta.final_url,
             _ => false,
         }
     }
@@ -522,6 +603,10 @@ fn status(error: &anyhow::Error) -> Option<u16> {
         .downcast_ref::<reqwest::Error>()
         .and_then(reqwest::Error::status)
         .map(|s| s.as_u16())
+}
+
+pub(crate) fn expired(error: &anyhow::Error) -> bool {
+    matches!(status(error), Some(400 | 401 | 403 | 404 | 410))
 }
 
 pub(crate) fn throttled(error: &anyhow::Error) -> bool {
@@ -610,6 +695,23 @@ pub(crate) async fn download(
         _=cancel.cancelled()=>anyhow::bail!("Paused"),
         r=probe::open(&pool.client,&job.url)=>r?,
     };
+    if let Some(proof) = &job.renewal
+        && job.done > 0
+    {
+        ensure!(
+            meta.ranges
+                && meta
+                    .validator
+                    .as_ref()
+                    .zip(meta.total)
+                    .is_some_and(|(tag, size)| proof.accepts(
+                        &resource_key(&job.url, &meta.final_url, tag),
+                        tag,
+                        size
+                    )),
+            "The new link has changed. Your saved progress was kept."
+        );
+    }
     let name = if job.custom_name {
         job.name.clone()
     } else {
@@ -667,7 +769,7 @@ pub(crate) async fn download(
             tag,
             total,
             capture,
-            original: &job.url,
+            job,
             origin,
         };
         match session.download(streams, cancel).await {
@@ -677,7 +779,7 @@ pub(crate) async fn download(
                 }
                 return Ok((path, name));
             }
-            Err(e) if e.is::<RangeLost>() => {
+            Err(e) if e.is::<RangeLost>() && job.renewal.is_none() => {
                 live.update(|j| {
                     j.note = Some("The file changed. Restarting with a single connection.".into())
                 });

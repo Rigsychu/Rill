@@ -170,7 +170,7 @@ async fn start(data: &Path, folder: &Path, retries: u32) -> Option<(Service, Set
 async fn add(service: &Service, input: Add) -> anyhow::Result<Uuid> {
     let ids = service
         .call(Command::Add {
-            input,
+            input: Box::new(input),
             ticket: None,
         })
         .await?;
@@ -497,7 +497,7 @@ async fn torrent_upload_stays_off_until_a_confirmed_torrent_enables_it() {
     let mut browser = link(MAGNET, &folder);
     browser.paused = true;
     let message = Command::Add {
-        input: browser,
+        input: Box::new(browser),
         ticket: Some(Uuid::new_v4()),
     };
     assert!(service.call(message).await.is_err());

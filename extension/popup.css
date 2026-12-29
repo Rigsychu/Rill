@@ -81,11 +81,23 @@ h1 { font: 600 26px/1 var(--display); letter-spacing: -.2px; padding-top: 3px; }
 }
 #connection[data-state="online"] { --dot: var(--green); }
 #connection[data-state="offline"] { --dot: var(--yellow); }
-#open-queue { font-size: 12px; }
+#open-queue { font-size: 12px; white-space: nowrap; }
+#queue-toggle { margin-right: 0; padding-inline: 8px; background: var(--tint); }
+#queue-toggle:hover { background: var(--tint-hover); }
+#queue-toggle[aria-expanded=true] svg { transform: rotate(180deg); }
+#queue-toggle:not([hidden]) + #open-queue { margin-left: -6px; }
+#queue-toggle:not([hidden])[aria-expanded=false] + #open-queue span { display: none; }
+@media (max-width: 367px) {
+  #queue-toggle:not([hidden]) + #open-queue span { display: none; }
+}
+@media (max-width: 349px) {
+  header { gap: 7px; padding-inline: 12px; --origin: 29px; }
+  #queue-toggle:not([hidden]) + #open-queue { margin-left: -3px; }
+}
 @media (max-width: 315px) {
-  header { --origin: 29px; gap: 7px; padding-inline: 12px; }
   h1 { font-size: 22px; }
-  #open-queue svg { display: none; }
+  #queue-toggle svg, #queue-toggle[hidden] + #open-queue svg { display: none; }
+  #connection { gap: 0; font-size: 0; }
 }
 #activity {
   padding: 6px 20px 10px;
@@ -94,7 +106,7 @@ h1 { font: 600 26px/1 var(--display); letter-spacing: -.2px; padding-top: 3px; }
   border-bottom: 1px solid var(--border);
 }
 #active-rate { color: var(--accent); font: 500 14px/1.2 var(--display); font-variant-numeric: tabular-nums; text-align: right; }
-#active-progress {
+progress {
   appearance: none;
   display: block;
   width: 100%;
@@ -104,12 +116,87 @@ h1 { font: 600 26px/1 var(--display); letter-spacing: -.2px; padding-top: 3px; }
   margin-top: 5px;
   overflow: hidden;
 }
-#active-progress::-webkit-progress-bar { background: var(--border); }
-#active-progress::-webkit-progress-value { background: linear-gradient(90deg, var(--flow-a), var(--flow-b)); }
+progress::-webkit-progress-bar { background: var(--border); }
+progress::-webkit-progress-value { background: linear-gradient(90deg, var(--flow-a), var(--flow-b)); }
 /* As in the queue, an unknown total gets a broken line instead of a percentage. */
-#active-progress:indeterminate::-webkit-progress-bar {
+progress:indeterminate::-webkit-progress-bar {
   background: repeating-linear-gradient(90deg, var(--flow-b) 0 18px, var(--border) 18px 26px);
 }
+
+#queue { padding-block: 10px; }
+#queue > .row { padding: 0 20px 8px; border-bottom: 1px solid var(--border); }
+#queue-title { font-size: 17px; margin: 0; }
+#queue-list {
+  list-style: none;
+  max-height: 394px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: 0;
+  padding: 0;
+}
+#queue-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 12px 20px;
+  font-size: 13px;
+}
+#queue-list li + li { border-top: 1px solid var(--rule); }
+#queue-list li:focus-within { background: var(--muted-bg); }
+.queue-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+#queue-list progress { margin: 0; }
+#queue-list button {
+  grid-area: 1 / 2 / 3;
+  min-width: 66px;
+  min-height: 30px;
+  justify-content: center;
+  border-radius: 6px;
+  background: var(--tint);
+  color: var(--accent);
+  padding: 5px 9px;
+  font-size: 12.5px;
+}
+#queue-list button:hover:enabled { background: var(--tint-hover); }
+#queue-list button:disabled { background: var(--elev); color: var(--muted); }
+.queue-meta {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 8px;
+  font-size: 12px;
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+}
+.queue-state { font-weight: 500; color: var(--accent); }
+li[data-state=paused] .queue-state, li[data-state=pausing] .queue-state { color: var(--yellow); }
+li[data-state=failed] .queue-state { color: var(--danger); }
+li[data-state=queued] .queue-state { color: var(--sub); }
+li[data-state=paused] progress::-webkit-progress-value { background: var(--yellow); }
+li[data-state=failed] progress::-webkit-progress-value { background: var(--danger); }
+li:is([data-state=paused], [data-state=failed], [data-state=queued]) progress:indeterminate::-webkit-progress-bar {
+  background: repeating-linear-gradient(90deg, var(--strong) 0 18px, var(--border) 18px 26px);
+}
+#queue-note:not(:empty), #queue-more {
+  color: var(--sub);
+  font-size: 13px;
+  padding: 14px 20px;
+  background: var(--muted-bg);
+}
+#queue-more {
+  width: 100%;
+  justify-content: center;
+  padding-block: 11px;
+  border-top: 1px solid var(--border);
+  color: var(--accent);
+  font-size: 12.5px;
+}
+#queue-more svg { width: 15px; height: 15px; }
+#queue-more:hover:enabled { background: var(--tint); }
+#queue-more:focus-visible { outline-offset: -3px; }
+#queue-note[data-tone=error] { color: var(--danger); }
+#queue-note:not(:empty) + #queue-list { max-height: 315px; }
 
 main { padding: 12px 20px 16px; }
 #update { background: var(--tint); border-left-color: var(--flow-b); }
@@ -290,7 +377,7 @@ footer select:focus-visible { outline: 2px solid var(--focus); }
 #activity:not([hidden]) ~ footer { padding-block: 10px 12px; }
 #activity:not([hidden]) ~ footer .setting + .setting { margin-top: 7px; padding-top: 7px; }
 @media (prefers-reduced-motion: no-preference) {
-  #active-progress::-webkit-progress-value { transition: width .24s linear; }
+  progress::-webkit-progress-value { transition: width .24s linear; }
   .setting input::before { transition: transform .16s cubic-bezier(.3,1.4,.5,1); }
   .setting input, #submit, #url, select { transition: background-color .14s, border-color .14s, box-shadow .18s; }
 }
@@ -298,12 +385,12 @@ footer select:focus-visible { outline: 2px solid var(--focus); }
   .page-options button[aria-pressed=true] { outline: 2px solid Highlight; outline-offset: -3px; }
   .setting input { appearance: auto; padding: 0; width: 22px; height: 22px; }
   .setting input::before { display: none; }
-  #submit { border: 1px solid ButtonText; }
+  #submit, #queue-toggle, #queue-list button { border: 1px solid ButtonText; }
   #connection::before { forced-color-adjust: none; background: CanvasText; box-shadow: none; }
-  #active-progress { forced-color-adjust: none; height: 6px; border: 1px solid CanvasText; }
-  #active-progress::-webkit-progress-bar { background: Canvas; }
-  #active-progress::-webkit-progress-value { background: Highlight; }
-  #active-progress:indeterminate::-webkit-progress-bar {
+  progress { forced-color-adjust: none; height: 6px; border: 1px solid CanvasText; }
+  progress::-webkit-progress-bar { background: Canvas; }
+  progress::-webkit-progress-value, #queue-list progress::-webkit-progress-value { background: Highlight; }
+  progress:indeterminate::-webkit-progress-bar, #queue-list progress:indeterminate::-webkit-progress-bar {
     background: repeating-linear-gradient(90deg, Highlight 0 18px, Canvas 18px 26px);
   }
   #url:focus, select:focus { outline: 2px solid Highlight; }

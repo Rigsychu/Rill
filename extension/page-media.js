@@ -6,7 +6,7 @@
   "use strict";
 
   const xHost = /^(?:(?:www|m|mobile)\.)?(?:x|twitter)\.com$/;
-  const youtube = /^(?:(?:www|m|music)\.)?youtube\.com$/.test(location.hostname);
+  const youtube = typeof RILL_STORE_BUILD === "undefined" && /^(?:(?:www|m|music)\.)?youtube\.com$/.test(location.hostname);
   if (window !== window.top || chrome.extension?.inIncognitoContext || location.protocol !== "https:" || location.port ||
       (!youtube && !xHost.test(location.hostname)) || globalThis.__rillMedia) return;
   globalThis.__rillMedia = true;
@@ -30,7 +30,8 @@
   const reel = "ytd-reel-video-renderer, ytm-reel-video-renderer";
   const previews = "ytd-video-preview, ytd-moving-thumbnail-renderer, ytd-thumbnail, ytd-miniplayer, " +
     "ytd-compact-video-renderer, ytd-rich-item-renderer, #video-preview, #related, #secondary, aside";
-  const controls = 'button, [role="button"], [role="slider"], .ytp-chrome-controls, .ytp-progress-bar';
+  const controls = 'button, [role="button"], [role="slider"]' +
+    (youtube ? ", .ytp-chrome-controls, .ytp-progress-bar" : "");
   const permalink = 'a[href*="/status/"], a[href*="/statuses/"]';
   const viewer = '[role="dialog"], [aria-modal="true"]';
   const mediaArea = `${article}, ${viewer}`;

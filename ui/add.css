@@ -1,0 +1,63 @@
+/* Match the desktop theme, including custom palettes and high-contrast mode. */
+dialog[data-modal=add] .dialog-main {gap:13px}
+dialog[data-modal=add] .dialog-main > * {min-width:0}
+dialog[data-modal=add] .dialog-main :is(button,input,textarea,select) {scroll-margin:7px}
+dialog[data-modal=add] .textlink {min-height:24px}
+#link-block>.lbl {flex-wrap:wrap}
+#link-block>.lbl>.flex {flex-wrap:wrap;gap:5px}
+#linkhint,#quality-hint {overflow-wrap:anywhere}
+#source-actions {display:flex;align-items:center;gap:8px;margin-top:7px;padding:5px 7px 5px 10px;background:var(--tint);border-radius:6px;color:var(--sub);font-size:12px}
+#source-icon {display:flex;color:var(--accent)}
+#source-actions .textlink {font-weight:600}
+#source-actions .textlink:hover {background:var(--tint-hover)}
+#link-block:has(~ #picker:not([hidden])) #urls {min-height:42px;height:42px}
+#picker-label {font-size:13px;font-weight:600}
+.picker-box {border:1px solid var(--strong);border-radius:8px;background:var(--field);overflow:hidden}
+.picker-bar,.picker-bar label,.picker-row,#picker-pages {display:flex;align-items:center;gap:10px}
+.picker-bar,#picker-pages {padding:5px 8px 5px 12px;min-height:35px;background:var(--muted-bg);font-size:12px}
+.picker-bar {border-bottom:1px solid var(--border)}
+.picker-bar label {font-weight:600;min-height:24px}
+#picker-count,#picker-pages,.picker-size {font-variant-numeric:tabular-nums;color:var(--sub)}
+#picker-count {text-align:right}
+#picker .picker-box #picker-search {display:block;width:calc(100% - 18px);height:31px;margin:9px;padding:6px 9px;font-size:12.5px}
+#picker-search::-webkit-search-cancel-button {display:block;cursor:pointer}
+#picker-keys {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+#picker-list {overflow:auto;max-height:clamp(104px,23vh,210px);padding:3px 0;color:var(--sub);font-size:12.5px;text-align:center;line-height:32px}
+.picker-row {min-height:33px;line-height:1.35;padding:6px 12px;color:var(--text);text-align:start}
+.picker-row:hover {background:var(--hover)}
+.picker-row:focus-within {background:var(--tint)}
+.picker-row:focus-within .ellipsis {white-space:normal;overflow-wrap:anywhere}
+.picker-size {font-size:12px;white-space:nowrap}
+.picker-row:has([aria-disabled=true]) {cursor:default;color:var(--muted)}
+.picker-row [aria-disabled=true] {cursor:default;opacity:.55}
+#picker-pages {justify-content:space-between;border-top:1px solid var(--border);padding-left:8px}
+#video-extra {margin:5px 0 -3px -4px;max-width:100%}
+#video-extra[aria-expanded=true] svg {transform:rotate(180deg)}
+#extra-summary,#video-summary {color:var(--sub);font-size:12px;font-weight:400}
+#extra[aria-expanded=true] #extra-summary,#video-extra[aria-expanded=true] #video-summary {display:none}
+#video-advanced {margin-top:10px;padding-top:10px;border-top:1px solid color-mix(in srgb,var(--accent) 22%,transparent)}
+#video-advanced .lbl {font-size:12px;margin-bottom:5px}
+#video-advanced>label {margin-top:9px}
+#video-advanced input {font-variant-numeric:tabular-nums}
+#video-advanced select:disabled {color:var(--sub);cursor:default;opacity:1}
+#video-advanced :is(input,select) {height:34px;padding:6px 9px}
+.add-folder {position:relative}
+#rule-option {position:absolute;right:0;top:0;display:flex;align-items:center;gap:7px;color:var(--sub);font-size:12px}
+#rule-option:has(:checked) {color:var(--accent)}
+#mirrors {min-height:61px}
+@media(max-height:650px) {
+  dialog[data-modal=add] .dialog-main {gap:11px;padding-bottom:14px}
+  dialog[data-modal=add] .dialog-header {padding-top:14px;padding-bottom:11px}
+  dialog[data-modal=add] .end {padding-block:11px}
+  #urls {min-height:58px;height:58px}
+  #picker-list {max-height:112px}
+}
+@media(max-width:480px) {
+  dialog[data-modal=add] .dialog-main {padding-inline:15px}
+  dialog[data-modal=add] .line {flex-direction:column;gap:10px}
+  dialog[data-modal=add] .line>.grow {width:100%}
+  #link-block>.lbl>.flex {margin-left:-5px}
+  #source-actions {flex-wrap:wrap}
+  #source-actions .grow {min-width:100px}
+  .picker-bar {flex-wrap:wrap;gap:5px}
+}

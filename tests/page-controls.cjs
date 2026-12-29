@@ -134,7 +134,7 @@ function checkScripts(f, scope) {
 }
 
 test("the extension keeps the installed Rill identity with both scopes strictly optional", () => {
-  assert.equal(manifest.version, "0.4.2");
+  assert.equal(manifest.version, "0.5.0");
   const id = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex")
     .slice(0, 32).replace(/./g, (c) => String.fromCharCode(97 + parseInt(c, 16)));
   assert.equal(id, "joglebllcdmmpbppaflklabiapnckobb");
@@ -666,4 +666,17 @@ test("a requested resolution is never increased during inspection", () => {
   assert.equal(select.placeholder.disabled, true);
   ctx.selectResolution(select, "gif", [1080, 720]);
   assert.equal(select.value, "gif");
+});
+
+test("page scripts have no route to the toolbar queue or single-job controls", async () => {
+  const f = setup();
+  await f.enable("all");
+  for (const action of ["overview", "queue", "control", "show"]) {
+    const message = { action, id: crypto.randomUUID(), operation: "pause" };
+    assert.equal(await f.request(message, x), undefined);
+    const reply = await f.request({ ...media, ...message }, x);
+    assert.equal(reply.ok, false);
+    assert.deepEqual(Object.keys(reply).sort(), ["error", "ok"]);
+  }
+  assert.deepEqual(f.sent, []);
 });

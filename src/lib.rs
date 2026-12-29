@@ -21,6 +21,7 @@ pub mod quality;
 pub mod ranges;
 pub mod registration;
 pub mod retry;
+pub mod routing;
 pub mod shell;
 pub mod speed;
 pub mod storage;
@@ -29,6 +30,7 @@ mod transfer;
 pub mod tray;
 pub mod wire;
 pub mod work;
+pub mod zip_select;
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;

@@ -1,0 +1,96 @@
+/* Mini mode keeps the existing WebView, theme, queue and selection alive. */
+body.mini-mode > :is(main, #sidebar, .resize, #menu) {display:none}
+.mini-mode #toast {
+  inset:auto 8px 7px;transform:none;max-width:none;max-height:64px;overflow:auto;
+  font-size:12px;padding:7px 10px
+}
+.mini-mode #drop {inset:4px;font-size:14px;gap:8px}
+#mini {
+  --mini-ink:var(--accent);--mini-fill:linear-gradient(90deg,var(--flow-a),var(--flow-b));
+  display:grid;grid-template-rows:35px 1fr;width:100%;height:100%;min-width:0;
+  background:var(--bg);font-variant-numeric:tabular-nums
+}
+.mini-bar {
+  display:flex;align-items:center;border-bottom:1px solid var(--border);
+  background:radial-gradient(circle at 24px 17px,transparent 12px,var(--side) 122px),
+    repeating-radial-gradient(circle at 24px 17px,transparent 0 11px,var(--ring) 12px,transparent 13px),var(--side)
+}
+#mini-grip {
+  display:flex;align-items:center;align-self:stretch;flex:1;min-width:0;gap:8px;
+  padding-left:14px;app-region:drag;font:600 17px/1 var(--display)
+}
+#mini-grip>* {pointer-events:none}
+#mini-grip .brand-icon {width:20px;height:20px}
+#mini-grip span {padding-top:2px}
+.mini-bar button {height:100%;width:36px;color:var(--sub);border-radius:0}
+.mini-bar button:hover {background:var(--tint);color:var(--accent)}
+.mini-bar button:focus-visible {outline-offset:-3px}
+#mini-close:hover {background:var(--danger-bg);color:#fff}
+#mini-pages {
+  display:flex;align-items:center;gap:2px;margin-right:5px;color:var(--sub);font-size:12px;font-weight:500
+}
+#mini-pages::after {content:"";height:15px;border-right:1px solid var(--strong);margin-left:5px}
+#mini-pages button {width:27px;height:26px;border-radius:5px}
+#mini-prev svg {transform:rotate(180deg)}
+#mini-index {min-width:33px;text-align:center;white-space:nowrap}
+
+.mini-content {
+  display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:22px 5px 18px;
+  align-content:center;align-items:center;gap:7px 14px;padding:0 14px 2px;min-width:0
+}
+#mini-name {
+  grid-area:1/1;display:block;min-width:0;width:fit-content;max-width:100%;overflow:hidden;
+  text-overflow:ellipsis;line-height:1.45;font-size:14px;font-weight:600;text-align:start;border-radius:3px
+}
+#mini-name:hover {background:none;color:var(--accent);text-decoration:underline;text-underline-offset:2px}
+#mini-meter {
+  grid-area:2/1;overflow:hidden;height:5px;background:var(--border);border-radius:4px
+}
+#mini-meter div {height:100%;border-radius:inherit;background:var(--mini-fill)}
+#mini-meter.unknown {
+  background:repeating-linear-gradient(115deg,var(--flow-b) 0 4px,var(--tint) 4px 9px)
+}
+#mini-action {
+  grid-area:1/2/3/3;align-self:end;border-radius:50%;width:34px;height:34px;
+  color:var(--button-text);background:var(--button)
+}
+#mini-action:hover {background:var(--button-hover);box-shadow:0 0 0 4px var(--tint)}
+#mini-action:active {box-shadow:0 0 0 2px var(--tint-hover)}
+#mini-action[aria-disabled=true] {cursor:progress;opacity:.65}
+.mini-details {
+  grid-area:3/1/4/-1;display:flex;align-items:baseline;gap:9px;min-width:0;
+  color:var(--sub);font-size:12px;line-height:18px;white-space:nowrap
+}
+#mini-status {color:var(--mini-ink);font-weight:600}
+#mini-amount {min-width:0;overflow:hidden;text-overflow:ellipsis}
+#mini-speed {display:inline-flex;align-items:center;gap:3px;margin-left:auto;color:var(--text)}
+#mini-speed svg {color:var(--accent);stroke-width:2.5}
+#mini-speed b {font:600 14px/1 var(--display)}
+#mini-eta {color:var(--sub);overflow:hidden;text-overflow:ellipsis;max-width:80px}
+#mini-announcement {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+#mini[data-status=completed] {--mini-ink:var(--green);--mini-fill:var(--green)}
+#mini:is([data-status=paused],[data-status=pausing],[data-status=retrying]) {
+  --mini-ink:var(--yellow);--mini-fill:var(--yellow)
+}
+#mini[data-status=failed] {--mini-ink:var(--danger);--mini-fill:var(--danger)}
+#mini:is([data-status=empty],[data-status=completed]) #mini-name,
+#mini[data-status=completed] #mini-meter {grid-column:1/-1}
+#mini[data-status=empty] .mini-content {grid-template-rows:20px 0 22px;gap:2px}
+#mini[data-status=empty] .mini-details {grid-row:1}
+#mini[data-status=empty] #mini-name {grid-row:3}
+/* Preserve the virtual list's scroll range during the native resize. */
+@media(max-width:600px) {
+  #rows {--row-height:var(--mini-row-height,60px)}
+}
+@media(max-width:340px) {
+  #mini-eta {display:none}
+  .mini-details {gap:6px}
+  #mini-grip span {display:none}
+}
+@media(forced-colors:active) {
+  #mini-meter {outline:1px solid GrayText}
+  #mini-meter div {forced-color-adjust:none;background:Highlight}
+  #mini-meter.unknown {outline-style:dashed}
+  #mini-action {outline:1px solid ButtonText}
+  #mini-action:focus-visible {outline:2px solid Highlight}
+}

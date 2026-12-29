@@ -16,6 +16,51 @@ pub enum AssetKind {
     Video,
 }
 
+/// Single-job operations available to the toolbar. The queue owner checks
+/// the live state before applying one, including when a popup is out of date.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Control {
+    Pause,
+    Resume,
+    Retry,
+}
+
+impl Control {
+    // Serde's enum representation also permits objects such as {"pause":null}.
+    // Keep the browser protocol to a single literal operation string.
+    fn read<'de, D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let operation = String::deserialize(d)?;
+        Self::deserialize(serde::de::value::StrDeserializer::new(&operation))
+    }
+
+    pub(crate) fn allows(self, status: crate::model::Status) -> bool {
+        use crate::model::Status::*;
+        match self {
+            Self::Pause => matches!(
+                status,
+                Queued | Connecting | Downloading | Retrying | Verifying
+            ),
+            Self::Resume => status == Paused,
+            Self::Retry => status == Failed,
+        }
+    }
+}
+
+pub(crate) fn valid_job_id(id: Uuid) -> bool {
+    id.get_version() == Some(uuid::Version::Random) && id.get_variant() == uuid::Variant::RFC4122
+}
+
+// Accept exactly the format returned in a queue row. Apply this to both the
+// native frame and the desktop inbox, even if a caller skips frame parsing.
+pub(crate) fn job_id<'de, D: Deserializer<'de>>(d: D) -> Result<Uuid, D::Error> {
+    let raw = String::deserialize(d)?;
+    Uuid::parse_str(&raw)
+        .ok()
+        .filter(|id| valid_job_id(*id) && id.to_string() == raw)
+        .ok_or_else(|| serde::de::Error::custom("Invalid download ID"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Request {
@@ -25,6 +70,14 @@ pub enum Request {
     Show,
     #[serde(deserialize_with = "empty_fields")]
     Overview,
+    #[serde(deserialize_with = "empty_fields")]
+    Queue,
+    Control {
+        #[serde(deserialize_with = "job_id")]
+        id: Uuid,
+        #[serde(deserialize_with = "Control::read")]
+        operation: Control,
+    },
     /// An opaque ID generated in the extension. The only answer is a boolean.
     Receipt {
         delivery: Uuid,
@@ -105,11 +158,7 @@ pub fn read(mut reader: impl Read) -> Result<Request> {
     }
     | Request::Receipt { delivery: id } = &request
     {
-        ensure!(
-            id.get_version() == Some(uuid::Version::Random)
-                && id.get_variant() == uuid::Variant::RFC4122,
-            "Invalid delivery ID"
-        );
+        ensure!(valid_job_id(*id), "Invalid delivery ID");
     }
     Ok(request)
 }
@@ -161,6 +210,10 @@ mod tests {
             json!({"action": "ping"}),
             json!({"action": "show"}),
             json!({"action": "overview"}),
+            json!({"action": "queue"}),
+            json!({"action": "control", "operation": "pause", "id": Uuid::new_v4()}),
+            json!({"action": "control", "operation": "resume", "id": Uuid::new_v4()}),
+            json!({"action": "control", "operation": "retry", "id": Uuid::new_v4()}),
             json!({"action": "add", "url": "https://example.org/a"}),
             json!({"action": "asset", "url": "https://example.org/1", "kind": "image"}),
             json!({"action": "asset", "url": "https://example.org/2", "kind": "video"}),
@@ -190,6 +243,52 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn queue_requests_are_strictly_scoped_to_one_valid_job() {
+        let id = Uuid::new_v4();
+        let read_value = |v| read(&frame(&serde_json::to_vec(&v).unwrap())[..]);
+        for bad in [
+            json!({"action":"queue","history":true}),
+            json!({"action":"queue","id":id}),
+            json!({"action":"control","operation":"pause"}),
+            json!({"action":"control","operation":"pause","ids":[id]}),
+            json!({"action":"control","operation":"pause","id":id,"url":"private-token"}),
+            json!({"action":"control","operation":"pause_all","id":id}),
+            json!({"action":"control","operation":"remove","id":id}),
+            json!({"action":"control","operation":"open","id":id}),
+            json!({"action":"control","operation":{"pause":null},"id":id}),
+            json!({"action":"control","operation":0,"id":id}),
+            json!({"action":"control","operation":"resume","id":id.simple().to_string()}),
+            json!({"action":"control","operation":"resume","id":"private-token"}),
+            json!({"action":"control","operation":"resume","id":Uuid::nil()}),
+            json!({"action":"control","operation":"resume","id":"99999999-9999-4999-0999-999999999999"}),
+            json!({"action":"control","operation":"retry","id":"99999999-9999-5999-8999-999999999999"}),
+        ] {
+            let err = read_value(bad).unwrap_err();
+            assert!(!format!("{err:#}").contains("private-token"));
+        }
+    }
+
+    #[test]
+    fn toolbar_controls_require_the_expected_current_state() {
+        use crate::model::Status::*;
+        for state in [Queued, Connecting, Downloading, Retrying, Verifying] {
+            assert!(Control::Pause.allows(state));
+            assert!(!Control::Resume.allows(state) && !Control::Retry.allows(state));
+        }
+        assert!(Control::Resume.allows(Paused));
+        assert!(Control::Retry.allows(Failed));
+        assert!(!Control::Resume.allows(Failed) && !Control::Retry.allows(Paused));
+        assert!(!Control::Pause.allows(Paused) && !Control::Pause.allows(Failed));
+        for state in [Scheduled, Pausing, Completed] {
+            assert!(
+                ![Control::Pause, Control::Resume, Control::Retry]
+                    .into_iter()
+                    .any(|op| op.allows(state))
+            );
+        }
     }
 
     #[test]

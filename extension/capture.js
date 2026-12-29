@@ -87,6 +87,8 @@ const RillCapture = (() => {
       !(/^https:/i.test(item.url) && /^http:/i.test(item.finalUrl)) &&
       !/^chrome-extension:/i.test(item.referrer) &&
       (item.danger === "safe" || item.danger === "deepScannedSafe") &&
+      (typeof RILL_STORE_BUILD === "undefined" ||
+        ![item.url, item.finalUrl, item.referrer].some(excludedDownload)) &&
       webAddress(item.url) &&
       (!item.finalUrl || webAddress(item.finalUrl))
     );

@@ -18,6 +18,8 @@ let source = null;
 let connection = "checking";
 let hasMedia = false;
 let hasQueue = false;
+let hasControls = false;
+let viewingQueue = false;
 let inspection = null;
 let sending = false;
 let sent = false;
@@ -83,7 +85,9 @@ function render() {
   const status = byId("connection");
   status.dataset.state = connection;
   byId("open-queue").hidden = connection !== "online" || !hasQueue;
-  if (connection !== "online") byId("activity").hidden = true;
+  byId("queue-toggle").hidden = connection !== "online" || !hasControls;
+  byId("queue-toggle").disabled = sending;
+  if (connection !== "online" || viewingQueue) byId("activity").hidden = true;
   updateText("connection", { checking: "Connecting…", online: "Connected", offline: "Offline" }[connection]);
   byId("notice").hidden = !copy;
   updateText(
@@ -157,6 +161,7 @@ async function connect() {
   connection = reply?.ok === true ? "online" : "offline";
   hasMedia = reply?.media === true;
   hasQueue = reply?.queue === true;
+  hasControls = hasQueue && reply?.controls === true && chrome.extension?.inIncognitoContext === false;
   byId("connection").title = reply?.version ? "Rill " + reply.version : "";
   if (reply?.ok && reply.version) void checkLocalUpdate(reply.version);
   render();
@@ -187,14 +192,16 @@ byId("apply-update").addEventListener("click", event => {
   chrome.runtime.reload();
 });
 
+// One timer and one generation for the two views. Ignore late reads after
+// switching views, hiding the popup or changing a download.
 let observation;
-let reading = false;
+let generation = 0;
 async function observeQueue() {
   clearTimeout(observation);
-  if (!hasQueue || document.hidden || reading || connection !== "online") return;
-  reading = true;
+  if (!hasQueue || document.hidden || viewingQueue || connection !== "online") return;
+  const read = ++generation;
   const reply = await native({ action: "overview" }, 4500);
-  reading = false;
+  if (read !== generation || document.hidden || connection !== "online") return;
   const state = reply?.activity;
   const active = state?.active;
   const show = Number.isSafeInteger(active) && active > 0 && connection === "online";
@@ -212,18 +219,193 @@ async function observeQueue() {
   if (!document.hidden) observation = setTimeout(observeQueue, 2000);
 }
 
+// Only this extension page receives rows, directly from the local host.
+// Nothing from this view goes to storage, the worker or a content script.
+const queueStates = {
+  queued: ["Queued", "Pause"],
+  connecting: ["Connecting", "Pause"],
+  downloading: ["Downloading", "Pause"],
+  retrying: ["Retrying", "Pause"],
+  verifying: ["Finishing", "Pause"],
+  pausing: ["Pausing", null],
+  paused: ["Paused", "Resume"],
+  failed: ["Failed", "Retry"],
+};
+const rows = new Map();
+const queueToggle = byId("queue-toggle");
+const queueRefresh = byId("queue-refresh");
+let changing = false;
+
+function validRow(job) {
+  const bytes = n => Number.isInteger(n) && n >= 0;
+  return typeof job?.id === "string" &&
+    /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(job.id) &&
+    typeof job.name === "string" && job.name.trim() && job.name.length <= 180 &&
+    !/[\\/:*?"<>|\x00-\x1f\x7f-\x9f\u2028-\u202e\u2060-\u206f]/.test(job.name) &&
+    typeof job.status === "string" && Object.hasOwn(queueStates, job.status) &&
+    bytes(job.done) && (job.total === null || bytes(job.total)) && bytes(job.speed);
+}
+
+function sizeLabel(bytes) {
+  const units = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) {
+    bytes /= 1024;
+    i++;
+  }
+  return Number(bytes.toFixed(i && bytes < 100 ? 1 : 0)) + " " + units[i];
+}
+
+function queueNote(text, error = false) {
+  byId("queue-note").dataset.tone = error ? "error" : "info";
+  updateText("queue-note", text);
+}
+
+function newRow(id) {
+  const item = byId("queue-row").content.firstElementChild.cloneNode(true);
+  const row = {
+    item,
+    name: item.querySelector(".queue-name"),
+    button: item.querySelector("button"),
+    progress: item.querySelector("progress"),
+    state: item.querySelector(".queue-state"),
+    stats: item.querySelector(".queue-stats"),
+  };
+  row.button.addEventListener("click", event => {
+    if (event.isTrusted && rows.get(id) === row) void controlDownload(id, row);
+  });
+  rows.set(id, row);
+  byId("queue-list").append(item);
+  return row;
+}
+
+function displayRows(items, more = false) {
+  // Keep focus, scroll position and button identity across progress updates.
+  const ids = new Set(items.map(job => job.id));
+  for (const [id, row] of rows) {
+    if (ids.has(id)) continue;
+    row.item.remove();
+    rows.delete(id);
+  }
+  for (const job of items) {
+    const row = rows.get(job.id) || newRow(job.id);
+    const [status, action] = queueStates[job.status];
+    row.item.dataset.state = job.status;
+    row.name.textContent = row.name.title = job.name;
+    row.state.textContent = status;
+    row.operation = action?.toLowerCase();
+    row.button.textContent = action || "Wait…";
+    row.button.disabled = !action;
+    row.button.setAttribute("aria-label", (action || status) + " " + job.name);
+    row.progress.setAttribute("aria-label", "Progress for " + job.name);
+    const stats = [];
+    if (job.total) {
+      const percent = Math.min(100, Math.floor(100 * job.done / job.total));
+      row.progress.value = percent;
+      stats.push(percent + "%", sizeLabel(job.done) + " of " + sizeLabel(job.total));
+    } else {
+      row.progress.removeAttribute("value");
+      stats.push(sizeLabel(job.done));
+    }
+    if (job.speed) stats.push(sizeLabel(job.speed) + "/s");
+    row.stats.textContent = stats.join(" · ");
+  }
+  byId("queue-more").hidden = !more;
+}
+
+async function readDownloads(warning = "") {
+  if (!viewingQueue || document.hidden) return;
+  clearTimeout(observation);
+  const read = ++generation;
+  queueRefresh.disabled = true;
+  const reply = await native({ action: "queue" }, 4500);
+  if (read !== generation || document.hidden) return;
+  queueRefresh.disabled = changing = false;
+  const view = reply?.queue;
+  if (reply?.ok === true && view === null) {
+    displayRows([], true);
+    queueNote("Rill is closed. Open it to manage downloads.");
+    return;
+  }
+  if (reply?.ok !== true || !Array.isArray(view?.items) || view.items.length > 24 ||
+      !view.items.every(validRow) || new Set(view.items.map(job => job.id)).size !== view.items.length ||
+      typeof view.more !== "boolean") {
+    displayRows([], true);
+    queueNote(warning || "Couldn’t read downloads. Try Refresh.", true);
+    return;
+  }
+  displayRows(view.items, view.more);
+  queueNote(warning || (view.items.length ? "" : "No active, paused or failed downloads."), !!warning);
+  if (view.items.some(job => !["paused", "failed"].includes(job.status))) {
+    observation = setTimeout(readDownloads, 2000);
+  }
+}
+
+async function controlDownload(id, row) {
+  if (!viewingQueue || document.hidden || changing || !row.operation) return;
+  clearTimeout(observation);
+  const request = ++generation;
+  const focused = document.activeElement === row.button;
+  changing = queueRefresh.disabled = true;
+  for (const entry of rows.values()) entry.button.disabled = true;
+  row.button.textContent = "Wait…";
+  queueNote("");
+  const reply = await native({ action: "control", id, operation: row.operation });
+  if (request !== generation || document.hidden) return;
+  // Never replay an unconfirmed command. Read the actual state, even when
+  // the target finished, changed or was removed while this view was open.
+  await readDownloads(reply?.ok !== true || typeof reply.changed !== "boolean"
+    ? "Rill didn’t confirm the change. Check the desktop queue."
+    : reply.changed ? "" : "This download already changed in Rill.");
+  if (focused && viewingQueue && document.activeElement === document.body) {
+    (rows.get(id) === row && !row.button.disabled ? row.button : queueToggle).focus();
+  }
+}
+
+function showDownloads(open) {
+  clearTimeout(observation);
+  generation++;
+  viewingQueue = open;
+  changing = false;
+  queueToggle.setAttribute("aria-expanded", String(open));
+  updateText("queue-label", open ? "Back" : "Downloads");
+  updateText("desktop-label", open ? "Desktop" : "Open queue");
+  byId("compose").hidden = byId("preferences").hidden = open;
+  byId("queue").hidden = !open;
+  byId("activity").hidden = true;
+  displayRows([]);
+  queueNote(open ? "Reading downloads…" : "");
+  if (open) void readDownloads();
+  else if (!document.hidden) void observeQueue();
+}
+
+queueToggle.addEventListener("click", event => {
+  if (event.isTrusted && hasControls && !queueToggle.hidden && !queueToggle.disabled && !document.hidden) {
+    showDownloads(!viewingQueue);
+  }
+});
+queueRefresh.addEventListener("click", event => {
+  if (event.isTrusted && !queueRefresh.disabled) void readDownloads();
+});
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) clearTimeout(observation);
+  if (document.hidden) showDownloads(false);
   else void observeQueue();
 });
 
-byId("open-queue").addEventListener("click", async () => {
-  const button = byId("open-queue");
-  button.disabled = true;
+async function openDesktopQueue(event) {
+  const button = event.currentTarget;
+  if (!event.isTrusted || !hasQueue || button.hidden || button.disabled || document.hidden) return;
+  byId("open-queue").disabled = byId("queue-more").disabled = true;
   const reply = await native({ action: "show" }, 7000);
-  button.disabled = false;
-  if (reply?.ok !== true) failure(reply, "Couldn’t open the queue. Open Rill from the Start menu.");
-});
+  byId("open-queue").disabled = byId("queue-more").disabled = false;
+  if (reply?.ok !== true) {
+    const message = "Couldn’t open the queue. Open Rill from the Start menu.";
+    if (viewingQueue) queueNote(message, true);
+    else feedback(message);
+  }
+}
+byId("open-queue").addEventListener("click", openDesktopQueue);
+byId("queue-more").addEventListener("click", openDesktopQueue);
 
 async function inspect() {
   if (byId("inspect").disabled || !source?.site || copyOnly()) return;
@@ -277,6 +459,11 @@ async function send(event) {
   if (submit.disabled) return;
   if (!source) {
     address.setAttribute("aria-invalid", "true");
+    if (typeof RILL_STORE_BUILD !== "undefined" && excludedDownload(address.value.trim())) {
+      feedback("This site is unsupported in the Chrome Web Store edition.");
+      address.focus();
+      return;
+    }
     feedback(
       address.value.trim().length > maxLinkLength
         ? "This link is too long for Rill."
@@ -316,7 +503,8 @@ async function loadTab() {
     const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
     const link = readLink(active?.url);
     if (link?.site)
-      tab = { ...link, title: active.title?.trim() || (link.site === "X" ? "X post" : "YouTube video") };
+      tab = { ...link, title: active.title?.trim() ||
+        (typeof RILL_STORE_BUILD !== "undefined" || link.site === "X" ? "X post" : "YouTube video") };
   } catch {
     // Restricted tabs still support pasting a link.
   }
@@ -407,8 +595,10 @@ const pageScope = byId("pageScope");
 const siteButton = byId("scope-sites");
 const allButton = byId("scope-all");
 const pageSites = chrome.runtime.getManifest().optional_host_permissions.filter((origin) =>
-  /^https:\/\/(?:(?:www\.|m\.)?youtube\.com|(?:www\.)?(?:x|twitter)\.com)\/\*$/.test(origin),
+  /^https:\/\/(?:www\.)?(?:x|twitter)\.com\/\*$/.test(origin) ||
+    (typeof RILL_STORE_BUILD === "undefined" && /^https:\/\/(?:www\.|m\.)?youtube\.com\/\*$/.test(origin)),
 );
+const siteNames = typeof RILL_STORE_BUILD === "undefined" ? "YouTube and X" : "X and Twitter";
 const allSites = ["https://*/*", "http://*/*"];
 let pageState;
 let selectedScope = "sites";
@@ -424,6 +614,7 @@ async function showPageButtons(scope) {
   if (!Number.isInteger(active?.id) || active.id < 0 || active.incognito || !active.url) return;
   const url = new URL(active.url);
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return;
+  if (typeof RILL_STORE_BUILD !== "undefined" && excludedDownload(active.url)) return;
   const named = pageSites.includes(url.origin + "/*");
   if (!named && scope !== "all") return;
   await chrome.scripting.executeScript({
@@ -479,7 +670,7 @@ async function pageSetting(event) {
       }
       if (!grant.value) {
         error.textContent = scope === "all" && pageState?.enabled && pageState.scope === "sites"
-          ? "Access wasn’t granted. Download buttons are still on YouTube and X."
+          ? `Access wasn’t granted. Download buttons are still on ${siteNames}.`
           : "Site access wasn’t granted. Choose Allow when Chrome asks.";
         return;
       }
@@ -491,7 +682,7 @@ async function pageSetting(event) {
     permissionChanged = false;
     if (!result.ok) {
       error.textContent = pageState.enabled && pageState.scope === "sites" && scope === "all"
-        ? "Chrome kept access on YouTube and X. Click All websites and choose Allow."
+        ? `Chrome kept access on ${siteNames}. Click All websites and choose Allow.`
         : "Rill couldn’t save site access. Reload Rill at chrome://extensions and try again.";
       return;
     }
@@ -507,7 +698,7 @@ async function pageSetting(event) {
     if (permissionChanged) {
       const latest = await chrome.runtime.sendMessage({ type: "rill-pages" }).catch(() => null);
       pageState = { enabled: latest?.enabled === true, scope: latest?.scope === "all" && latest.enabled ? "all" : "sites" };
-      if (!pageState.enabled) error.textContent = "All websites access removed. Turn on Download buttons to allow YouTube and X.";
+      if (!pageState.enabled) error.textContent = `All websites access removed. Turn on Download buttons to allow ${siteNames}.`;
     }
     if (pageState) {
       pages.checked = pageState.enabled;

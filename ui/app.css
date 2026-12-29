@@ -332,6 +332,10 @@ span.optional {font-size:12px;font-weight:450;color:var(--muted)}
 .step p {margin-top:4px;font-size:12.5px}
 .step .flex {margin-top:10px}
 #setup-edge {margin:5px 0 -3px -5px}
+.store-setup { margin-bottom: 12px; }
+#fresh-url { width: 100%; }
+[data-modal="renew"] .lbl { margin-top: 16px; }
+#renew-link { margin-top: 4px; }
 .manual-setup {margin-top:7px;color:var(--accent);font-size:12.5px}
 .manual-setup summary {cursor:pointer;width:fit-content;border-radius:3px}
 .step bdi {color:var(--text);font-weight:600}

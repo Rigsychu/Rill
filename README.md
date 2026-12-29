@@ -21,17 +21,19 @@
 
 ![The Rill queue in Ocean, showing active, paused and completed downloads with a live speed graph](docs/images/queue.png)
 
+**New in [0.5.0](CHANGELOG.md)** · Rill can split a slow range between connections, use multiple mirrors and recover a partial download when its link expires. You can also pick individual files from ZIPs and torrents, manage the queue from your browser and keep a small progress window on top.
+
 ## Get started
 
 1. **[Run the Windows installer](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Setup.exe).** Select **Add YouTube and X media tools** if you want video quality choices, audio extraction or GIFs. This downloads about 150 MB from the upstream projects on GitHub and verifies the files. This option gives you the full edition. Core installs offline.
 2. Choose **Install and open Rill**. Press <kbd>Ctrl</kbd> + <kbd>N</kbd> to add a link or a torrent. Paste a batch with <kbd>Ctrl</kbd> + <kbd>V</kbd> or import a text file with <kbd>Ctrl</kbd> + <kbd>O</kbd>.
 3. Want browser downloads to go straight to Rill? [Connect the included extension](#connect-your-browser).
 
-Rill needs Windows x64 and the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). The installer is unsigned and intended for a fresh install. It leaves an existing installation alone. The [portable Core ZIP](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Core-Windows-x64.zip) includes the extension, direct file downloads, torrents and magnets. Extract the whole folder before running `Rill.exe`.
+Rill needs Windows x64 and the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). The installer is unsigned and intended for a fresh install. It leaves an existing installation alone. The [portable Core ZIP](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Core-Windows-x64.zip) includes the extension, direct file downloads, torrents and magnets. Extract the whole folder before running `Rill.exe`. If you already use Rill, follow the [update instructions](docs/GUIDE.md#updating-from-042).
 
 ## Connect your browser
 
-The extension comes with Rill. Load it once in Chrome, Edge or Helium.
+The Windows packages include the full extension. Load it once in Chrome, Edge or Helium. The separate Chrome Web Store edition is awaiting publication and excludes YouTube. Use one copy at a time.
 
 1. In Rill, open **Browser extension** and choose **Set up Chrome** (also for Helium) or **Set up Edge instead**. Rill copies the extensions page address and selects the right folder in Explorer.
 2. Paste the address into your browser and press **Enter**. Turn on **Developer mode**, then drag the selected folder onto the page. You can also choose **Load unpacked** and select the same folder.
@@ -50,6 +52,20 @@ The extension comes with Rill. Load it once in Chrome, Edge or Helium.
   </tr>
 </table>
 
+<table>
+  <tr>
+    <td width="45%" valign="top">
+      <img src="docs/images/browser-queue.png" alt="Downloads view in the toolbar with Pause and Resume controls" width="368">
+    </td>
+    <td valign="top">
+      <h3>Keep your tab open</h3>
+      <p>Click <strong>Downloads</strong> in the toolbar popup to pause, resume or retry individual transfers. The list shows up to 24 unfinished items in a regular browser window.</p>
+      <p>On the desktop, press <kbd>Ctrl</kbd> + <kbd>M</kbd> for a small always-on-top window. Switch files with the arrows or click a name to jump to the full queue.</p>
+      <img src="docs/images/mini.png" alt="A single transfer in Rill’s always-on-top mini window" width="376">
+    </td>
+  </tr>
+</table>
+
 **Why does Chrome show “Cancelled”?** Rill pauses an eligible browser transfer, checks the link and saves the job. Once Rill confirms, the extension cancels Chrome’s copy. If confirmation fails, it tries to resume in the browser. Check both queues before retrying.
 
 **Already connected?** After updating the files, choose **Apply update** in the extension popup or **Reload** on the extensions page, then refresh open media tabs. See the [extension guide](extension/README.md) for permissions and troubleshooting.
@@ -58,14 +74,30 @@ The extension comes with Rill. Load it once in Chrome, Edge or Helium.
 
 | When you want to… | In Rill |
 | --- | --- |
+| Download from several servers | In **New download → Mirrors & SHA-256**, enter up to four alternate links to the same file. Add the publisher’s hash when available. |
+| Rescue an expired link | Right-click a paused or failed partial download and choose **Refresh download link**. Rill checks the replacement before reusing any bytes. |
+| Save just a few files | Use **Choose files** for a compatible remote ZIP or magnet, or open a local torrent file and select what you need. |
+| Sort downloads automatically | Add a rule under **Settings → Folders** for a website, a file type or both. The first matching rule wins. |
 | Finish one file sooner | Right-click it and choose **Finish this first**. Rill gives it priority over other resumable transfers. |
 | See what’s slowing down | Click the filename to inspect individual ranges. Point at the speed graph to check the last minute. |
 | Leave bandwidth for a call | Set a speed cap or pick **1 MB/s for 15 minutes**. |
 | Check a file before opening it | Add the publisher’s SHA-256 when starting a direct download. Rill checks it before saving the final file. |
 | Follow downloads in the background | Each active file gets a tray percentage and a color matching the corner of its file icon. Click it to find that row. |
-| Download a torrent | Paste a v1 magnet or select a `.torrent` file. Uploading starts off. You can enable it and cap it per torrent. Sharing stops when the download finishes. |
+| Download a torrent | Paste a v1 magnet or select a `.torrent` file. Uploads are off by default. Enabling them applies to all active torrents, with a per-torrent rate limit. Sharing stops when the download finishes. |
 
 Rill starts with eight connections per file and three simultaneous files. Parallel transfers and resume depend on the server’s range support and file version. Extra connections cannot overcome every server or network limit.
+
+## Videos and playlists
+
+With the optional media tools, paste a public YouTube playlist in **New download** and select **Choose videos**. Rill checks up to 500 entries. Each selected video gets its own place in the queue.
+
+For one supported YouTube video or X post, click **Check qualities → Trim & subtitles** to keep a clip or embed an available subtitle track. Trimming downloads the full source first and encodes the selected interval locally. See the [media guide](docs/GUIDE.md#video-playlists-audio-and-gifs) for formats and limits.
+
+## Download history
+
+Open **More actions → Download statistics** to see completed files by day over the last 7, 30 or 90 days. Switch between file count and total size, then use the arrow keys to explore the chart. These figures come from entries still in your queue and exclude repeat traffic from retries.
+
+![Download statistics in Harbor with daily totals and a breakdown by status, type and source](docs/images/statistics.png)
 
 ## Make it yours
 
@@ -76,9 +108,9 @@ Open **Settings → Appearance**. Pick from ten themes, match Windows or change 
 ## Privacy and limits
 
 - The extension talks to the local Rill app through native messaging. It sends the addresses needed for a handoff. It does not import browser cookies or authorization headers. Links that rely on a signed-in session can fail.
-- Media tools support individual public videos and posts. Available resolutions depend on the source. Protected media, live broadcasts and sign-in-only content are unsupported. Only download and share material you have permission to use.
+- Media tools support public videos, YouTube playlists and X posts. Available resolutions depend on the source. Protected media, live broadcasts and sign-in-only content are unsupported. Only download and share material you have permission to use.
 - Torrent peers and trackers can see your IP address even with uploads disabled. Rill supports BitTorrent v1 and hybrid magnets with a v1 hash.
-- Queue history and settings stay in your Windows profile. The screenshots above use sample files. Read the [extension privacy details](scripts/store/privacy.html) and the [desktop guide](docs/GUIDE.md#data-and-removal).
+- Queue history and settings stay in your Windows profile. The screenshots above use sample files. Read the [extension privacy details](docs/PRIVACY.md) and the [desktop guide](docs/GUIDE.md#data-and-removal).
 
 ## Build from source
 
@@ -90,6 +122,10 @@ cargo build --locked --bins
 ```
 
 The [build and test guide](docs/GUIDE.md#build-and-test) covers local fixtures, the browser bridge, packaging and optional media helpers. See the [changelog](CHANGELOG.md) for release highlights.
+
+## Acknowledgments
+
+Thanks to [anefzaoui](https://github.com/anefzaoui) for [Mister Download Manager](https://github.com/anefzaoui/misterdownloadmanager). Its approach to mirrors, file selection and queue controls inspired features in Rill 0.5.0. Rill implements them independently in its Rust engine and Windows interface.
 
 ## License
 

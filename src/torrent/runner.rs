@@ -1,8 +1,9 @@
 //! One lazy rqbit session per running torrent. There is no web API, persistent
 //! peer database, port forwarding, LAN multicast or post-completion seeding.
 use super::{
-    cached_source,
+    Info, cached_source,
     metadata::{self, Manifest},
+    selection::{OVERLAP, Selection},
     write_source,
 };
 use crate::{
@@ -12,8 +13,8 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, Session, SessionOptions,
-    TorrentStatsState, limits::LimitsConfig,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse, Session,
+    SessionOptions, TorrentStatsState, limits::LimitsConfig,
 };
 use std::{
     collections::HashSet,
@@ -22,7 +23,7 @@ use std::{
     num::NonZeroU32,
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -80,30 +81,57 @@ impl Control {
 
 struct Source {
     meta: Manifest,
+    available: usize,
+    size: u64,
+    selection: Option<Arc<Selection>>,
     bytes: Vec<u8>,
     peers: Vec<SocketAddr>,
 }
 
-fn source(job: &Job, bytes: Vec<u8>, peers: Vec<SocketAddr>) -> Result<Source> {
-    let meta = metadata::parse(&bytes)?;
+fn checked(bytes: &[u8], hash: &str) -> Result<Manifest> {
+    let meta = metadata::parse(bytes)?;
     ensure!(
-        job.torrent
-            .as_ref()
-            .is_some_and(|info| info.hash == meta.hash),
+        hash == meta.hash,
         "Torrent metadata doesn't match the requested download"
     );
-    Ok(Source { meta, bytes, peers })
+    Ok(meta)
 }
 
-fn describe(live: &Live, meta: &Manifest) {
+fn source(info: &Info, bytes: Vec<u8>, peers: Vec<SocketAddr>) -> Result<Source> {
+    let mut meta = checked(&bytes, &info.hash)?;
+    let available = meta.files.len();
+    let selection = if let Some(indices) = &info.selected {
+        ensure!(
+            meta.multi && indices.len() == info.files && info.available == available,
+            "The saved file selection doesn't match this torrent"
+        );
+        Some(Arc::new(Selection::apply(&mut meta, indices)?))
+    } else {
+        None
+    };
+    let size = meta.files.iter().map(|file| file.size).sum();
+    Ok(Source {
+        meta,
+        available,
+        size,
+        selection,
+        bytes,
+        peers,
+    })
+}
+
+fn describe(live: &Live, source: &Source) {
+    let meta = &source.meta;
     live.update(|j| {
         if let Some(t) = &mut j.torrent {
             t.files = meta.files.len();
+            t.available = source.available;
             t.multi = meta.multi;
             t.private = meta.private;
         }
         j.set_name(meta.name.clone());
-        j.total = Some(meta.total);
+        j.total = Some(source.size);
+        j.done = j.done.min(source.size);
         j.resumable = true;
     });
 }
@@ -147,7 +175,7 @@ async fn session(root: &Path, policy: Policy, allow_dht: bool) -> Result<Arc<Ses
         })
 }
 
-async fn resolve(session: &Arc<Session>, job: &Job, payload: &Path) -> Result<Source> {
+async fn lookup(session: &Arc<Session>, link: &str, payload: &Path) -> Result<ListOnlyResponse> {
     let options = AddTorrentOptions {
         list_only: true,
         output_folder: Some(
@@ -160,7 +188,7 @@ async fn resolve(session: &Arc<Session>, job: &Job, payload: &Path) -> Result<So
     };
     let answer = time::timeout(
         Duration::from_secs(150),
-        session.add_torrent(AddTorrent::from_url(job.url.clone()), Some(options)),
+        session.add_torrent(AddTorrent::from_url(link.to_owned()), Some(options)),
     )
     .await
     .context("No peer returned the torrent details in time. Retry when a peer is available.")?
@@ -170,7 +198,55 @@ async fn resolve(session: &Arc<Session>, job: &Job, payload: &Path) -> Result<So
     let AddTorrentResponse::ListOnly(list) = answer else {
         bail!("Missing torrent metadata")
     };
-    let resolved = source(job, list.torrent_bytes.to_vec(), list.seen_peers)?;
+    Ok(list)
+}
+
+static PREVIEW: Mutex<Option<CancellationToken>> = Mutex::new(None);
+
+/// A dialog owns one lookup. Closing it or starting a new lookup stops the
+/// old peer discovery, without changing permissions on any active transfer.
+pub fn cancel_magnet_preview() {
+    if let Some(old) = PREVIEW.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        old.cancel();
+    }
+}
+
+/// Explicitly requested metadata lookup. Never queue a job, create payload
+/// files, enable uploads or persist tracker data before confirmation.
+pub async fn preview_magnet(raw: &str) -> Result<serde_json::Value> {
+    let (link, hash, _) = metadata::magnet(raw.trim())?;
+    let cancel = CancellationToken::new();
+    if let Some(old) = PREVIEW
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .replace(cancel.clone())
+    {
+        old.cancel();
+    }
+    let root =
+        tempfile::tempdir().context("Couldn't prepare a temporary folder for the preview")?;
+    let policy = Policy {
+        upload: false,
+        cap: None,
+        down: None,
+    };
+    let session = session(root.path(), policy, allow_dht(None, &link)).await?;
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(anyhow::anyhow!("Torrent preview cancelled")),
+        result = lookup(&session, &link, root.path()) => result,
+    };
+    session.stop().await;
+    let bytes = result?.torrent_bytes.to_vec();
+    let meta = checked(&bytes, &hash)?;
+    ensure!(!cancel.is_cancelled(), "Torrent preview cancelled");
+    Ok(super::remember(bytes, meta, Some(link)))
+}
+
+async fn resolve(session: &Arc<Session>, job: &Job, payload: &Path) -> Result<Source> {
+    let list = lookup(session, &job.url, payload).await?;
+    let info = job.torrent.as_ref().context("Invalid torrent job")?;
+    let resolved = source(info, list.torrent_bytes.to_vec(), list.seen_peers)?;
     write_source(job, &resolved.bytes)?;
     Ok(resolved)
 }
@@ -183,6 +259,10 @@ fn pin_directory(path: &Path) -> Result<fs::File> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
         Err(e) => return Err(e.into()),
     }
+    pin_existing(path)
+}
+
+fn pin_existing(path: &Path) -> Result<fs::File> {
     let pin = fs::File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -196,28 +276,53 @@ fn pin_directory(path: &Path) -> Result<fs::File> {
     Ok(pin)
 }
 
-fn prepare_files(root: &Path, meta: &Manifest) -> Result<Vec<fs::File>> {
-    let mut pins = vec![pin_directory(root)?];
+/// Prevent replacing a validated leaf with a link between preflight and
+/// rqbit's open. Never truncate an interrupted file or follow a reparse point.
+fn pin_file(path: &Path, expected: u64, pins: &mut Vec<fs::File>) -> Result<u64> {
+    let mut options = fs::File::options();
+    options
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let pin = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            options.create_new(true).write(true).open(path)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(work::regular(path)?, "Expected a regular torrent file");
+    let existing = pin.metadata()?.len();
+    ensure!(
+        existing <= expected,
+        "A partial torrent file has an unexpected size"
+    );
+    pins.push(pin);
+    Ok(expected - existing)
+}
+
+fn prepare_files(root: &Path, meta: &Manifest, overlap: u64) -> Result<Vec<fs::File>> {
+    let stage = root.parent().context("Missing torrent staging folder")?;
+    let mut pins = vec![pin_existing(stage)?, pin_directory(root)?];
     let mut dirs = HashSet::new();
     let mut files = HashSet::new();
-    let mut needed = meta.total;
-    for (name, length) in &meta.files {
+    let mut needed = 0;
+    let sidecar = stage.join(OVERLAP);
+    if overlap > 0 {
+        needed += pin_file(&sidecar, overlap, &mut pins)?;
+    } else {
+        ensure!(!work::regular(&sidecar)?, "Unexpected torrent overlap data");
+    }
+    for file in &meta.files {
         let mut dir = root.to_path_buf();
-        for level in name.parent().into_iter().flat_map(Path::iter) {
+        for level in file.path.parent().into_iter().flat_map(Path::iter) {
             dir.push(level);
             if dirs.insert(dir.clone()) {
                 pins.push(pin_directory(&dir)?);
             }
         }
-        let path = root.join(name);
-        if work::regular(&path)? {
-            let existing = fs::metadata(&path)?.len();
-            ensure!(
-                existing <= *length,
-                "A partial torrent file has an unexpected size"
-            );
-            needed = needed.saturating_sub(existing);
-        }
+        let path = root.join(&file.path);
+        needed += pin_file(&path, file.size, &mut pins)?;
         files.insert(path);
     }
     for dir in dirs.iter().map(PathBuf::as_path).chain([root]) {
@@ -251,10 +356,22 @@ async fn pump(
     initial: Policy,
     cancel: &CancellationToken,
 ) -> Result<Exit> {
+    // The selected-file storage adapter keeps shared fragments in the
+    // staging root, alongside (never within) the publishable folder.
+    let output = if source.selection.is_some() {
+        payload.parent().context("Missing torrent staging folder")?
+    } else {
+        payload
+    };
     let options = AddTorrentOptions {
         overwrite: true, // Only inside our per-job, pre-checked staging directory.
+        only_files: source
+            .selection
+            .as_ref()
+            .map(|selection| selection.ids.clone()),
+        storage_factory: source.selection.as_ref().map(Selection::storage),
         output_folder: Some(
-            payload
+            output
                 .to_str()
                 .context("Invalid torrent folder")?
                 .to_owned(),
@@ -298,15 +415,23 @@ async fn pump(
             .live
             .as_ref()
             .map_or(0, |s| s.snapshot.peer_stats.live as usize);
+        // Piece totals include padding and skipped bytes on both boundaries.
+        // Per-file counters report verified bytes in the actual output.
+        let done: u64 = source
+            .meta
+            .files
+            .iter()
+            .filter_map(|file| stats.file_progress.get(file.id).map(|&n| n.min(file.size)))
+            .sum();
         live.update(|j| {
             j.connections = peers;
             if let Some(t) = j.torrent.as_mut() {
                 t.uploaded = base.saturating_add(stats.uploaded_bytes);
                 t.up_speed = stats.live.as_ref().map_or(0, |s| s.upload_speed.as_bytes());
             }
-            j.total = Some(stats.total_bytes);
+            j.total = Some(source.size);
             if !checking {
-                j.done = stats.progress_bytes.min(stats.total_bytes);
+                j.done = if stats.finished { source.size } else { done };
             }
             j.status = if stats.finished {
                 Status::Verifying
@@ -330,11 +455,11 @@ async fn pump(
 }
 
 fn publish(job: Job, meta: Manifest, payload: PathBuf) -> Result<Published> {
-    let size = meta.files.iter().map(|(_, size)| *size).sum();
-    for (relative, expected) in &meta.files {
-        let file = payload.join(relative);
+    let size = meta.files.iter().map(|file| file.size).sum();
+    for member in &meta.files {
+        let file = payload.join(&member.path);
         ensure!(
-            work::regular(&file)? && fs::metadata(&file)?.len() == *expected,
+            work::regular(&file)? && fs::metadata(&file)?.len() == member.size,
             "A torrent file is missing or incomplete"
         );
     }
@@ -346,7 +471,7 @@ fn publish(job: Job, meta: Manifest, payload: PathBuf) -> Result<Published> {
             !work::regular(&dest)?,
             "A staged torrent is already waiting to be saved"
         );
-        storage::retry_lock(|| fs::rename(payload.join(&meta.files[0].0), &dest))?;
+        storage::retry_lock(|| fs::rename(payload.join(&meta.files[0].path), &dest))?;
         work::publish(&job, &dest, &meta.name, None)
     }
 }
@@ -357,23 +482,23 @@ pub(crate) async fn download(
     control: Control,
     cancel: &CancellationToken,
 ) -> Result<Option<Published>> {
-    let payload = job.temp().join("torrent-data");
+    let payload = job.temp().join(super::DATA);
     let info = job.torrent.as_ref().context("Invalid torrent job")?;
     let mut src = cached_source(job)?
-        .map(|bytes| source(job, bytes, vec![]))
+        .map(|bytes| source(info, bytes, vec![]))
         .transpose()?;
     ensure!(
         src.is_some() || !info.from_file,
         "The saved torrent metadata is missing. Choose the .torrent file again."
     );
     if let Some(s) = &src {
-        describe(live, &s.meta);
+        describe(live, s);
         let recovered = live.get();
         if let Some(receipt) = work::receipt(&recovered) {
             return Ok(Some(receipt));
         }
         if let Some((staged, name)) = work::awaiting_publish(&recovered) {
-            let size = s.meta.files.iter().map(|(_, size)| *size).sum();
+            let size = s.size;
             return tokio::task::spawn_blocking(move || {
                 if recovered.torrent.as_ref().is_some_and(|t| t.multi) {
                     work::publish_folder(&recovered, &staged, &name, size)
@@ -389,7 +514,7 @@ pub(crate) async fn download(
         let pending = job.temp().join("torrent.bin");
         if !s.meta.multi && work::regular(&pending)? {
             let _root = pin_directory(&payload)?;
-            let partial = payload.join(&s.meta.files[0].0);
+            let partial = payload.join(&s.meta.files[0].path);
             ensure!(
                 !work::regular(&partial)?,
                 "Conflicting torrent partial files"
@@ -401,6 +526,17 @@ pub(crate) async fn download(
     loop {
         if cancel.is_cancelled() {
             return Ok(None);
+        }
+        if let Some(source) = &src
+            && source.size == 0
+        {
+            // A nonempty selection of empty files needs no peers or pieces.
+            let (root, manifest) = (payload.clone(), source.meta.clone());
+            tokio::task::spawn_blocking(move || prepare_files(&root, &manifest, 0)).await??;
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            break;
         }
         let policy = *changes.borrow_and_update();
         live.update(|j| {
@@ -428,17 +564,20 @@ pub(crate) async fn download(
                     _ = cancel.cancelled() => return Ok(Exit::Pause),
                     result = resolve(&session, job, &payload) => result?,
                 };
-                describe(live, &obtained.meta);
+                describe(live, &obtained);
                 let private = obtained.meta.private;
+                let empty = obtained.size == 0;
                 src = Some(obtained);
                 let want_dht = !private && std::env::var_os("RILL_TORRENT_NO_DHT").is_none();
-                if session.get_dht().is_some() != want_dht {
+                if empty || session.get_dht().is_some() != want_dht {
                     return Ok(Exit::Reconnect);
                 }
             }
             let source = src.as_ref().context("Missing torrent details")?;
             let (root, manifest) = (payload.clone(), source.meta.clone());
-            pins = tokio::task::spawn_blocking(move || prepare_files(&root, &manifest)).await??;
+            let overlap = source.selection.as_ref().map_or(0, |s| s.overlap);
+            pins = tokio::task::spawn_blocking(move || prepare_files(&root, &manifest, overlap))
+                .await??;
             if cancel.is_cancelled() {
                 return Ok(Exit::Pause);
             }
@@ -478,7 +617,11 @@ pub(crate) async fn download(
 
 #[cfg(test)]
 mod tests {
-    use super::allow_dht;
+    use super::{allow_dht, cancel_magnet_preview, preview_magnet};
+    use tokio::{
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
 
     #[test]
     fn magnet_uses_its_tracker_until_metadata_confirms_it_is_public() {
@@ -490,5 +633,31 @@ mod tests {
         assert!(!allow_dht(Some(true), plain));
         assert!(allow_dht(Some(false), &tracked));
         assert!(allow_dht(Some(false), plain));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lookup_replacement_and_dismissal_cancel_waiting_trackers() -> anyhow::Result<()> {
+        let tracker = TcpListener::bind("127.0.0.1:0").await?;
+        let link = format!(
+            "magnet:?xt=urn:btih:0123456789012345678901234567890123456789&tr=http://{}/announce",
+            tracker.local_addr()?
+        );
+        let start = || {
+            let url = link.clone();
+            tokio::spawn(async move { preview_magnet(&url).await })
+        };
+        let limit = Duration::from_secs(8);
+        // Keep both connections open. Only cancellation can finish either
+        // lookup without a tracker response or waiting for the timeout.
+        let first = start();
+        let (_peer1, _) = timeout(limit, tracker.accept()).await??;
+        let second = start();
+        let (_peer2, _) = timeout(limit, tracker.accept()).await??;
+        let err = timeout(limit, first).await??.unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        cancel_magnet_preview();
+        let err = timeout(limit, second).await??.unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        Ok(())
     }
 }

@@ -21,6 +21,7 @@ fn same_resource(a: &str, b: &str) -> bool {
 }
 
 async fn preflight(
+    store: bool,
     url: String,
     original: Option<String>,
     name: Option<String>,
@@ -31,7 +32,7 @@ async fn preflight(
         !quality::supported(&url),
         "Use the media button for a video page"
     );
-    let client = client::build()?;
+    let client = client::build_for_browser(store)?;
     let guard = rill::model::Capture { size };
     // Favor a stable public address for an expiring, signed CDN URL only
     // when following it independently returns the same file path and size.
@@ -134,10 +135,10 @@ async fn sniff_asset(
     anyhow::bail!("Unrecognized media type")
 }
 
-async fn asset(url: String, kind: AssetKind) -> Result<Request> {
+async fn asset(store: bool, url: String, kind: AssetKind) -> Result<Request> {
     let url = links::normalize(&url)?;
     ensure!(!quality::supported(&url), "Choose a direct media file");
-    let client = client::build()?;
+    let client = client::build_for_browser(store)?;
     let (meta, full) = probe::open(&client, &url).await?;
     ensure!(meta.total != Some(0), "Empty media file");
     let mime = match meta.mime.as_deref().unwrap_or_default() {
@@ -164,7 +165,28 @@ async fn asset(url: String, kind: AssetKind) -> Result<Request> {
     })
 }
 
-async fn handle(request: Request) -> Result<Value> {
+fn excluded(request: &Request) -> bool {
+    match request {
+        Request::Add { url }
+        | Request::Asset { url, .. }
+        | Request::Media { url, .. }
+        | Request::Inspect { url } => registration::store_excluded(url),
+        Request::Capture { url, original, .. } => {
+            registration::store_excluded(url)
+                || original
+                    .as_deref()
+                    .is_some_and(registration::store_excluded)
+        }
+        _ => false,
+    }
+}
+
+async fn handle(request: Request, store: bool) -> Result<Value> {
+    if store && excluded(&request) {
+        return Ok(
+            json!({"ok":false, "keep":true, "error":"This site is unsupported in the Chrome Web Store edition."}),
+        );
+    }
     let mut delivery_id = None;
     let outgoing = match request {
         Request::Receipt { delivery } => {
@@ -179,9 +201,26 @@ async fn handle(request: Request) -> Result<Value> {
             let activity = inbox::overview(&app_dir()?).await?;
             return Ok(json!({"ok":true,"activity":activity}));
         }
+        // Only the toolbar sends these requests. Keep local diagnostics,
+        // including any filesystem errors, out of the browser response.
+        Request::Queue => {
+            return Ok(match inbox::queue(&app_dir()?, store).await {
+                Ok(view) => json!({"ok":true,"queue":view}),
+                Err(_) => json!({"ok":false,"code":"queue"}),
+            });
+        }
+        Request::Control { id, operation } => {
+            return Ok(
+                match inbox::control(&app_dir()?, id, operation, store).await {
+                    Ok(changed) => json!({"ok":true,"changed":changed}),
+                    Err(_) => json!({"ok":false,"code":"queue"}),
+                },
+            );
+        }
         Request::Ping => {
             let mut reply = json!({"ok":true,"version":env!("CARGO_PKG_VERSION"),"media":Tools::find().is_some()});
             reply["queue"] = Value::Bool(true);
+            reply["controls"] = Value::Bool(true);
             if let Ok(root) = app_dir() {
                 if inbox::running(&root).unwrap_or(false) {
                     reply["running"] = Value::Bool(true);
@@ -228,7 +267,7 @@ async fn handle(request: Request) -> Result<Value> {
             delivery,
         } => {
             delivery_id = delivery;
-            match tokio::time::timeout(Duration::from_secs(8), asset(url, kind)).await {
+            match tokio::time::timeout(Duration::from_secs(8), asset(store, url, kind)).await {
                 Ok(Ok(capture)) => capture,
                 _ => {
                     return Ok(
@@ -245,7 +284,7 @@ async fn handle(request: Request) -> Result<Value> {
         } => {
             match tokio::time::timeout(
                 Duration::from_millis(2500),
-                preflight(url, original, name, size),
+                preflight(store, url, original, name, size),
             )
             .await
             {
@@ -279,7 +318,9 @@ async fn main() {
             .context("This process is started by the Rill browser extension")?;
         registration::check_origin(&origin)?;
         let message = wire::read(io::stdin().lock())?;
-        let reply = handle(message).await?;
+        // Registration already checked the exact extension origin above.
+        let store = wire::check_origin(&origin, registration::STORE_ID).is_ok();
+        let reply = handle(message, store).await?;
         // Browser contact is a setup hint only. Direct diagnostic invocations
         // have no Chrome parent-window argument and mustn't mark it connected.
         if reply["ok"] == true

@@ -13,6 +13,10 @@ const MAX_REDIRECTS: usize = 10;
 /// calling `get`, which can convert it to Basic auth before the first redirect.
 /// Redact request errors before display since reqwest can attach a URL.
 pub fn build() -> anyhow::Result<Client> {
+    build_for_browser(false)
+}
+
+pub fn build_for_browser(store: bool) -> anyhow::Result<Client> {
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 
@@ -30,7 +34,10 @@ pub fn build() -> anyhow::Result<Client> {
         .no_deflate()
         .no_zstd()
         .referer(false)
-        .redirect(Policy::custom(|attempt| {
+        .redirect(Policy::custom(move |attempt| {
+            if store && crate::registration::store_excluded(attempt.url().as_str()) {
+                return attempt.error("Unsupported Store destination");
+            }
             match check_redirect(attempt.url(), attempt.previous()) {
                 Ok(()) => attempt.follow(),
                 Err(reason) => attempt.error(reason),

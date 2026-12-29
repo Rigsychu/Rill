@@ -3,12 +3,12 @@ importScripts("capture.js", "routes.js", "delivery.js", "page-controls.js", "the
 const contexts = ["link", "image", "video", "audio"];
 // Match the desktop app's media routes. Rill validates the actual video/post ID.
 const mediaPages = [
-  {
+  ...(typeof RILL_STORE_BUILD === "undefined" ? [{
     hosts: ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"],
     paths: ["watch*", "shorts/*", "live/*", "embed/*"],
   },
   { hosts: ["youtube-nocookie.com", "www.youtube-nocookie.com"], paths: ["embed/*"] },
-  { hosts: ["youtu.be", "www.youtu.be"], paths: ["*"] },
+  { hosts: ["youtu.be", "www.youtu.be"], paths: ["*"] }] : []),
   {
     hosts: ["x.com", "twitter.com"].flatMap((site) => [site, `www.${site}`, `mobile.${site}`, `m.${site}`]),
     paths: ["*/status/*", "statuses/*"],
@@ -128,6 +128,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
   const url = selectedAddress(info);
   if (typeof url !== "string") return;
+  if (typeof RILL_STORE_BUILD !== "undefined" &&
+      [url, info.pageUrl, info.frameUrl, tab?.url].some(excludedDownload)) return;
   const web = validWebAddress(url, info.menuItemId);
   if (!web) {
     if (info.menuItemId !== "link" || tab?.incognito !== false || chrome.extension?.inIncognitoContext)

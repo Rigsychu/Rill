@@ -1,5 +1,5 @@
-//! Public, single-item media. Never import browser sessions or run user
-//! templates. Helper output stays in the private staging directory.
+//! Public media. Discovery is read-only. Each transfer owns one item and all
+//! of its helper output stays in the private staging directory.
 use crate::{
     child::JobChild,
     model::{Job, Live, Settings, Status},
@@ -21,7 +21,11 @@ use tokio::{
     time::timeout,
 };
 
+mod edit;
 mod integrity;
+mod playlist;
+pub use edit::Options;
+pub use playlist::Playlist;
 
 const MAX_GIF_SECONDS: f64 = 120.0;
 const GIF_TOO_LONG: &str =
@@ -145,7 +149,7 @@ impl Tools {
         }
         cmd
     }
-    fn extractor(&self) -> Command {
+    fn base_extractor(&self) -> Command {
         let mut deno = OsString::from("deno:");
         deno.push(self.root.join("deno.exe"));
         let mut cmd = self.helper("yt-dlp.exe");
@@ -164,9 +168,6 @@ impl Tools {
             .args([
                 "--encoding",
                 "utf-8",
-                "--no-playlist",
-                "--playlist-items",
-                "1",
                 "--no-warnings",
                 "--no-color",
                 "--socket-timeout",
@@ -182,6 +183,11 @@ impl Tools {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        cmd
+    }
+    fn extractor(&self) -> Command {
+        let mut cmd = self.base_extractor();
+        cmd.args(["--no-playlist", "--playlist-items", "1"]);
         cmd
     }
     pub async fn inspect(&self, url: &str) -> Result<quality::Metadata> {
@@ -229,6 +235,9 @@ impl Tools {
         settings: &Settings,
     ) -> Result<(PathBuf, String)> {
         let q = quality::parse_quality(job.quality.as_deref().unwrap_or("best"))?;
+        if let Some(options) = &job.media {
+            options.validate(job.quality.as_deref())?;
+        }
         integrity::verify(&self.root).await?;
         let folder = job.temp();
         let mut cmd = self.extractor();
@@ -259,6 +268,9 @@ impl Tools {
             .arg("--fragment-retries")
             .arg(settings.retries.to_string());
         fragment_limits(&mut cmd, settings);
+        if let Some(options) = &job.media {
+            options.configure(&mut cmd, &folder)?;
+        }
         match q {
             Quality::Gif => {}
             Quality::Audio => {
@@ -284,6 +296,7 @@ impl Tools {
             .context("Cannot read extractor diagnostics")?;
         let mut title = String::new();
         let mut result = None;
+        let mut sub_format = None;
         let mut progress = TrackProgress::default();
         let mut last_space_check = None::<std::time::Instant>;
         let read = async {
@@ -317,6 +330,14 @@ impl Tools {
                     }
                 } else if let Some(raw) = line.strip_prefix("RILL_FILE:") {
                     result = serde_json::from_str::<String>(raw).ok();
+                } else if let Some(raw) = line.strip_prefix("RILL_SUBFORMAT:") {
+                    let ext = serde_json::from_str::<[String; 1]>(raw)
+                        .ok()
+                        .map(|[ext]| ext);
+                    if !matches!(ext.as_deref(), Some("vtt" | "srt")) {
+                        return Err(io::Error::other(edit::NO_SUBTITLE));
+                    }
+                    sub_format = ext;
                 } else if let Some(raw) = line.strip_prefix("RILL_BYTES:") {
                     let Some((exact, raw)) = raw.split_once(' ') else {
                         continue;
@@ -358,7 +379,10 @@ impl Tools {
             path.file_stem().is_some_and(|s| s == "asset") && work::regular(&path)?,
             "The media tool produced no file"
         );
-        let path = if q == Quality::Gif {
+        let path = if let Some(options) = &job.media {
+            self.edit(&path, options, sub_format.as_deref(), live)
+                .await?
+        } else if q == Quality::Gif {
             live.update(|j| {
                 j.status = Status::Verifying;
                 j.note = Some("Creating an animated GIF".into());
@@ -520,6 +544,16 @@ fn output_name(stem: &str, ext: &str) -> String {
     names::sanitize(&format!("{stem}.{ext}"))
 }
 async fn capture(cmd: &mut Command) -> Result<Vec<u8>> {
+    capture_with(cmd, |stdout| read_limited(stdout, 32 * 1024 * 1024, false)).await
+}
+
+async fn capture_with<T, F>(
+    cmd: &mut Command,
+    read: impl FnOnce(tokio::process::ChildStdout) -> F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = io::Result<T>>,
+{
     let mut run = MediaRun::spawn(cmd)?;
     let child = &mut run.process.child;
     let stdout = child.stdout.take().context("Missing helper output")?;
@@ -528,7 +562,7 @@ async fn capture(cmd: &mut Command) -> Result<Vec<u8>> {
         .take()
         .context("Missing helper diagnostic stream")?;
     let (data, diag, status) = tokio::try_join!(
-        read_limited(stdout, 32 * 1024 * 1024, false),
+        read(stdout),
         read_limited(stderr, 1024 * 1024, true),
         child.wait()
     )?;

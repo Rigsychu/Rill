@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>Rill extension privacy</title>
+<link rel="canonical" href="https://github.com/Rigsychu/Rill/blob/main/docs/PRIVACY.md">
 <style>
 :root{color-scheme:light dark;font:16px/1.65 system-ui,sans-serif;background:#fafbfe;color:#182134}
 body{max-width:43rem;margin:0 auto;padding:3rem 1.4rem 5rem}
@@ -13,32 +14,39 @@ strong{font-weight:650}h1,h2{letter-spacing:-.03em;line-height:1.18}
 h1{font-size:clamp(2rem,6vw,3rem);margin:.45rem 0 1rem}
 h2{font-size:1.25rem;margin:2rem 0 .5rem}p{margin:.55rem 0}
 small{color:#3153a1;font-weight:600}
+a{color:inherit;text-underline-offset:.2em}code{overflow-wrap:anywhere}
 @media(prefers-color-scheme:dark){:root{background:#0e1420;color:#dbe6f6}small{color:#9ac9ff}}
 </style>
 </head>
 <body>
 <header>
-<small>RILL &nbsp; / &nbsp; EXTENSION 0.4.2</small>
 <h1>How Rill handles your data</h1>
-<p>The extension sends downloads to the Rill application on your Windows computer. There is no Rill cloud account, advertising or analytics service.</p>
+<small>Rill browser extension 0.5.0 for Windows</small>
+<p>The extension connects your browser to Rill on this computer through native messaging. This policy covers the Chrome Web Store edition and the separate unpacked extension included with Rill for Windows. Rill has no cloud account, advertising or analytics service. Rill does not sell your information.</p>
+<p>The <strong>Chrome Web Store edition</strong> supports web files, direct media links, images, supported public X and Twitter posts, magnet links and desktop queue controls. It excludes YouTube handoffs and buttons, including under <strong>All websites</strong>. The <strong>bundled extension</strong> also supports public YouTube media. The desktop app can receive downloads independently of either extension.</p>
 </header>
 <main>
-<h2>What the extension reads</h2>
-<p>Automatic handoff is on by default. It inspects download events to decide whether to pass an eligible file to Rill. The original and final web addresses, file name and size when available are sent to the local application through Chrome’s native messaging interface. URLs can contain private query values. You can disable handoff, choose a minimum size or keep the next eligible file in the browser.</p>
-<p>The toolbar uses the active tab’s title and address to offer supported actions. Right-click commands use the selected link or media address. The extension does not import browser cookies, passwords or authorization headers. Automatic handoff skips private windows.</p>
-<h2>Appearance</h2>
-<p>On installation, at browser startup, when a browser window gains focus and when you open the popup, the extension can ask the local app for its saved theme. This check sends no page address. For this feature the extension keeps the resulting colors and light or dark mode in local browser storage.</p>
-<h2>Optional media buttons</h2>
-<p>When you enable page buttons, you choose access to supported YouTube and X/Twitter pages or to all HTTP and HTTPS sites. The extension examines the current page locally to place controls beside supported media. A download or quality check sends the selected address to Rill. Format information can include the title and available resolutions. Turning off the buttons removes the optional site access.</p>
-<h2>Where requests go</h2>
-<p>Rill and its bundled tools contact the sites, redirects, delivery networks and media services needed to resolve and download the selected item. These services can see your IP address and the requests they receive. Rill does not sell this data or use it for advertising.</p>
-<p>If you send a magnet link, the full link reaches Rill, including any private tracker parameters. You choose whether to start it on the desktop. Trackers, peers and distributed lookup participants may see your IP address and the torrent identifier. Uploading file pieces is off by default.</p>
-<h2>Storage and deletion</h2>
-<p>Extension preferences stay in browser storage. Temporary handoff state is kept locally. A random identifier lets Rill confirm an interrupted media handoff. The queue status display uses aggregate counts, speed and progress.</p>
-<p>Rill stores settings, job history and a backup in your local Windows profile. Job details are protected for your Windows account. Partial data and completed files are kept on the destination drive. Removing a job clears its history from the current queue and requests cleanup of partial data. A previous snapshot may remain in the backup. Completed files remain until you delete them.</p>
-<p>To disconnect, turn off browser integration and the optional rill:// handler in Rill and remove the extension. For a full reset, exit Rill and remove its local data folder and any recovery archives after saving anything you need.</p>
+<h2>Which downloads reach Rill</h2>
+<p><strong>Automatic handoff</strong> is on by default. The extension checks new browser downloads locally, including the addresses, referrer, file details, transfer state, safety status and whether the window is private. For an eligible file it pauses the browser transfer and sends the original and final web addresses, file name and known size to the Windows app. It cancels the browser copy after Rill confirms the handoff. If confirmation fails, it tries to resume the browser copy. The browser may keep a cancelled entry in its download history.</p>
+<p>Turn off <strong>Take over downloads</strong>, set a minimum size or right-click the toolbar icon and select <strong>Keep next download in Chrome</strong>. With a minimum size, files of unknown size stay in the browser. Automatic handoff skips private windows.</p>
+<p><strong>Toolbar and right-click actions</strong> use the link you paste, the active tab’s address and title, or the link or media address you select. Opening the toolbar uses the tab details locally to offer relevant actions. Sending a link or checking qualities passes the selected address and any format choice to Rill. Web addresses can include private query values. The extension does not import browser cookies, passwords or authorization headers.</p>
+<h2>Optional buttons and network requests</h2>
+<p><strong>Download buttons</strong> are off by default. You can grant site access for <strong>X and Twitter</strong> in the Store edition or <strong>YouTube and X</strong> in the bundled extension. <strong>All websites</strong> adds broad access to HTTP and HTTPS pages so the extension can find direct images and videos on eligible sites. On permitted pages it examines media elements, links and pointer activity locally to place controls. A click can send the chosen address to Rill for a download or quality check. Results may include a title and video resolutions. Turn off <strong>Download buttons</strong> to remove optional site access.</p>
+<p>The Windows app and its optional media tools contact the selected sites, redirects, delivery networks, mirrors and media services needed to check or download a file. These services can see your IP address and the requests they receive. HTTP requests travel without encryption. Checks can contact a site before a file is saved. Resuming or retrying can contact those services again.</p>
+<p>If you send a magnet link, Rill receives the complete link, including any private tracker parameters. The desktop app asks you to confirm before downloading files. <strong>Choose files</strong> can contact the network for torrent metadata before confirmation. Trackers, peers and distributed lookup participants may see your IP address and the torrent identifier. Uploading file pieces is off by default.</p>
+<h2>What the toolbar can see</h2>
+<p>The toolbar checks the local connection and available features. The default queue summary reports only the active count, combined progress and speed across the desktop app.</p>
+<p>When you choose <strong>Downloads</strong> in a regular window, the popup requests up to 24 active, queued, paused or failed files from the running app. This can include downloads added outside the browser. The Store edition excludes YouTube jobs from this list and its controls. Each row contains a random job ID, file name, status, byte counts and speed. The list excludes source links, folder paths, error messages, scheduled downloads and completed history.</p>
+<p>The list refreshes while work is in progress. <strong>Pause</strong>, <strong>Resume</strong> and <strong>Retry</strong> send only the selected job ID and operation to the local app. The extension clears the list when you choose <strong>Back</strong> or hide the popup. It does not save the list in browser storage or share it with websites or page scripts. The ↗ shortcut opens the desktop queue.</p>
+<h2>What stays on your computer</h2>
+<p><strong>Browser storage</strong> holds download preferences, page button settings and a local copy of the theme colors and light or dark mode. The extension can check the local theme on installation, browser startup, window focus and popup opening. A theme check sends no page address. The one-download exception and pending permission choices use temporary browser session storage. The extension keeps up to 256 recent browser download IDs in memory to prevent duplicate handoffs.</p>
+<p><strong>Temporary handoffs</strong> use random IDs. If a media handoff is interrupted, the extension can ask the app whether that ID was received. If a right-click handoff fails, the extension can hold the web address in memory for up to 30 seconds for a one-time fallback window. <strong>Copy link</strong> puts the address on the clipboard. <strong>Open Rill</strong> uses the optional <code>rill://</code> handler for web links.</p>
+<p><strong>Desktop storage</strong> includes settings, folder rules, queue records, a backup and any recovery copies under <code>%LOCALAPPDATA%\Rill</code> by default. A local marker records that the browser connected successfully. Windows protects saved job details, pending handoffs and temporary queue replies containing file names for the current account. Rill calculates download statistics locally from retained jobs. Downloaded files and partial work stay on the destination drive under ordinary file permissions.</p>
+<h2>Disconnect or remove data</h2>
+<p>Turn off <strong>Download buttons</strong> and <strong>Take over downloads</strong> in the popup. Disable browser integration and the optional <code>rill://</code> handler in Rill, then remove the extension from any browser profiles where you installed it.</p>
+<p>Remove individual downloads in the desktop queue to clear their current records and request cleanup of partial data. Previous records can remain in a backup or recovery copy. To clear desktop settings and history, save anything you need, exit Rill and remove its local data folder and any separate recovery copies. Removing the extension does not erase the desktop queue. Delete completed files, any remaining partial files and browser download history separately if desired.</p>
 <h2>Questions</h2>
-<p>Contact the publisher using the support details on the Rill extension listing.</p>
+<p>Use <a href="https://github.com/Rigsychu/Rill/issues">Rill support on GitHub</a>. Issues are public. Never post private links, tracker credentials or screenshots that reveal file names or local paths.</p>
 </main>
 </body>
 </html>

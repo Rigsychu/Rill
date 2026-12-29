@@ -39,6 +39,11 @@ INSTALL = r"""() => {
             return reply({...links});
         }
         if (cmd === "copy") return reply(null);
+        if (cmd === "install_extension" && links.store) {
+            if (Object.keys(message).sort().join() !== "cmd,id") throw new Error("Unexpected Store parameters");
+            links.native = true;
+            return reply({...links});
+        }
         if (cmd === "setup_browser" && !pending && typeof message.edge === "boolean") {
             pending = message;
             return;
@@ -118,7 +123,18 @@ def exercise(page):
     assert "extension folder" in loc("#setup-status").inner_text()
     click("#cancel")
 
-    refresh(extension=FOLDER)
+    refresh(extension=FOLDER, store=True)
+    click("#integrations")
+    assert loc("#install-extension").is_visible()
+    assert not page.evaluate("setupTest.calls.some(m => m.cmd === 'install_extension')")
+    click("#install-extension")
+    loc("#bridge:checked").wait_for()
+    assert page.evaluate("setupTest.calls.filter(m => m.cmd === 'install_extension').length") == 1
+    assert loc("#setup-chrome").is_enabled() and loc("#setup-edge").is_enabled()
+    assert "Add to Chrome" in loc("#setup-status").inner_text()
+    click("#cancel")
+
+    refresh(extension=FOLDER, store=True, native=False)
     click("#integrations")
     assert loc("#setup-chrome").is_enabled() and loc("#setup-edge").is_enabled()
     assert loc("#copy-folder").is_hidden()

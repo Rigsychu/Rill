@@ -15,6 +15,35 @@ fn approved_ids(store: &str) -> impl Iterator<Item = &str> {
     )
 }
 
+/// Only the ID paired at build time can be a Store destination.
+pub fn store_page() -> Option<String> {
+    approved_ids(STORE_ID)
+        .nth(1)
+        .map(|id| format!("https://chromewebstore.google.com/detail/{id}"))
+}
+
+/// The Store edition has no YouTube provider. Enforce that scope in the
+/// native host and toolbar controls as well as in the packaged extension.
+pub fn store_excluded(url: &str) -> bool {
+    url::Url::parse(url).ok().is_some_and(|u| {
+        u.host_str().is_some_and(|host| {
+            let host = host.trim_end_matches('.');
+            [
+                "youtube.com",
+                "youtube-nocookie.com",
+                "youtu.be",
+                "googlevideo.com",
+                "ytimg.com",
+                "youtubeeducation.com",
+            ]
+            .iter()
+            .any(|domain| {
+                host == *domain || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.'))
+            })
+        })
+    })
+}
+
 pub fn check_origin(origin: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         approved_ids(STORE_ID).any(|id| crate::wire::check_origin(origin, id).is_ok()),
@@ -367,6 +396,37 @@ mod tests {
             super::check_origin(origin.as_str().unwrap()).unwrap();
         }
         assert!(super::check_origin("chrome-extension:///").is_err());
+    }
+
+    #[test]
+    fn store_destination_is_fixed_and_only_the_paired_edition_excludes_video_domains() {
+        if !super::STORE_ID.is_empty() {
+            assert_eq!(
+                super::store_page().unwrap(),
+                format!(
+                    "https://chromewebstore.google.com/detail/{}",
+                    super::STORE_ID
+                )
+            );
+        }
+        for url in [
+            "https://music.youtube.com/watch?v=test",
+            "https://youtu.be/anything",
+            "https://www.youtube-nocookie.com./embed/any",
+            "https://v1.googlevideo.com/path",
+            "https://YouTube.com:8443/",
+            "https://i.ytimg.com/vi/any/1.jpg",
+        ] {
+            assert!(super::store_excluded(url));
+        }
+        for url in [
+            "https://example.org/youtube.com",
+            "https://notyoutube.com/",
+            "https://x.com/sample/status/1",
+            "https://youtu.be.example.org/",
+        ] {
+            assert!(!super::store_excluded(url));
+        }
     }
 
     #[test]

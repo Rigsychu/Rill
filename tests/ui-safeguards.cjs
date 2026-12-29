@@ -585,6 +585,62 @@ test("browser setup changes nothing until its button or switch is used", async (
   assert.equal(a.sent("integration").length, 0);
 });
 
+test("Store setup sends one fixed action and the manual fallback remains usable", async () => {
+  const links = { store: true, native: false, extension: "C:\\Rill\\extension" };
+  const a = await app({ answers: {
+    integrations: () => links,
+    install_extension: () => { links.native = true; },
+  } });
+  await a.click("integrations");
+  assert.equal(a.sent("install_extension").length, 0);
+  assert.equal(a.get("bridge").checked, false);
+  await a.click("install-extension");
+  assert.deepEqual(a.sent("install_extension"), [{ cmd: "install_extension" }]);
+  assert.equal(a.get("bridge").checked, true);
+  assert.equal(a.sent("copy").length, 0);
+  assert.equal(a.get("setup-chrome").disabled, false);
+  await a.click("setup-edge");
+  assert.deepEqual(a.sent("setup_browser"), [{ cmd: "setup_browser", edge: true }]);
+});
+
+test("refreshing a partial keeps errors in the form and uses only the selected job", async () => {
+  let attempts = 0;
+  const a = await app({
+    jobs: [job({ status: "failed", done: 6, expired: true, name: "<b>file</b>.pdf" })],
+    answers: { renew_link: () => { if (++attempts === 1) throw new Error("Version changed"); } },
+  });
+  a.doc.querySelectorAll(".file")[0].click();
+  assert.equal(a.get("renew-link").hidden, false);
+  await a.click("renew-link");
+  assert.equal(a.get("dialog").dataset.modal, "renew");
+  assert.equal(a.get("fresh-url").value, "");
+  await a.click("accept");
+  assert.equal(a.sent("renew_link").length, 0);
+  const url = "https://example.test/report.pdf?token=fresh";
+  a.get("fresh-url").value = url;
+  await a.click("accept");
+  assert.equal(a.get("dialog-error").textContent, "Version changed");
+  assert.equal(a.get("fresh-url").value, url);
+  assert.equal(a.get("fresh-url").readOnly, false);
+  await a.click("accept");
+  assert.equal(a.get("dialog").open, false);
+  assert.deepEqual(a.sent("renew_link"), Array(2).fill({ cmd: "renew_link", job: "job-1", url }));
+  assert.equal(a.sent("add").length, 0);
+});
+
+test("refresh link is available for incomplete direct downloads only", async () => {
+  for (const [more, visible] of [
+    [{}, true], [{ status: "failed" }, true], [{ done: 0 }, false], [{ total: null }, false],
+    [{ status: "downloading" }, false], [{ status: "completed" }, false],
+    [{ quality: "best" }, false], [{ zip: { name: "report.pdf" } }, false],
+    [{ torrent: { hash: "a".repeat(40), files: 1 } }, false],
+  ]) {
+    const a = await app({ jobs: [job({ status: "paused", done: 1, ...more })] });
+    a.doc.querySelectorAll(".more")[0].click();
+    assert.equal(!!a.menu("Refresh download link"), visible);
+  }
+});
+
 test("private torrent links and internal file identifiers are not offered for copying", async () => {
   const magnet = "magnet:?xt=urn:btih:" + "a".repeat(40);
   const torrent = { hash: "a".repeat(40), files: 1, uploaded: 0 };

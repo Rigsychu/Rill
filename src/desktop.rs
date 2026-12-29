@@ -36,6 +36,8 @@ use wry::{
     WebViewExtWindows, http::Response,
 };
 
+mod mini;
+
 const APP: &str = "rill://localhost/";
 const BASE: &str = "http://rill.localhost/";
 
@@ -43,6 +45,10 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
     let (mime, body): (&str, &[u8]) = match path {
         "/" | "/index.html" => ("text/html", include_bytes!("../ui/index.html")),
         "/app.css" => ("text/css", include_bytes!("../ui/app.css")),
+        "/add.css" => ("text/css", include_bytes!("../ui/add.css")),
+        "/routing.css" => ("text/css", include_bytes!("../ui/routing.css")),
+        "/stats.css" => ("text/css", include_bytes!("../ui/stats.css")),
+        "/mini.css" => ("text/css", include_bytes!("../ui/mini.css")),
         "/icons.js" => (
             "text/javascript",
             include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/icons.js")),
@@ -61,6 +67,22 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
             include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/filter.js")),
         ),
         "/routes.js" => ("text/javascript", include_bytes!("../extension/routes.js")),
+        "/picker.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/picker.js")),
+        ),
+        "/routing.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/routing.js")),
+        ),
+        "/stats.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/stats.js")),
+        ),
+        "/mini.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/mini.js")),
+        ),
         "/app.js" => (
             "text/javascript",
             include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/app.js")),
@@ -129,7 +151,7 @@ fn integration() -> Value {
     let enabled = registration::enabled();
     let connected = enabled && rill::app_dir().is_ok_and(|p| p.join("browser-contact").is_file());
     json!({"native":enabled,"connected":connected,"protocol":protocol::enabled(),"extension":extension_dir().ok(),
-        "welcome":welcome,
+        "welcome":welcome,"store":registration::store_page().is_some(),
         "media":Tools::find().is_some(),"id":registration::EXTENSION_ID})
 }
 
@@ -142,6 +164,26 @@ async fn handle(service: Service, arg: Value, owner: isize) -> Result<Value> {
     match string(&arg, "cmd")? {
         "snapshot" | "settings" | "action" | "add" | "temporary_limit" => {
             return service.call(serde_json::from_value(arg)?).await;
+        }
+        "preview_magnet" => return rill::torrent::preview_magnet(string(&arg, "url")?).await,
+        "cancel_magnet_preview" => rill::torrent::cancel_magnet_preview(),
+        "renew_link" => {
+            return service
+                .renew_link(
+                    serde_json::from_value(arg["job"].clone())?,
+                    string(&arg, "url")?,
+                )
+                .await;
+        }
+        "inspect_zip" => {
+            let url = links::normalize(string(&arg, "url")?)?;
+            return Ok(serde_json::to_value(service.inspect_zip(&url).await?)?);
+        }
+        "playlist" => {
+            let url = links::normalize(string(&arg, "url")?)?;
+            return Ok(serde_json::to_value(
+                Tools::required()?.playlist(&url).await?,
+            )?);
         }
         "inspect" => {
             let url = links::normalize(string(&arg, "url")?)?;
@@ -159,6 +201,20 @@ async fn handle(service: Service, arg: Value, owner: isize) -> Result<Value> {
             };
             return tokio::task::spawn_blocking(move || {
                 change(enabled)?;
+                Ok(integration())
+            })
+            .await?;
+        }
+        "install_extension" => {
+            ensure!(
+                registration::store_page().is_some(),
+                "The Chrome Web Store item is not configured."
+            );
+            return tokio::task::spawn_blocking(|| {
+                if !registration::enabled() {
+                    registration::set_enabled(true)?;
+                }
+                shell::open_store()?;
                 Ok(integration())
             })
             .await?;
@@ -598,7 +654,7 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
         .with_title("Rill")
         .with_decorations(false)
         .with_undecorated_shadow(true)
-        .with_min_inner_size(LogicalSize::new(820., 560.))
+        .with_min_inner_size(mini::FULL_MIN)
         .with_background_color(theme.background())
         .with_visible(false);
     let mut size = LogicalSize::new(1160., 750.);
@@ -655,6 +711,7 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
     if !hidden && !start_in_tray {
         window.set_visible(true);
     }
+    let mut mini = mini::Mini::default();
     events.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         if !quitting && web.is_none()
@@ -694,6 +751,7 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
             }
             Event::UserEvent(Ui::Tray(action)) => match action {
                 tray::Action::Show(id) if !quitting => {
+                    mini.set(&window, view, false);
                     reveal(&window);
                     pending_transfer = id;
                 }
@@ -718,6 +776,7 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
             },
             Event::UserEvent(Ui::New(link)) if !quitting => {
                 if !hidden {
+                    mini.set(&window, view, false);
                     reveal(&window);
                 }
                 if let Some(link) = link {
@@ -727,7 +786,10 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
                 }
             }
             Event::UserEvent(Ui::Torrent(result)) if !quitting => match result {
-                Ok(data) => send(view, "torrent", data),
+                Ok(data) => {
+                    mini.set(&window, view, false);
+                    send(view, "torrent", data);
+                }
                 Err(e) => send(view, "notice", json!(e.to_string())),
             },
             Event::UserEvent(Ui::Update(mut next)) => {
@@ -758,6 +820,7 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
                 match request["cmd"].as_str() {
                     Some("ready") => {
                         ready = true;
+                        send(view, "mini", json!(mini.active()));
                         if !state.is_null() {
                             initialized = true;
                             send(view, "state", state.take());
@@ -769,11 +832,16 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
                         Some("close") => close = true,
                         Some("quit") => quit = true,
                         Some("minimize") => window.set_minimized(true),
-                        Some("maximize") => window.set_maximized(!window.is_maximized()),
+                        Some("mini") => {
+                            if let Some(on) = request["enabled"].as_bool() {
+                                mini.set(&window, view, on);
+                            }
+                        }
+                        Some("maximize") if !mini.active() => window.set_maximized(!window.is_maximized()),
                         Some("drag") => {
                             let _ = window.drag_window();
                         }
-                        Some("resize") => {
+                        Some("resize") if !mini.active() => {
                             if !window.is_maximized()
                                 && let Some(d) = request["edge"].as_str().and_then(resize)
                             {
@@ -798,6 +866,7 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
                 checking_close = false;
                 if keep_running {
                     window.set_visible(false);
+                    mini.set(&window, view, false);
                 } else {
                     quit = true;
                 }

@@ -75,6 +75,7 @@ impl ThemeColors {
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub folder: PathBuf,
+    pub rules: Vec<crate::routing::Rule>,
     pub concurrent: usize,
     pub connections: usize,
     pub retries: u32,
@@ -92,6 +93,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             folder: destination::default_folder(),
+            rules: Vec::new(),
             concurrent: 3,
             connections: 8,
             retries: 3,
@@ -161,6 +163,11 @@ impl Settings {
             };
         }
         read!(folder);
+        if let Some(raw) = value.get("rules") {
+            let (rules, repaired) = crate::routing::restore(raw);
+            settings.rules = rules;
+            adjusted |= repaired;
+        }
         read!(concurrent);
         read!(connections);
         read!(retries);
@@ -201,9 +208,11 @@ impl Settings {
     }
     pub fn validate(&self) -> Result<()> {
         self.validate_limits()?;
+        crate::routing::validate(&self.rules)?;
         destination::validate(&self.folder)
     }
     pub fn validate_limits(&self) -> Result<()> {
+        crate::routing::check_syntax(&self.rules)?;
         ensure!(
             (1..=12).contains(&self.concurrent),
             "Choose 1–12 simultaneous downloads"
@@ -260,6 +269,10 @@ impl Status {
 #[serde(default, deny_unknown_fields)]
 pub struct Add {
     pub urls: String,
+    pub mirrors: Vec<String>,
+    pub media: Option<crate::media::Options>,
+    pub zip: Option<crate::zip_select::Selection>,
+    pub torrent_files: Option<Vec<usize>>,
     pub torrent_ticket: Option<Uuid>,
     pub torrent_upload: Option<bool>,
     pub folder: Option<PathBuf>,
@@ -294,6 +307,12 @@ impl Capture {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<crate::media::Options>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip: Option<crate::zip_select::Entry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub torrent: Option<crate::torrent::Info>,
     pub url: String,
@@ -319,12 +338,41 @@ pub struct Job {
     pub expected: Option<String>,
     pub sha256: Option<String>,
     pub connections: usize,
+    #[serde(default)]
+    pub assists: usize,
+    #[serde(default)]
+    pub matched_mirrors: usize,
+    #[serde(default)]
+    pub expired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal: Option<crate::http::renewal::Renewal>,
     pub resumable: bool,
     #[serde(default)]
     pub parts: Vec<f32>,
 }
 impl Job {
     pub(crate) fn validate_saved(&mut self) -> Result<()> {
+        if let Some(media) = &self.media {
+            media.validate(self.quality.as_deref())?;
+        }
+        if let Some(entry) = &self.zip {
+            ensure!(
+                self.torrent.is_none()
+                    && self.quality.is_none()
+                    && self.expected.is_none()
+                    && self.capture.is_none()
+                    && !self.custom_name,
+                "Invalid saved ZIP selection"
+            );
+            entry.validate()?;
+        }
+        if !self.mirrors.is_empty() {
+            ensure!(
+                self.torrent.is_none() && self.quality.is_none() && self.zip.is_none(),
+                "Invalid saved mirrors"
+            );
+            self.mirrors = normalize_mirrors(&self.url, &self.mirrors)?;
+        }
         if let Some(info) = &mut self.torrent {
             let (url, hash, _) = crate::torrent::magnet(&self.url)?;
             ensure!(
@@ -375,9 +423,30 @@ impl Job {
         self.note = None;
     }
 }
+fn normalize_mirrors(url: &str, mirrors: &[String]) -> Result<Vec<String>> {
+    ensure!(
+        mirrors.len() <= 4,
+        "Use at most four alternate download links"
+    );
+    let mut result = Vec::new();
+    for mirror in mirrors {
+        let link = links::normalize(mirror)?;
+        ensure!(
+            !quality::supported(&link) && link != url && !result.contains(&link),
+            "Provide a different direct link for each mirror"
+        );
+        ensure!(
+            !url.starts_with("https:") || link.starts_with("https:"),
+            "Use HTTPS mirrors for an HTTPS download"
+        );
+        result.push(link);
+    }
+    Ok(result)
+}
+
 impl Add {
     pub fn prepare(self, settings: &Settings) -> Result<Vec<Job>> {
-        let torrent = crate::torrent::draft(&self.urls, self.torrent_ticket)?;
+        let torrent = crate::torrent::draft(&self.urls, self.torrent_ticket, self.torrent_files)?;
         let urls = if let Some(item) = &torrent {
             ensure!(
                 self.quality.is_none()
@@ -395,8 +464,7 @@ impl Add {
             links::parse_batch(&self.urls)?
         };
         ensure!(!urls.is_empty(), "Enter a download link");
-        let folder = self.folder.unwrap_or_else(|| settings.folder.clone());
-        destination::validate(&folder)?;
+        let mut checked = std::collections::HashSet::new();
         let custom = self
             .filename
             .as_deref()
@@ -418,6 +486,34 @@ impl Add {
             urls.len() == 1 || (expected.is_none() && custom.is_none()),
             "Custom names and checksums need a single link"
         );
+        let mirrors = normalize_mirrors(&urls[0], &self.mirrors)?;
+        let direct = urls.len() == 1
+            && torrent.is_none()
+            && self.quality.is_none()
+            && !quality::supported(&urls[0])
+            && self.media.is_none();
+        ensure!(
+            mirrors.is_empty() || direct,
+            "Mirrors require one direct file link"
+        );
+        let items = if let Some(selection) = &self.zip {
+            ensure!(
+                direct
+                    && mirrors.is_empty()
+                    && expected.is_none()
+                    && custom.is_none()
+                    && self.capture.is_none(),
+                "Choose a single ZIP link without a custom name, checksum or mirrors"
+            );
+            let entries = crate::zip_select::selected(&urls[0], selection)?;
+            ensure!(!entries.is_empty(), "Choose a file in the ZIP");
+            entries
+                .into_iter()
+                .map(|entry| (urls[0].clone(), Some(entry)))
+                .collect::<Vec<_>>()
+        } else {
+            urls.into_iter().map(|url| (url, None)).collect()
+        };
         let created = now();
         let scheduled = self.scheduled.filter(|&time| time > created);
         let status = if self.paused {
@@ -427,8 +523,14 @@ impl Add {
         } else {
             Status::Queued
         };
-        urls.into_iter()
-            .map(|url| {
+        let route = crate::routing::resolver(settings);
+        items
+            .into_iter()
+            .map(|(url, zip)| {
+                ensure!(
+                    quality::playlist_url(&url).is_none() || quality::supported(&url),
+                    "Choose the videos from the playlist first"
+                );
                 let quality = match (quality::supported(&url), self.quality.as_deref()) {
                     (true, q) => {
                         let q = q.unwrap_or("best");
@@ -444,9 +546,13 @@ impl Add {
                     }
                     (false, None) => None,
                 };
+                if let Some(media) = &self.media {
+                    media.validate(quality.as_deref())?;
+                }
                 let name = torrent
                     .as_ref()
                     .map(|t| t.name.clone())
+                    .or_else(|| zip.as_ref().map(|e| e.name.clone()))
                     .or_else(|| custom.map(String::from))
                     .unwrap_or_else(|| {
                         if let Some(q) = &quality {
@@ -469,12 +575,28 @@ impl Add {
                             names::from_url(&url)
                         }
                     });
+                let category = names::category(&name);
+                let folder = self
+                    .folder
+                    .clone()
+                    .or_else(|| route(&url, category))
+                    .unwrap_or_else(|| settings.folder.clone());
+                if checked.insert(folder.clone()) {
+                    destination::validate(&folder)?;
+                }
+                let total = zip
+                    .as_ref()
+                    .map(|z| z.compressed)
+                    .or_else(|| torrent.as_ref().and_then(|t| t.size));
                 Ok(Job {
                     id: Uuid::new_v4(),
+                    mirrors: mirrors.clone(),
+                    media: self.media.clone(),
+                    zip,
                     torrent: torrent.as_ref().map(|item| item.info.clone()),
                     url,
-                    folder: folder.clone(),
-                    category: names::category(&name).into(),
+                    folder,
+                    category: category.into(),
                     name,
                     custom_name: custom.is_some(),
                     created,
@@ -482,7 +604,7 @@ impl Add {
                     status,
                     finished: None,
                     done: 0,
-                    total: torrent.as_ref().and_then(|t| t.size),
+                    total,
                     speed: 0,
                     eta: None,
                     error: None,
@@ -493,6 +615,10 @@ impl Add {
                     expected: expected.clone(),
                     sha256: None,
                     connections: 0,
+                    assists: 0,
+                    matched_mirrors: 0,
+                    expired: false,
+                    renewal: None,
                     resumable: false,
                     parts: vec![],
                 })

@@ -2,7 +2,7 @@
 //! Worker tasks never edit the queue. This keeps rapid commands predictable.
 use crate::{
     client, destination,
-    http::Pool,
+    http::{Pool, renewal},
     model::{Add, Job, Live, Queue, Settings, Status, now},
     speed::{self, Speed},
     storage, transfer,
@@ -45,8 +45,34 @@ pub enum Command {
     Receipt {
         id: Uuid,
     },
+    #[serde(skip)]
+    BrowserQueue {
+        store: bool,
+    },
+    #[serde(skip)]
+    RenewalCandidate {
+        url: String,
+        size: u64,
+        ticket: Uuid,
+    },
+    #[serde(skip)]
+    ApplyRenewal {
+        id: Uuid,
+        previous: String,
+        url: String,
+        done: u64,
+        status: Status,
+        proof: Box<renewal::Renewal>,
+        automatic: bool,
+    },
+    #[serde(skip)]
+    BrowserControl {
+        store: bool,
+        id: Uuid,
+        operation: crate::wire::Control,
+    },
     Add {
-        input: Add,
+        input: Box<Add>,
         #[serde(skip)]
         ticket: Option<Uuid>,
     },
@@ -87,7 +113,7 @@ pub enum Action {
 type Reply = oneshot::Sender<Result<Value>>;
 type Outcome = (Uuid, Result<Option<Published>>);
 #[derive(Clone)]
-pub struct Service(mpsc::Sender<(Command, Reply)>);
+pub struct Service(mpsc::Sender<(Command, Reply)>, Pool);
 impl Service {
     pub fn start(dir: PathBuf) -> Result<Self> {
         Self::start_with_settings(dir).map(|(service, _)| service)
@@ -95,12 +121,71 @@ impl Service {
     pub fn start_with_settings(dir: PathBuf) -> Result<(Self, Settings)> {
         let (sender, receiver) = mpsc::channel(256);
         let manager = Manager::new(dir)?;
+        let pool = manager.pool.clone();
         let settings = manager.queue.settings.clone();
         crate::appearance::publish(&manager.path, &settings);
         tokio::spawn(manager.run(receiver));
-        Ok((Self(sender), settings))
+        Ok((Self(sender, pool), settings))
     }
+    pub async fn inspect_zip(&self, url: &str) -> Result<crate::zip_select::Preview> {
+        crate::zip_select::inspect(&self.1, url).await
+    }
+    pub async fn renew_link(&self, id: Uuid, raw: &str) -> Result<Value> {
+        let url = crate::links::normalize(raw)?;
+        let job: Job = serde_json::from_value(self.request(Command::Target { id }).await?)?;
+        let proof = renewal::verify(&self.1, &job, &url, None).await?;
+        self.apply_renewal(job, url, proof, false).await
+    }
+
+    async fn apply_renewal(
+        &self,
+        job: Job,
+        url: String,
+        proof: renewal::Renewal,
+        automatic: bool,
+    ) -> Result<Value> {
+        self.request(Command::ApplyRenewal {
+            id: job.id,
+            previous: job.url,
+            url,
+            done: job.done,
+            status: job.status,
+            proof: Box::new(proof),
+            automatic,
+        })
+        .await
+    }
+
     pub async fn call(&self, cmd: Command) -> Result<Value> {
+        // Never block the queue actor on network validation. A fresh browser
+        // capture can revive only one unambiguous, previously expired job.
+        if let Command::Add {
+            input,
+            ticket: Some(ticket),
+        } = &cmd
+            && let Some(size) = input.capture.and_then(|capture| capture.size)
+        {
+            let candidate = self
+                .request(Command::RenewalCandidate {
+                    url: input.urls.clone(),
+                    size,
+                    ticket: *ticket,
+                })
+                .await?;
+            if !candidate.is_null() {
+                let job: Job = serde_json::from_value(candidate)?;
+                if let Ok(proof) = renewal::verify(&self.1, &job, &input.urls, Some(*ticket)).await
+                {
+                    return self
+                        .apply_renewal(job, input.urls.clone(), proof, true)
+                        .await;
+                }
+            }
+        }
+        self.request(cmd).await
+    }
+
+    async fn request(&self, cmd: Command) -> Result<Value> {
         let (tx, rx) = oneshot::channel();
         self.0
             .send((cmd, tx))
@@ -138,8 +223,13 @@ struct Manager {
     last_saved: Instant,
 }
 
+fn receipt(job: &Job, id: Uuid) -> bool {
+    job.id == id || job.renewal.as_ref().and_then(|r| r.delivery) == Some(id)
+}
+
 fn complete(job: &mut Job, record: Published) {
     job.stop(Status::Completed);
+    job.expired = false;
     job.set_name(record.name);
     job.done = record.size;
     job.total = Some(record.size);
@@ -337,8 +427,94 @@ impl Manager {
                     "limit_until":self.limit_until,"effective_limit":self.pool.limiter.rate()}),
                 )
             }
-            Command::Receipt { id } => {
-                Ok(Value::Bool(self.queue.jobs.iter().any(|job| job.id == id)))
+            Command::Receipt { id } => Ok(Value::Bool(
+                self.queue.jobs.iter().any(|job| receipt(job, id)),
+            )),
+            Command::RenewalCandidate { url, size, ticket } => {
+                if self.queue.jobs.iter().any(|j| receipt(j, ticket)) {
+                    return Ok(Value::Null);
+                }
+                let mut candidates = self
+                    .queue
+                    .jobs
+                    .iter()
+                    .filter(|j| renewal::candidate(j, &url, size));
+                match (candidates.next(), candidates.next()) {
+                    (Some(job), None) => Ok(serde_json::to_value(job)?),
+                    _ => Ok(Value::Null),
+                }
+            }
+            Command::ApplyRenewal {
+                id,
+                previous,
+                url,
+                done,
+                status,
+                proof,
+                automatic,
+            } => {
+                if automatic
+                    && let Some(ticket) = proof.delivery
+                    && let Some(job) = self.queue.jobs.iter().find(|j| receipt(j, ticket))
+                {
+                    ensure!(
+                        job.id == id && job.url == url,
+                        "The browser delivery is already in use"
+                    );
+                    return Ok(json!([job.id]));
+                }
+                let index = self
+                    .queue
+                    .jobs
+                    .iter()
+                    .position(|j| j.id == id)
+                    .context("This download was removed")?;
+                let job = &mut self.queue.jobs[index];
+                ensure!(
+                    renewal::eligible(job)
+                        && job.url == previous
+                        && job.done == done
+                        && job.status == status
+                        && !self.active.contains_key(&id)
+                        && !self.removing.contains(&id),
+                    "The download changed while checking the new link. Try again."
+                );
+                let saved = job.clone();
+                job.url = url;
+                job.renewal = Some(*proof);
+                job.stop(Status::Queued);
+                job.expired = false;
+                job.scheduled = None;
+                job.error = None;
+                if let Err(e) = self.save() {
+                    self.queue.jobs[index] = saved;
+                    return Err(e);
+                }
+                Ok(json!([id]))
+            }
+            Command::BrowserQueue { store } => {
+                Ok(crate::inbox::queue_view(&self.queue.jobs, store))
+            }
+            Command::BrowserControl {
+                id,
+                operation,
+                store,
+            } => {
+                if self.removing.contains(&id)
+                    || !self.queue.jobs.iter().any(|job| {
+                        job.id == id
+                            && operation.allows(job.status)
+                            && (!store || !crate::registration::store_excluded(&job.url))
+                    })
+                {
+                    return Ok(json!(0));
+                }
+                let action = if operation == crate::wire::Control::Pause {
+                    Action::Pause
+                } else {
+                    Action::Resume
+                };
+                self.act(action, vec![id])
             }
             Command::Target { id } => {
                 let job = self
@@ -358,12 +534,15 @@ impl Manager {
                         jobs.len() == 1,
                         "A browser message must contain a single link"
                     );
-                    if let Some(saved) = self.queue.jobs.iter().find(|j| j.id == id) {
+                    if let Some(saved) = self.queue.jobs.iter().find(|j| receipt(j, id)) {
                         ensure!(
-                            saved.url == jobs[0].url && saved.quality == jobs[0].quality,
+                            saved.url == jobs[0].url
+                                && saved.quality == jobs[0].quality
+                                && saved.media == jobs[0].media
+                                && saved.zip == jobs[0].zip,
                             "This delivery already belongs to another download"
                         );
-                        return Ok(json!([id]));
+                        return Ok(json!([saved.id]));
                     }
                     jobs[0].id = id;
                 }
@@ -411,7 +590,9 @@ impl Manager {
                 Ok(json!(ids))
             }
             Command::Settings { settings } => {
-                if settings.folder == self.queue.settings.folder {
+                if settings.folder == self.queue.settings.folder
+                    && settings.rules == self.queue.settings.rules
+                {
                     settings.validate_limits()?;
                 } else {
                     settings.validate()?;
@@ -735,6 +916,7 @@ impl Manager {
             }
             let id = job.id;
             job.stop(Status::Connecting);
+            job.expired = false;
             job.error = None;
             job.sha256 = None;
             job.media_height = None;
@@ -808,6 +990,7 @@ impl Manager {
             ),
             Err(e) => {
                 job.stop(Status::Failed);
+                job.expired = crate::http::expired(&e);
                 job.error = Some(format!("{e:#}"));
             }
         }
@@ -897,18 +1080,76 @@ mod tests {
     }
 
     #[test]
+    fn browser_buttons_operate_only_on_the_eligible_row() -> Result<()> {
+        use crate::wire::Control::{Pause, Resume, Retry};
+        let root = tempfile::tempdir()?;
+        let mut engine = Manager::new(root.path().into())?;
+        let _ = engine.dispatch(Command::Add {
+            input: Box::new(Add {
+                urls: "https://example.org/one\nhttps://example.org/two".into(),
+                folder: Some(root.path().into()),
+                ..Default::default()
+            }),
+            ticket: None,
+        })?;
+        let id = engine.queue.jobs[0].id;
+        let cmd = |operation| Command::BrowserControl {
+            id,
+            operation,
+            store: false,
+        };
+        engine.queue.jobs[0].url = "https://www.youtube.com/watch?v=abcdefghijk".into();
+        let store_view = engine.dispatch(Command::BrowserQueue { store: true })?;
+        assert_eq!(store_view["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            engine.dispatch(Command::BrowserControl {
+                id,
+                operation: Pause,
+                store: true
+            })?,
+            0
+        );
+        assert_eq!(engine.dispatch(cmd(Pause))?, 1);
+        assert_eq!(engine.queue.jobs[0].status, Status::Paused);
+        assert_eq!(engine.dispatch(cmd(Pause))?, 0);
+        assert_eq!(engine.dispatch(cmd(Retry))?, 0);
+        assert_eq!(engine.dispatch(cmd(Resume))?, 1);
+        assert_eq!(engine.queue.jobs[0].status, Status::Queued);
+        engine.queue.jobs[0].stop(Status::Failed);
+        engine.queue.jobs[0].error = Some("Lost connection".into());
+        assert_eq!(engine.dispatch(cmd(Resume))?, 0);
+        assert_eq!(engine.dispatch(cmd(Retry))?, 1);
+        assert!(engine.queue.jobs[0].error.is_none());
+        engine.removing.insert(id);
+        assert_eq!(engine.dispatch(cmd(Pause))?, 0);
+        engine.removing.remove(&id);
+        engine.queue.jobs[0].stop(Status::Completed);
+        for operation in [Pause, Resume, Retry] {
+            assert_eq!(engine.dispatch(cmd(operation))?, 0);
+        }
+        assert_eq!(engine.queue.jobs[1].status, Status::Queued);
+        assert!(
+            serde_json::from_value::<Command>(
+                json!({"cmd":"browser_control", "id":id, "operation":"pause"})
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_browser_delivery_is_saved_once_even_after_a_restart() -> Result<()> {
         let root = tempfile::tempdir()?;
         let id = Uuid::new_v4();
         let mut engine = Manager::new(root.path().into())?;
         let send = |quality: &str| Command::Add {
-            input: Add {
+            input: Box::new(Add {
                 urls: "https://x.com/demo/status/123".into(),
                 quality: Some(quality.to_owned()),
                 folder: Some(root.path().into()),
                 paused: true,
                 ..Add::default()
-            },
+            }),
             ticket: Some(id),
         };
         assert_eq!(engine.dispatch(Command::Receipt { id })?, false);
@@ -938,13 +1179,13 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut engine = Manager::new(root.path().into())?;
         let make = |urls: &str, enable| Command::Add {
-            input: Add {
+            input: Box::new(Add {
                 urls: urls.into(),
                 folder: Some(root.path().into()),
                 paused: true,
                 torrent_upload: Some(enable),
                 ..Add::default()
-            },
+            }),
             ticket: None,
         };
         let magnet = "magnet:?xt=urn:btih:0123456789012345678901234567890123456789";
@@ -988,7 +1229,7 @@ mod tests {
             ..Add::default()
         };
         engine.dispatch(Command::Add {
-            input,
+            input: Box::new(input),
             ticket: None,
         })?;
         assert_eq!(engine.dispatch(Command::KeepRunning)?, true);
@@ -1207,7 +1448,7 @@ mod tests {
             ..Add::default()
         };
         engine.dispatch(Command::Add {
-            input,
+            input: Box::new(input),
             ticket: None,
         })?;
         let job = engine.queue.jobs.pop().unwrap();

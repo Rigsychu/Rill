@@ -26,6 +26,47 @@ pub async fn run(
     if job.torrent.is_some() {
         return crate::torrent::download(job, live, torrents, &cancel).await;
     }
+    let result = file_transfer(&pool, job, live, &settings, &cancel).await;
+    if result.as_ref().is_err_and(|e| e.is::<WrongChecksum>())
+        && !job.mirrors.is_empty()
+        && settings.retries > 0
+        && (job.matched_mirrors > 0 || live.get().matched_mirrors > 0)
+        && !cancel.is_cancelled()
+    {
+        // A publisher hash can catch a difference outside our sampled bytes.
+        // Give the primary one clean attempt, with no mixed checkpoint.
+        let mut primary = job.clone();
+        primary.mirrors.clear();
+        primary.done = 0;
+        primary.matched_mirrors = 0;
+        live.update(|j| {
+            j.sha256 = None;
+            j.matched_mirrors = 0;
+            j.status = Status::Retrying;
+            j.note = Some("Checksum mismatch. Retrying the original link alone.".into());
+        });
+        work::prepare(&primary)?;
+        return file_transfer(&pool, &primary, live, &settings, &cancel).await;
+    }
+    result
+}
+
+#[derive(Debug)]
+struct WrongChecksum;
+impl std::fmt::Display for WrongChecksum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SHA-256 mismatch. The damaged download was discarded.")
+    }
+}
+impl std::error::Error for WrongChecksum {}
+
+async fn file_transfer(
+    pool: &http::Pool,
+    job: &Job,
+    live: &Live,
+    settings: &Settings,
+    cancel: &CancellationToken,
+) -> Result<Option<Published>> {
     let mut attempt = 0;
     let mut progress_mark = job.done;
     let mut streams = pool.streams();
@@ -41,14 +82,16 @@ pub async fn run(
             j.connections = 0;
             j.note = None;
         });
-        let result = if job.quality.is_some() {
+        let result = if job.zip.is_some() {
+            crate::zip_select::download(pool, job, live, cancel).await
+        } else if job.quality.is_some() {
             let tools = media::Tools::required()?;
             tokio::select! {
                 _=cancel.cancelled()=>return Ok(None),
-                r=tools.download(job,live,&settings)=>r
+                r=tools.download(job,live,settings)=>r
             }
         } else {
-            http::download(&pool, job, live, &mut streams, &cancel).await
+            http::download(pool, job, live, &mut streams, cancel).await
         };
         if cancel.is_cancelled() {
             return Ok(None);
@@ -155,7 +198,7 @@ pub async fn run(
                 j.parts.clear();
                 j.sha256 = Some(actual);
             });
-            anyhow::bail!("SHA-256 mismatch. The damaged download was discarded.");
+            return Err(WrongChecksum.into());
         }
         (Some(actual), Some(held))
     } else {
