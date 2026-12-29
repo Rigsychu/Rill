@@ -285,35 +285,107 @@ pub(super) async fn member<'a>(
         entry.archive == remote.size && entry.version == remote.version,
         "The ZIP changed since the preview. Preview it again."
     );
+    let span = member_span(&header, entry, after_name)?;
+    let extra = if u32le(&header, 22) == u32::MAX || u32le(&header, 18) == u32::MAX {
+        remote.bytes(after_name..span.start).await?
+    } else {
+        Vec::new()
+    };
+    check_member(&header, &extra, entry)?;
+    Ok((remote, span))
+}
+
+fn member_span(header: &[u8], entry: &Entry, after_name: u64) -> Result<Range<u64>> {
     ensure!(
         header.starts_with(b"PK\x03\x04")
-            && u16le(&header, 6) == entry.flags
-            && u16le(&header, 8) == entry.method
-            && u16le(&header, 26) as usize == entry.path.len()
+            && u16le(header, 6) == entry.flags
+            && u16le(header, 8) == entry.method
+            && u16le(header, 26) as usize == entry.path.len()
             && &header[30..] == entry.path.as_bytes(),
         MISMATCH
     );
-    let start = after_name + u16le(&header, 28) as u64;
+    let start = after_name + u16le(header, 28) as u64;
     let end = start.checked_add(entry.compressed).context(MISMATCH)?;
     ensure!(
         end <= entry.limit,
         "ZIP member crosses another file boundary"
     );
-    let size = u32le(&header, 22);
-    let compressed = u32le(&header, 18);
-    let extra = if size == u32::MAX || compressed == u32::MAX {
-        remote.bytes(after_name..start).await?
-    } else {
-        Vec::new()
-    };
-    let (size, compressed, _) = lengths(&extra, size, compressed, 0, 0)?;
+    Ok(start..end)
+}
+
+fn check_member(header: &[u8], extra: &[u8], entry: &Entry) -> Result<()> {
+    let (size, compressed, _) = lengths(extra, u32le(header, 22), u32le(header, 18), 0, 0)?;
     let descriptor = entry.flags & 8 != 0;
     let matches = |actual: u64, expected: u64| actual == expected || (descriptor && actual == 0);
     ensure!(
         matches(size, entry.size)
             && matches(compressed, entry.compressed)
-            && matches(u32le(&header, 14).into(), entry.crc32.into()),
+            && matches(u32le(header, 14).into(), entry.crc32.into()),
         MISMATCH
     );
-    Ok((remote, start..end))
+    Ok(())
+}
+
+/// Core packages use ordinary single-volume ZIPs. Reuse the same bounds,
+/// path checks and local-header validation as the remote ZIP picker. Never
+/// extract a path here. The installer decides which files may be written.
+pub(crate) fn package(
+    data: &[u8],
+    digest: &str,
+    max_files: usize,
+    mut remaining: u64,
+    mut visit: impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<()> {
+    use std::io::Read;
+    let end = data.len().checked_sub(22).context(INVALID)?;
+    let tail = &data[end..];
+    ensure!(find_end(tail) == Some(0) && u32le(tail, 4) == 0, INVALID);
+    let index = Index {
+        offset: u32le(tail, 16).into(),
+        size: u32le(tail, 12).into(),
+        records: u16le(tail, 10).into(),
+    };
+    index.validate(end as u64)?;
+    ensure!(
+        u16le(tail, 8) as u64 == index.records && index.records <= max_files as u64,
+        INVALID
+    );
+    let (entries, skipped) = parse(
+        &data[index.offset as usize..end],
+        &index,
+        data.len() as u64,
+        digest,
+    )?;
+    ensure!(
+        skipped == 0 && entries.len() as u64 == index.records,
+        INVALID
+    );
+    for entry in entries {
+        remaining = remaining
+            .checked_sub(entry.size)
+            .context("Package exceeds the unpacked size limit")?;
+        let start = entry.offset as usize;
+        let name_end = start + 30 + entry.path.len();
+        let header = &data[start..name_end]; // bounded by Entry::validate
+        let span = member_span(header, &entry, name_end as u64)?;
+        check_member(header, &data[name_end..span.start as usize], &entry)?;
+        let raw = &data[span.start as usize..span.end as usize];
+        let mut decoded = Vec::new();
+        let bytes = if entry.method == 8 {
+            let mut decoder = flate2::read::DeflateDecoder::new(raw);
+            (&mut decoder)
+                .take(entry.size + 1)
+                .read_to_end(&mut decoded)?;
+            ensure!(decoder.total_in() == entry.compressed, MISMATCH);
+            decoded.as_slice()
+        } else {
+            raw
+        };
+        ensure!(
+            bytes.len() as u64 == entry.size && crc32fast::hash(bytes) == entry.crc32,
+            MISMATCH
+        );
+        visit(&entry.path, bytes)?;
+    }
+    Ok(())
 }

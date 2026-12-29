@@ -36,9 +36,15 @@ Only **Download** adds the checked rows. The browser handoff accepts up to 1,000
 
 ### Updating Rill
 
-Exit Rill with **Ctrl+Q** and wait for it to close. The installer leaves existing installations alone. To install again at the same location, keep a backup of your old program folder under a different name, then run setup and choose the same media option. Keep `%LOCALAPPDATA%\Rill` in place for your queue and settings. For a portable copy, extract the new ZIP to a clean folder.
+**Rill 0.6.1 or later**. Select **Check for updates** in the left sidebar. Rill shows the installed version, the latest stable version and the release notes. If a new release is available, finish or pause any active and queued downloads, then choose **Update and restart**. You can cancel while the package downloads. After Rill verifies the files and checks the queue again, it saves your queue, replaces Core in the same folder and opens the new version. Preferences, downloads, future schedules and optional media tools stay in place.
 
-Open the new Rill and enable browser integration again. If you used the same extension folder, choose **Apply update** in the toolbar popup or **Reload** on the browser’s extensions page, then refresh your tabs. If you moved to a new folder, remove the old unpacked extension and load the current one. Use the 0.6.0 desktop and extension together for **Send selected links to Rill** and **Remember source pages**.
+The desktop contacts [GitHub’s public release API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) only when you check or install. It sends an ordinary HTTPS request identifying the Rill version, without your queue, links or GitHub credentials. Rill checks the portable ZIP against the release’s SHA-256 list and [GitHub’s asset digest](https://docs.github.com/en/rest/releases/assets#get-a-release-asset). Both come from GitHub. These packages are unsigned. A changed release requires a new check.
+
+**More actions → Changelog** shows the releases included with this copy of Rill, even offline.
+
+**Manual updates for 0.6.0 and earlier**. Exit Rill with **Ctrl+Q** and wait for it to close. The installer leaves existing installations alone. To install again at the same location, keep a backup of your old program folder under a different name, then run setup and choose the same media option. Keep `%LOCALAPPDATA%\Rill` in place for your queue and settings. For a portable copy, extract the new ZIP to a clean folder.
+
+If the program moved, open the new Rill and enable browser integration again. For the unpacked extension in the same folder, choose **Apply update** in the toolbar popup or **Reload** on the browser’s extensions page, then refresh your tabs. If you moved to a new folder, remove the old unpacked extension and load the current one. Use desktop and extension versions 0.6.0 or later together for **Send selected links to Rill** and **Remember source pages**.
 
 ## Automatic folders
 
@@ -56,9 +62,9 @@ Your accent colors the logo, active percentages, progress bars and speed graph. 
 
 ## Follow the queue
 
-Click a row to see its progress, speed, source, save location and available actions in the right panel. Double-click the row, press **Enter** on it or choose **Details** to open the full dialog. Use the checkboxes for bulk actions. You can combine any status tab with **All file types** and search.
+Click a row to see its progress, speed, source, save location and available actions in the left sidebar. Double-click the row, press **Enter** on it or choose **Details** to open the full dialog. Use the checkboxes for bulk actions. You can combine any status tab with **All file types** and search.
 
-The graph above the queue shows the last minute. The top line is the combined speed of every download, even those hidden by filters. The shaded area follows the active file in the right panel. Point at the graph or focus it and use **←** and **→** to inspect a sample. **Esc** returns to live readings.
+The graph above the queue shows the last minute. The top line is the combined speed of every download, even those hidden by filters. The shaded area follows the active file in the left sidebar. Point at the graph or focus it and use **←** and **→** to inspect a sample. **Esc** returns to live readings.
 
 Press **Ctrl+M** or choose **More actions → Mini mode** for an always-on-top window. Use the left and right arrows to switch downloads, then pause, resume or retry the displayed item. Click its name to find it in the full queue. **Esc** or **Ctrl+M** restores the full window.
 
@@ -66,7 +72,7 @@ Open **More actions → Download statistics** to compare daily **Count** or **Si
 
 Each active download gets a Windows tray icon showing its percentage or an arrow for unknown size. Its color matches the dot on the file icon in Rill. Hover for the filename, progress and speed, click to find the row, or right-click for queue controls. Check the tray overflow for hidden icons.
 
-The segments beside each active percentage show overall progress. A repeating pattern means the size is unknown. For parallel HTTP downloads, the right panel shows how far each connection has progressed through its range and its current speed. When paused, the panel shows saved progress instead.
+The segments beside each active percentage show overall progress. A repeating pattern means the size is unknown. For parallel HTTP downloads, the left sidebar shows how far each connection has progressed through its range and its current speed. When paused, the panel shows saved progress instead.
 
 ## Direct downloads and mirrors
 
@@ -221,6 +227,17 @@ The portable app accepts a single HTTP(S) link, magnet link or local `.torrent` 
 
 After packaging, `.\scripts\install.ps1` installs a fresh per-user copy in `%LOCALAPPDATA%\Programs\Rill`. It checks the ZIP, registers the bridge and creates **Rill** and **Set up Rill for Chrome** in Start. The latter runs `Rill.exe --setup-chrome` and works while an earlier copy is downloading. Run with `-WhatIf` to preview the destination, `-Core` to install Core, or `-NoBridge` or `-NoShortcut` to skip those steps. Existing installations stay untouched. If only an identical extension folder is already staged there, `-UseStagedExtension` checks each file against the ZIP and keeps the folder in place.
 
+### Update checks
+
+After packaging, run the offline check against the Core ZIP. This exercises unpacking, rollback after a file lock or launch failure, and a successful replacement in a disposable directory.
+
+```powershell
+$env:RILL_TEST_CORE = (Resolve-Path .\dist\Rill-Core-Windows-x64.zip).Path
+cargo test --locked --lib local_release_matches_updater -- --ignored
+```
+
+To verify the actual public GitHub package the same way, run `cargo test --locked --lib github_release_matches -- --ignored`. Both tests leave the installed copy alone. Publish a stable `vX.Y.Z` tag with the Core ZIP and `SHA256SUMS.txt` containing its SHA-256, two spaces and the exact filename. The updater expects the file list in `assets/core-files.txt` and a matching extension version. Keep this layout compatible with older updaters.
+
 ### Optional interface tests
 
 The end-to-end tests use Python Playwright and Chromium for Testing. They require a debug build, an interactive Windows session, and a test account with no existing Rill bridge for the Chromium checks. The desktop driver uses an isolated data directory and a debug-only loopback WebView2 test port. Chromium tests use disposable browser profiles, temporarily register this build's bridge for the test account, and unregister it when done.
@@ -230,6 +247,7 @@ python -m pip install playwright
 python -m playwright install chromium
 python -B tests/desktop_flows.py
 python -B tests/desktop_overview.py
+python -B tests/desktop_updates.py
 python -B tests/desktop_add.py
 python -B tests/desktop_batch.py
 python -B tests/desktop_preflight.py

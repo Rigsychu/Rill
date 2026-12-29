@@ -1,5 +1,14 @@
 # Rill releases
 
+## [0.6.1](https://github.com/Rigsychu/Rill/releases/tag/v0.6.1)
+
+- Find **New download**, file types, the selected file’s details, browser integration and settings together on the left. The speed graph and queue stay on the right.
+- Choose **Check for updates** to see the latest stable GitHub release. Read the notes, then choose **Update and restart** when the queue is idle.
+- See this release and earlier changes offline under **More actions → Changelog**.
+- Updates check the Core ZIP against GitHub’s SHA-256 digest and the release checksums. Rill keeps your queue, preferences and optional media tools in place.
+
+The in-app updater starts with this version. For 0.6.0 and earlier, use the [manual update instructions](docs/GUIDE.md#updating-rill).
+
 ## [0.6.0](https://github.com/Rigsychu/Rill/releases/tag/v0.6.0)
 
 ### Desktop

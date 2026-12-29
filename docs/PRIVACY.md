@@ -1,6 +1,6 @@
 # How Rill handles your data
 
-**Rill browser extension 0.6.0 for Windows**
+**Rill browser extension 0.6.1 for Windows**
 
 The extension connects your browser to Rill on this computer through native messaging. This policy covers the Chrome Web Store edition and the separate unpacked extension included with Rill for Windows. Rill has no cloud account, advertising or analytics service. Rill does not sell your information.
 

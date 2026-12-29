@@ -97,6 +97,7 @@ window.RillOverview = function RillOverview(options) {
     visible("file-series", !!job && active(job));
     graph.select(job && active(job) ? job : null);
     if (!job) return;
+    RillFiles.paint($("inspect-icon"), job);
     const done = job.status === "completed", failed = job.status === "failed";
     const focused = state.focus === job.id;
     const pane = $("inspector");

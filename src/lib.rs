@@ -30,6 +30,7 @@ pub mod storage;
 pub mod torrent;
 mod transfer;
 pub mod tray;
+pub mod update;
 pub mod wire;
 pub mod work;
 pub mod zip_select;

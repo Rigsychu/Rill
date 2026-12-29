@@ -22,14 +22,15 @@
   <script src="batch.js" defer></script>
   <script src="routing.js" defer></script>
   <script src="stats.js" defer></script>
+  <script src="updates.js" defer></script>
   <script src="mini.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body class="fresh">
   <div id="file-art" aria-hidden="true"></div>
   <main>
-    <header>
-      <div class="strip drag">
+    <div id="sidebar">
+      <div class="sidebar-top">
         <div class="brand title drag">
           <svg class="brand-icon" aria-hidden="true" width="34" height="34" viewBox="0 0 64 64">
             <rect x="1" y="1" width="62" height="62" rx="16" fill="var(--button)"/>
@@ -37,136 +38,146 @@
           </svg>
           <h1>Rill</h1>
         </div>
-        <button id="import-links" class="soft" hidden><i data-icon="import" data-size="16"></i>Import links</button>
-        <label class="search"><i data-icon="search" data-size="17"></i>
-          <input id="search" type="search" placeholder="Search downloads" aria-label="Search downloads" autocomplete="off" spellcheck="false">
-          <kbd>Ctrl F</kbd><button id="unsearch" aria-label="Clear search" type="button" hidden><i data-icon="close" data-size="15"></i></button>
-        </label>
         <button id="new" class="primary" title="New download (Ctrl+N)"><i data-icon="plus"></i>New download</button>
-        <button id="options" class="square" title="More actions" aria-label="More actions" aria-haspopup="menu"><i data-icon="more" data-size="18"></i></button>
-        <div class="window-buttons">
-          <button data-window="minimize" aria-label="Minimize" title="Minimize"><i data-icon="minus" data-size="16"></i></button>
-          <button data-window="maximize" aria-label="Maximize" id="maxbutton" title="Maximize"><i data-icon="maximize" data-size="15"></i></button>
-          <button data-window="close" aria-label="Close" title="Close"><i data-icon="close" data-size="17"></i></button>
+        <button id="import-links" class="soft" hidden><i data-icon="import" data-size="16"></i>Import links</button>
+        <div class="type-filter">
+          <button class="soft" id="categories" aria-expanded="false" aria-controls="types"><span>All file types</span><i data-icon="chevron" data-size="14"></i></button>
+          <div id="types" role="group" aria-label="File types" hidden></div>
         </div>
       </div>
-      <section id="overview" aria-label="Transfer activity">
-        <div class="reading">
-          <div id="speed" title="Combined download speed"><strong id="speed-value">0</strong> <span id="speed-unit">B/s</span></div>
-          <p id="summary"></p>
-          <div class="transport">
-            <button id="pause" class="soft" disabled><i data-icon="pause" data-size="14"></i>Pause all</button>
-            <button id="resume" class="soft" disabled><i data-icon="play" data-size="14"></i>Resume all</button>
-            <button id="limit" class="soft" aria-haspopup="menu" title="Speed limit"><span>No speed limit</span><i data-icon="chevron" data-size="13"></i></button>
+      <aside id="inspector" aria-label="Selected download" hidden>
+        <div class="inspect-lead">
+          <div class="inspect-title">
+            <i class="file-badge" id="inspect-icon" aria-hidden="true"></i>
+            <h2 id="inspect-name" dir="auto"></h2>
           </div>
+          <div class="inspect-readout"><strong id="inspect-progress"></strong><span id="inspect-state"></span></div>
         </div>
-        <div class="chart">
-          <div class="chart-key">
-            <span id="sample-time" hidden></span>
-            <span class="series">All downloads <b id="overall-rate"></b></span>
-            <span class="series" id="file-series" hidden><span id="series-name" dir="auto"></span><b id="series-rate"></b></span>
-          </div>
-          <canvas id="graph" class="quiet" tabindex="0" role="img" aria-label="Download speeds over the last minute. Use the arrow keys to read samples."></canvas>
+        <p id="inspect-note" hidden></p>
+        <div id="channel-map" hidden>
+          <h3 id="channel-title"></h3>
+          <div id="channels"></div>
         </div>
-      </section>
-    </header>
-    <div class="warning" id="warning" role="alert" hidden></div>
-    <div id="priority" role="status" hidden>
-      <i data-icon="sparkle" data-size="16"></i><span>Finishing first</span>
-      <strong id="priority-name" dir="auto"></strong>
-      <button id="restore" class="textlink">Restore queue</button>
-    </div>
-    <div class="views">
-      <nav id="library" aria-label="Downloads"></nav>
-      <div id="picked" hidden>
-        <strong id="selected"></strong>
-        <button id="resume-picked" class="soft"><i data-icon="play" data-size="14"></i>Resume</button>
-        <button id="pause-picked" class="soft"><i data-icon="pause" data-size="14"></i>Pause</button>
-        <button id="remove" class="soft remove" disabled title="Remove from list (Delete)"><i data-icon="trash" data-size="15"></i>Remove</button>
-        <button id="clear-picked" class="textlink">Clear selection</button>
-      </div>
-      <div class="type-filter">
-        <button class="soft" id="categories" aria-expanded="false" aria-controls="types"><span>All file types</span><i data-icon="chevron" data-size="14"></i></button>
-        <div id="types" role="group" aria-label="File types" hidden></div>
-      </div>
-      <button id="sort" class="square" title="Queue order" aria-label="Sort downloads" aria-haspopup="menu"><i data-icon="sort" data-size="17"></i><span class="sr-only">Queue order</span></button>
+        <dl class="inspect-facts">
+          <dt>Saved</dt><dd id="inspect-saved"></dd>
+          <dt id="inspect-when">Time left</dt><dd id="inspect-time"></dd>
+          <dt>From</dt><dd id="inspect-from" dir="auto"></dd>
+          <dt>To</dt><dd id="inspect-to" dir="auto"></dd>
+          <dt id="inspect-mode-label">If interrupted</dt><dd id="inspect-mode"></dd>
+        </dl>
+        <div class="inspect-actions">
+          <button id="inspect-action" class="soft"></button>
+          <button id="inspect-priority" class="soft"></button>
+          <button id="inspect-reveal" class="soft"><i data-icon="folderopen" data-size="15"></i>Show in folder</button>
+          <button id="inspect-renew" class="soft"></button>
+          <button id="inspect-details" class="soft"><i data-icon="info" data-size="15"></i>Details</button>
+          <button id="inspect-remove" class="soft remove"><i data-icon="trash" data-size="15"></i>Remove</button>
+        </div>
+      </aside>
+      <nav class="sidebar-links" aria-label="Application">
+        <button id="integrations"><i data-icon="chrome" data-size="16"></i>Browser extension<span id="linked" hidden></span></button>
+        <button id="check-updates"><i data-icon="refresh" data-size="16"></i>Check for updates</button>
+        <button id="settings"><i data-icon="settings" data-size="16"></i>Settings</button>
+      </nav>
     </div>
     <div id="workspace">
-    <section id="table" aria-label="Download list">
-      <h2 class="sr-only"><span id="heading">All downloads</span> <span id="count">0</span></h2>
-      <div id="columns" class="columns row-grid">
-        <label class="checkcell" title="Select all visible downloads"><input type="checkbox" id="all" aria-label="Select all visible downloads"></label>
-        <button data-sort="name">Name</button>
-        <button data-sort="size">Size</button>
-        <button data-sort="progress">Progress</button>
-        <button data-sort="speed">Speed</button>
-        <span class="time">Time left</span>
-        <span class="actions-label">Actions</span>
-      </div>
-      <div id="rows" role="list" aria-label="Downloads"></div>
-      <div id="empty" hidden>
-        <div class="empty-inner">
-          <div id="empty-art" aria-hidden="true">
-            <svg viewBox="0 0 440 190" fill="none">
-              <defs>
-                <linearGradient id="fall" x1="0" y1="0" x2="0" y2="1"><stop class="flow-b" stop-opacity="0"/><stop offset="1" class="flow-b"/></linearGradient>
-                <linearGradient id="body" x1="0" y1="0" x2=".4" y2="1"><stop class="flow-b"/><stop offset="1" class="flow-a"/></linearGradient>
-              </defs>
-              <g class="rings">
-                <ellipse cx="220" cy="138" rx="34" ry="8"/><ellipse cx="220" cy="138" rx="74" ry="17.5"/>
-                <ellipse cx="220" cy="138" rx="118" ry="28"/><ellipse cx="220" cy="138" rx="165" ry="39"/>
-                <ellipse cx="220" cy="138" rx="214" ry="50"/>
-              </g>
-              <path class="falls" d="M196 6v44M208 26v36M232 14v48M244 34v22" stroke="url(#fall)" stroke-width="2" stroke-linecap="round"/>
-              <path class="drop" d="M213 40q0-6 7-6t7 6v45l13-13q4-4 8 0l3 3q4 4 0 8l-24 25q-7 7-14 0l-24-25q-4-4 0-8l3-3q4-4 8 0l13 13z" fill="url(#body)"/>
-            </svg>
+      <header>
+        <div class="strip drag">
+          <h2 class="queue-title"><span id="heading">All downloads</span><span id="count">0</span></h2>
+          <label class="search"><i data-icon="search" data-size="17"></i>
+            <input id="search" type="search" placeholder="Search downloads" aria-label="Search downloads" autocomplete="off" spellcheck="false">
+            <kbd>Ctrl F</kbd><button id="unsearch" aria-label="Clear search" type="button" hidden><i data-icon="close" data-size="15"></i></button>
+          </label>
+          <button id="options" class="square" title="More actions" aria-label="More actions" aria-haspopup="menu"><i data-icon="more" data-size="18"></i></button>
+          <div class="window-buttons">
+            <button data-window="minimize" aria-label="Minimize" title="Minimize"><i data-icon="minus" data-size="16"></i></button>
+            <button data-window="maximize" aria-label="Maximize" id="maxbutton" title="Maximize"><i data-icon="maximize" data-size="15"></i></button>
+            <button data-window="close" aria-label="Close" title="Close"><i data-icon="close" data-size="17"></i></button>
           </div>
-          <div id="empty-symbol" hidden></div>
-          <h2 id="empty-title"></h2>
-          <p id="empty-hint"></p>
-          <button id="empty-button" class="secondary"></button>
         </div>
-        <div id="connect" hidden>
-          <div class="browser-icon"><div class="browser-logo"></div></div>
-          <div class="grow"><strong>Download straight from Chrome</strong><p>Send files, YouTube videos and X clips to Rill.</p></div>
-          <button id="connect-button" class="secondary">Set up extension<i data-icon="right" data-size="16"></i></button>
-          <button id="dismiss" class="quiet" title="Dismiss" aria-label="Dismiss"><i data-icon="close" data-size="16"></i></button>
+        <section id="overview" aria-label="Transfer activity">
+          <div class="reading">
+            <div id="speed" title="Combined download speed"><strong id="speed-value">0</strong> <span id="speed-unit">B/s</span></div>
+            <p id="summary"></p>
+            <div class="transport">
+              <button id="pause" class="soft" disabled><i data-icon="pause" data-size="14"></i>Pause all</button>
+              <button id="resume" class="soft" disabled><i data-icon="play" data-size="14"></i>Resume all</button>
+              <button id="limit" class="soft" aria-haspopup="menu" title="Speed limit"><span>No speed limit</span><i data-icon="chevron" data-size="13"></i></button>
+            </div>
+          </div>
+          <div class="chart">
+            <div class="chart-key">
+              <span id="sample-time" hidden></span>
+              <span class="series"><span class="total-label">All downloads</span><b id="overall-rate"></b></span>
+              <span class="series" id="file-series" hidden><span id="series-name" dir="auto"></span><b id="series-rate"></b></span>
+            </div>
+            <canvas id="graph" class="quiet" tabindex="0" role="img" aria-label="Download speeds over the last minute. Use the arrow keys to read samples."></canvas>
+          </div>
+        </section>
+      </header>
+      <div class="warning" id="warning" role="alert" hidden></div>
+      <div id="priority" role="status" hidden>
+        <i data-icon="sparkle" data-size="16"></i><span>Finishing first</span>
+        <strong id="priority-name" dir="auto"></strong>
+        <button id="restore" class="textlink">Restore queue</button>
+      </div>
+      <div class="views">
+        <nav id="library" aria-label="Downloads"></nav>
+        <div id="picked" hidden>
+          <strong id="selected"></strong>
+          <button id="resume-picked" class="soft"><i data-icon="play" data-size="14"></i>Resume</button>
+          <button id="pause-picked" class="soft"><i data-icon="pause" data-size="14"></i>Pause</button>
+          <button id="remove" class="soft remove" disabled title="Remove from list (Delete)"><i data-icon="trash" data-size="15"></i>Remove</button>
+          <button id="clear-picked" class="textlink">Clear selection</button>
         </div>
+        <button id="sort" class="square" title="Queue order" aria-label="Sort downloads" aria-haspopup="menu"><i data-icon="sort" data-size="17"></i><span class="sr-only">Queue order</span></button>
       </div>
-    </section>
-    <aside id="inspector" aria-label="Selected download" hidden>
-      <div class="inspect-lead">
-        <h2 id="inspect-name" dir="auto"></h2>
-        <div class="inspect-readout"><strong id="inspect-progress"></strong><span id="inspect-state"></span></div>
-      </div>
-      <p id="inspect-note" hidden></p>
-      <div id="channel-map" hidden>
-        <h3 id="channel-title"></h3>
-        <div id="channels"></div>
-      </div>
-      <dl class="inspect-facts">
-        <dt>Saved</dt><dd id="inspect-saved"></dd>
-        <dt id="inspect-when">Time left</dt><dd id="inspect-time"></dd>
-        <dt>From</dt><dd id="inspect-from" dir="auto"></dd>
-        <dt>To</dt><dd id="inspect-to" dir="auto"></dd>
-        <dt id="inspect-mode-label">If interrupted</dt><dd id="inspect-mode"></dd>
-      </dl>
-      <div class="inspect-actions">
-        <button id="inspect-action" class="soft"></button>
-        <button id="inspect-priority" class="soft"></button>
-        <button id="inspect-reveal" class="soft"><i data-icon="folderopen" data-size="15"></i>Show in folder</button>
-        <button id="inspect-renew" class="soft"></button>
-        <button id="inspect-details" class="soft"><i data-icon="info" data-size="15"></i>Details</button>
-        <button id="inspect-remove" class="soft remove"><i data-icon="trash" data-size="15"></i>Remove</button>
-      </div>
-    </aside>
+      <section id="table" aria-label="Download list">
+        <div id="columns" class="columns row-grid">
+          <label class="checkcell" title="Select all visible downloads"><input type="checkbox" id="all" aria-label="Select all visible downloads"></label>
+          <button data-sort="name">Name</button>
+          <button data-sort="size">Size</button>
+          <button data-sort="progress">Progress</button>
+          <button data-sort="speed">Speed</button>
+          <span class="time">Time left</span>
+          <span class="actions-label">Actions</span>
+        </div>
+        <div id="rows" role="list" aria-label="Downloads"></div>
+        <div id="empty" hidden>
+          <div class="empty-inner">
+            <div id="empty-art" aria-hidden="true">
+              <svg viewBox="0 0 440 190" fill="none">
+                <defs>
+                  <linearGradient id="fall" x1="0" y1="0" x2="0" y2="1"><stop class="flow-b" stop-opacity="0"/><stop offset="1" class="flow-b"/></linearGradient>
+                  <linearGradient id="body" x1="0" y1="0" x2=".4" y2="1"><stop class="flow-b"/><stop offset="1" class="flow-a"/></linearGradient>
+                </defs>
+                <g class="rings">
+                  <ellipse cx="220" cy="138" rx="34" ry="8"/><ellipse cx="220" cy="138" rx="74" ry="17.5"/>
+                  <ellipse cx="220" cy="138" rx="118" ry="28"/><ellipse cx="220" cy="138" rx="165" ry="39"/>
+                  <ellipse cx="220" cy="138" rx="214" ry="50"/>
+                </g>
+                <path class="falls" d="M196 6v44M208 26v36M232 14v48M244 34v22" stroke="url(#fall)" stroke-width="2" stroke-linecap="round"/>
+                <path class="drop" d="M213 40q0-6 7-6t7 6v45l13-13q4-4 8 0l3 3q4 4 0 8l-24 25q-7 7-14 0l-24-25q-4-4 0-8l3-3q4-4 8 0l13 13z" fill="url(#body)"/>
+              </svg>
+            </div>
+            <div id="empty-symbol" hidden></div>
+            <h2 id="empty-title"></h2>
+            <p id="empty-hint"></p>
+            <button id="empty-button" class="secondary"></button>
+          </div>
+          <div id="connect" hidden>
+            <div class="browser-icon"><div class="browser-logo"></div></div>
+            <div class="grow"><strong>Download straight from Chrome</strong><p>Send files, YouTube videos and X clips to Rill.</p></div>
+            <button id="connect-button" class="secondary">Set up extension<i data-icon="right" data-size="16"></i></button>
+            <button id="dismiss" class="quiet" title="Dismiss" aria-label="Dismiss"><i data-icon="close" data-size="16"></i></button>
+          </div>
+        </div>
+      </section>
+      <footer>
+        <button id="folder" title="Open download folder"><i data-icon="folder" data-size="15"></i><span>Downloads</span></button>
+        <span class="free"><i data-icon="storage" data-size="15"></i><span id="free">— free</span></span>
+      </footer>
     </div>
-    <footer>
-      <button id="folder" title="Open download folder"><i data-icon="folder" data-size="15"></i><span>Downloads</span></button>
-      <span class="free"><i data-icon="storage" data-size="15"></i><span id="free">— free</span></span>
-      <button id="integrations"><i data-icon="chrome" data-size="16"></i>Browser extension<span id="linked" hidden></span></button>
-      <button id="settings"><i data-icon="settings" data-size="16"></i>Settings</button>
-    </footer>
   </main>
   <div id="menu" role="menu" hidden></div>
   <dialog id="dialog" aria-labelledby="dialog-title"></dialog>

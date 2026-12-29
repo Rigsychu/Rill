@@ -19,9 +19,11 @@
   <a href="https://github.com/Rigsychu/Rill/releases/latest">Release notes &amp; checksums</a>
 </p>
 
-![Rill 0.6.0 in Obsidian with Outline icons, a speed graph and the selected file’s eight connections](docs/images/queue.png)
+![Rill 0.6.1 in Obsidian with Outline icons, a speed graph and the selected file’s eight connections](docs/images/queue.png)
 
-**New in [Rill 0.6.0](https://github.com/Rigsychu/Rill/releases/tag/v0.6.0)** · Highlight links in Chrome, review them in Rill and [start five together](docs/GUIDE.md#start-five-downloads-together). Click a file in the redesigned queue to compare its speed with the total and see each connection. New installations use Obsidian and Outline icons.
+**New in [Rill 0.6.1](CHANGELOG.md)** · The left sidebar puts **New download**, file details and settings in one place. Choose **Check for updates** to review a GitHub release and install it when the queue is idle. Read previous changes offline in **More actions → Changelog**.
+
+Highlight links in Chrome, review them in Rill and [start five together](docs/GUIDE.md#start-five-downloads-together). Click a file to compare its speed with the total and see each connection. New installations use Obsidian and Outline icons.
 
 Rill shares connections across files from the same server, waits out network outages and helps [refresh expired links](docs/GUIDE.md#transfer-settings-and-recovery). You can set a speed limit per file and get one completion summary for a batch. [See what changed](CHANGELOG.md).
 

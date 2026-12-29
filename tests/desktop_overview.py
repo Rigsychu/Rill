@@ -10,7 +10,7 @@ from playwright.sync_api import expect
 
 
 def expect_icons(page, style):
-    badges = page.locator(".item .file-badge, #types .file-badge")
+    badges = page.locator(".item .file-badge, #types .file-badge, #inspect-icon")
     assert badges.count() > 0
     assert badges.evaluate_all("""(badges, style) => badges.every(b => {
         const href = b.querySelector("use").getAttribute("href");
@@ -22,11 +22,20 @@ def expect_icons(page, style):
 
 def expect_layout(page):
     overflow = page.evaluate("""() => {
-        const boxes = 'main,header,.strip,#overview,.chart-key,.views,#library,#workspace,.columns,.item,#inspector,footer';
+        const boxes = 'main,#sidebar,.sidebar-links,header,.strip,#overview,.chart-key,.views,#library,#picked,#workspace,.columns,.item,#inspector,footer';
         return [...document.querySelectorAll(boxes)].filter(e => e.scrollWidth > e.clientWidth + 1)
             .map(e => [e.id || e.className, e.clientWidth, e.scrollWidth]);
     }""")
     assert not overflow, overflow
+    assert page.evaluate("""() => {
+        const box = s => document.querySelector(s).getBoundingClientRect();
+        const side = box('#sidebar'), queue = box('#workspace');
+        const controls = ['#new', '#categories', '#inspector', '#integrations', '#check-updates', '#settings'].map(box);
+        return side.left === 0 && side.right <= queue.left && side.height === queue.height &&
+            controls.every((r, i) => r.width > 0 && r.left >= side.left && r.right <= queue.left &&
+                !(!i && r.top < 0) && (i === 0 || r.top >= controls[i-1].bottom)) &&
+            controls.at(-1).bottom <= innerHeight && controls.at(-1).bottom > innerHeight - 24;
+    }""")
 
 
 def run():
@@ -59,6 +68,7 @@ def run():
             expect(loc(".item[data-status=downloading]")).to_have_count(2)
             loc(".item:has([data-shape=video]) .file").click()
             expect(loc("#inspect-name")).to_have_text("Tidepool documentary 2160p.mp4")
+            expect(loc("#inspect-icon")).to_have_attribute("data-shape", "video")
             expect(loc("#file-series")).to_be_visible()
             expect(loc("#series-rate")).to_have_text(re.compile(r"[1-9].* [KM]B/s"), timeout=12000)
             page.wait_for_function("""() => {
@@ -88,6 +98,7 @@ def run():
             expect(loc("#picked")).to_be_hidden()
             page.keyboard.press("Control+Space")
             expect(loc("#selected")).to_have_text("1 selected")
+            expect_layout(page)
             page.keyboard.press("Control+Space")
             expect(loc("#picked")).to_be_hidden()
             page.keyboard.press("Space")

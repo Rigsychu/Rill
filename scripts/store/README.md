@@ -1,6 +1,6 @@
 # Rill for the Chrome Web Store
 
-This kit is for **Rill 0.6.0** and the existing [developer dashboard](https://chrome.google.com/webstore/devconsole/) draft **hkmdkkbndcjdfagcnmechfimenicgmcj**. The Windows bridge is already paired with this ID in `assets/store-extension-id.txt`. Keep this item for updates.
+This kit is for **Rill 0.6.1** and the existing [developer dashboard](https://chrome.google.com/webstore/devconsole/) draft **hkmdkkbndcjdfagcnmechfimenicgmcj**. The Windows bridge is already paired with this ID in `assets/store-extension-id.txt`. Keep this item for updates.
 
 ## Update the paired draft
 

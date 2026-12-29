@@ -157,6 +157,8 @@
       e.preventDefault();
       run(() => fn(e));
     });
+  const updates = RillUpdates({ $, rpc, send, click, modalBox, dismiss,
+    busy(on) { actionBusy = on; }, state: () => data, waiting: () => pending.length > 0 });
   async function refresh() {
     receive(await rpc("snapshot"));
   }
@@ -259,6 +261,10 @@
       else call.resolve(value);
     },
     state: receive,
+    updateProgress: updates.progress,
+    updated(version) {
+      toast("Updated to Rill " + version);
+    },
     mini(on) {
       const wasMini = mini.active;
       mini.set(on);
@@ -334,6 +340,7 @@
   }
   function showWaiting() {
     if ($("dialog-wait")) visible("dialog-wait", dialog.open && pending.length > 0);
+    if (modal === "updates" && pending.length) updates.waitForLinks();
   }
   // The native side validates the file and keeps its contents. This only sees a ticket.
   async function fetchTorrent(cmd, args) {
@@ -440,6 +447,7 @@
     click("restore", () => act("restore", []));
     click("settings", () => settings());
     click("integrations", () => browserSetup());
+    click("check-updates", () => { refreshDialog = updates.open(); });
     click("connect-button", () => browserSetup());
     click("dismiss", () => {
       dismissed = true;
@@ -743,8 +751,8 @@
     const chosen = current(), bulk = chosen.length > 0;
     visible("library", !bulk && !!jobs.length);
     visible("picked", bulk);
-    visible("categories", !bulk && !!jobs.length);
-    if (bulk || !jobs.length) closeTypes();
+    visible("categories", !!jobs.length);
+    if (!jobs.length) closeTypes();
     text($("selected"), bulk ? chosen.length + " selected" : "");
     $("resume-picked").disabled = !chosen.some(resumable);
     $("pause-picked").disabled = !chosen.some(pausable);
@@ -966,6 +974,7 @@
           ]
         : []),
       ["palette", "Themes", () => settings("appearance")],
+      ["clock", "Changelog", updates.changelog],
       ["shortcuts", "Keyboard shortcuts", shortcuts, false, "?"],
       ["power", "Quit Rill", quit, false, "Ctrl Q"],
     ]);

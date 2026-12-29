@@ -35,6 +35,10 @@ pub enum Command {
     #[serde(skip)]
     KeepRunning,
     #[serde(skip)]
+    CheckUpdateIdle,
+    #[serde(skip)]
+    InstallUpdate(Box<crate::update::Staged>),
+    #[serde(skip)]
     Poll {
         revision: u64,
     },
@@ -415,6 +419,21 @@ impl Manager {
         }
     }
 
+    fn check_update_idle(&self) -> Result<()> {
+        ensure!(
+            self.active.is_empty()
+                && self.tasks.is_empty()
+                && !self.queue.jobs.iter().any(|job| {
+                    job.status.active()
+                        || job.status == Status::Queued
+                        || (job.status == Status::Scheduled
+                            && job.scheduled.is_none_or(|t| t <= now()))
+                }),
+            "Pause or finish active and queued downloads, then try installing again."
+        );
+        Ok(())
+    }
+
     fn dispatch(&mut self, cmd: Command) -> Result<Value> {
         match cmd {
             // Check on the queue actor so closing right after Add or a tray
@@ -677,7 +696,8 @@ impl Manager {
             Command::TemporaryLimit { seconds, limit } => self.temporary_limit(seconds, limit),
             Command::FileLimit { ids, limit } => self.file_limit(ids, limit),
             Command::Action { action, ids } => self.act(action, ids),
-            Command::Shutdown => unreachable!(),
+            Command::CheckUpdateIdle => self.check_update_idle().map(|_| Value::Null),
+            Command::Shutdown | Command::InstallUpdate(_) => unreachable!(),
         }
     }
 
@@ -1227,6 +1247,17 @@ impl Manager {
                 req = rx.recv(), if self.shutdown.is_none() => {
                     match req {
                         Some((Command::Shutdown, tx)) => self.shutdown = Some(tx),
+                        Some((Command::InstallUpdate(package), tx)) => {
+                            // No new work can start between the final idle
+                            // check and the handoff. A failed swap leaves the
+                            // existing service available, including the tray.
+                            let result = self.check_update_idle()
+                                .and_then(|()| self.save())
+                                .and_then(|()| package.install());
+                            let restarted = result.is_ok();
+                            let _ = tx.send(result.map(|()| Value::Null));
+                            if restarted { break; }
+                        }
                         None => self.shutdown = Some(oneshot::channel().0),
                         Some((cmd, tx)) => {
                             let _ = tx.send(self.dispatch(cmd));
@@ -1420,6 +1451,44 @@ mod tests {
         let restored = Manager::new(root.path().into())?;
         assert!(restored.queue.settings.torrent_upload);
         assert_eq!(restored.queue.jobs.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn upgrades_require_an_idle_queue_even_without_a_tray() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut engine = Manager::new(root.path().into())?;
+        engine.queue.settings.tray = false;
+        engine.dispatch(Command::CheckUpdateIdle)?;
+        engine.dispatch(Command::Add {
+            input: Box::new(Add {
+                urls: "https://example.invalid/file".into(),
+                folder: Some(root.path().into()),
+                ..Add::default()
+            }),
+            ticket: None,
+        })?;
+        for status in [
+            Status::Queued,
+            Status::Connecting,
+            Status::Downloading,
+            Status::Verifying,
+            Status::Retrying,
+            Status::Pausing,
+            Status::Scheduled,
+        ] {
+            engine.queue.jobs[0].status = status;
+            assert!(engine.dispatch(Command::CheckUpdateIdle).is_err());
+        }
+        engine.queue.jobs[0].scheduled = Some(now() + 3_600_000);
+        engine.dispatch(Command::CheckUpdateIdle)?;
+        for status in [Status::Paused, Status::Completed, Status::Failed] {
+            engine.queue.jobs[0].status = status;
+            engine.dispatch(Command::CheckUpdateIdle)?;
+        }
+        for cmd in ["check_update_idle", "install_update"] {
+            assert!(serde_json::from_value::<Command>(json!({"cmd":cmd})).is_err());
+        }
         Ok(())
     }
 

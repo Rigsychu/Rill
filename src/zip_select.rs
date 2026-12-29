@@ -4,6 +4,8 @@ mod directory;
 mod remote;
 mod transfer;
 
+pub(crate) use directory::package;
+
 use crate::{http::Pool, links, names};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};

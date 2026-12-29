@@ -31,6 +31,7 @@ use tao::{
     },
 };
 use tokio::runtime::Runtime;
+use tokio_util::sync::CancellationToken;
 use wry::{
     MemoryUsageLevel, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
     WebViewExtWindows, http::Response,
@@ -90,6 +91,10 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
         "/stats.js" => (
             "text/javascript",
             include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/stats.js")),
+        ),
+        "/updates.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/updates.js")),
         ),
         "/mini.js" => (
             "text/javascript",
@@ -174,6 +179,8 @@ fn string<'a>(arg: &'a Value, field: &str) -> Result<&'a str> {
 }
 async fn handle(service: Service, arg: Value, owner: isize) -> Result<Value> {
     match string(&arg, "cmd")? {
+        "check_updates" => return rill::update::check().await,
+        "changelog" => return Ok(json!(rill::update::CHANGELOG)),
         "snapshot" | "settings" | "action" | "add" | "temporary_limit" | "file_limit" => {
             return service.call(serde_json::from_value(arg)?).await;
         }
@@ -383,6 +390,9 @@ async fn handle(service: Service, arg: Value, owner: isize) -> Result<Value> {
 enum Ui {
     Request(Value),
     Update(Value),
+    UpdateProgress(u64, u64),
+    Prepared(u64, Result<Box<rill::update::Staged>>),
+    Installed(u64, Result<Value>),
     Completion(Completion),
     Reply(u64, Result<Value>),
     New(Option<inbox::Open>),
@@ -649,7 +659,13 @@ fn build_view(
     Ok((web, context))
 }
 
-pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: bool) -> Result<()> {
+pub fn run(
+    root: PathBuf,
+    owner: Instance,
+    link: Option<String>,
+    background: bool,
+    mut updated: Option<uuid::Uuid>,
+) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(6)
         .enable_all()
@@ -757,6 +773,8 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
     let mut pending_transfer = None;
     let mut quitting = false;
     let mut checking_close = false;
+    let mut preparing: Option<CancellationToken> = None;
+    let mut applying = false;
     if !hidden && !start_in_tray {
         window.set_visible(true);
     }
@@ -874,9 +892,47 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
                 match request["cmd"].as_str() {
+                    Some("install_update") => {
+                        let Some(token) = request["token"].as_str().filter(|s| s.len() == 64 && request["confirmed"] == true) else {
+                            return report(view, Err(anyhow::anyhow!("Review the release before installing")), id);
+                        };
+                        if applying || preparing.is_some() || checking_close {
+                            return report(view, Err(anyhow::anyhow!("Rill is already updating or closing")), id);
+                        }
+                        let token = token.to_owned();
+                        let cancel = CancellationToken::new();
+                        preparing = Some(cancel.clone());
+                        let app = service.clone();
+                        let cb = proxy.clone();
+                        runtime.spawn(async move {
+                            let mut last = 0;
+                            let result = tokio::select! {
+                                _ = cancel.cancelled() => Err(anyhow::anyhow!("Update canceled")),
+                                ready = async {
+                                    app.call(Command::CheckUpdateIdle).await?;
+                                    rill::update::prepare(&token, |done, total| {
+                                        let percent = done * 100 / total;
+                                        if last != percent {
+                                            last = percent;
+                                            let _ = cb.send_event(Ui::UpdateProgress(done, total));
+                                        }
+                                    }).await
+                                } => ready,
+                            };
+                            let _ = cb.send_event(Ui::Prepared(id, result));
+                        });
+                    }
+                    Some("cancel_update") => {
+                        if let Some(cancel) = &preparing { cancel.cancel(); }
+                    }
                     Some("ready") => {
                         ready = true;
                         send(view, "mini", json!(mini.active()));
+                        if let Some(id) = updated.take() {
+                            // Retain the old files until this desktop is ready.
+                            runtime.spawn_blocking(move || rill::update::finish(id));
+                            send(view, "updated", json!(env!("CARGO_PKG_VERSION")));
+                        }
                         if !state.is_null() {
                             initialized = true;
                             send(view, "state", state.take());
@@ -918,6 +974,37 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
                 }
             }
             Event::UserEvent(Ui::Reply(id, result)) => report(view, result, id),
+            Event::UserEvent(Ui::UpdateProgress(done, total)) if !quitting => {
+                send(view, "updateProgress", json!({"done":done, "total":total}));
+            }
+            Event::UserEvent(Ui::Prepared(id, result)) if !quitting => {
+                let Some(cancel) = preparing.take() else { return };
+                if cancel.is_cancelled() {
+                    return report(view, Ok(json!({"canceled":true})), id);
+                }
+                let package = match result {
+                    Ok(package) => package,
+                    Err(e) => return report(view, Err(e), id),
+                };
+                applying = true;
+                send(view, "updateProgress", json!({"installing":true}));
+                let app = service.clone();
+                let cb = proxy.clone();
+                runtime.spawn(async move {
+                    let result = app.call(Command::InstallUpdate(package)).await;
+                    let _ = cb.send_event(Ui::Installed(id, result));
+                });
+            }
+            Event::UserEvent(Ui::Installed(id, result)) => {
+                applying = false;
+                if result.is_ok() {
+                    quitting = true;
+                    owner.begin_shutdown();
+                    let _ = proxy.send_event(Ui::Exit(result));
+                } else {
+                    report(view, result, id);
+                }
+            }
             Event::UserEvent(Ui::CloseDecision(keep_running)) => {
                 checking_close = false;
                 if keep_running {
@@ -989,6 +1076,9 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
                 }
             }
         }
+        // File replacement is a short, non-cancelable transaction. Downloads
+        // and verification can still be canceled or closed normally.
+        if applying { return; }
         if close && tray.is_some() && !quitting {
             if !checking_close {
                 checking_close = true;
@@ -1001,6 +1091,7 @@ pub fn run(root: PathBuf, owner: Instance, link: Option<String>, background: boo
                 });
             }
         } else if (quit || close) && !quitting {
+            if let Some(cancel) = preparing.take() { cancel.cancel(); }
             quitting = true;
             owner.begin_shutdown();
             window.set_visible(false);

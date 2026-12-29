@@ -129,11 +129,9 @@ def extension_files():
     paired = PAIR.read_text("ascii").strip()
     if paired and (not re.fullmatch("[a-p]{32}", paired) or paired == identity):
         raise ValueError("Invalid Web Store pairing")
-    required = {"manifest.json","worker.js","capture.js","delivery.js","page-media.js","page-controls.js","hover.js",
-              "themes.js", "theme-sync.js", "appearance.js", "mark.rgba",
-              "routes.js","popup.html","popup.css","popup.js","handoff.html","handoff.css",
-              "handoff.js", "icon16.png", "icon32.png", "icon48.png", "icon128.png","README.md"}
-    if set(files) != {"extension/" + f for f in required}:
+    required = {f for f in (ROOT/"assets/core-files.txt").read_text("ascii").splitlines()
+                if f.startswith("extension/")}
+    if set(files) != required:
         raise ValueError("Unexpected or missing extension resource")
     return files
 
@@ -181,6 +179,8 @@ def main():
     core["THIRD-PARTY-NOTICES.txt"] = rust_notices()
     core["README.md"] = ROOT / "docs" / "GUIDE.md"
     core["LICENSE"] = ROOT / "LICENSE"
+    if set(core) != set((ROOT/"assets/core-files.txt").read_text("ascii").splitlines()):
+        raise ValueError("Core package and the in-app updater disagree on the file list")
     outputs = [write_zip("Rill-Core-Windows-x64.zip","Rill",core)]
     if not args.core_only:
         outputs.append(write_zip("Rill-Windows-x64.zip","Rill",{**core, **media_files()}))

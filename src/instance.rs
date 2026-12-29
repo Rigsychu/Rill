@@ -23,16 +23,27 @@ pub struct Instance {
 /// The owner handles its initial link directly. Other launches publish a
 /// complete request before returning `None`.
 pub fn claim(dir: &Path, link: Option<&str>) -> Result<Option<Instance>> {
-    claim_inner(dir, link, false)
+    claim_inner(dir, link, false, false)
+}
+
+/// The previous owner has saved its queue and started this copy. Give it
+/// time to release the lock before attempting to forward a window request.
+pub fn claim_after_update(dir: &Path) -> Result<Option<Instance>> {
+    claim_inner(dir, None, false, true)
 }
 
 /// Browser launches already have a ticket in the inbox. Racing a second
 /// launch must never enqueue an additional request to show the window.
 pub fn claim_background(dir: &Path) -> Result<Option<Instance>> {
-    claim_inner(dir, None, true)
+    claim_inner(dir, None, true, false)
 }
 
-fn claim_inner(dir: &Path, link: Option<&str>, background: bool) -> Result<Option<Instance>> {
+fn claim_inner(
+    dir: &Path,
+    link: Option<&str>,
+    background: bool,
+    restarting: bool,
+) -> Result<Option<Instance>> {
     fs::create_dir_all(dir).context("Could not create the app data directory")?;
     // Keep an absolute path across polls and use extended-length paths for
     // tempfile's Windows rename calls.
@@ -59,7 +70,7 @@ fn claim_inner(dir: &Path, link: Option<&str>, background: bool) -> Result<Optio
         mailbox,
         closing: AtomicBool::new(false),
     };
-    if instance.acquire()? {
+    if instance.acquire(restarting)? {
         return Ok(Some(instance));
     }
     if background {
@@ -85,7 +96,7 @@ fn claim_inner(dir: &Path, link: Option<&str>, background: bool) -> Result<Optio
 
     // If the owner exited during publication, become the owner ourselves
     // unless it already consumed this request.
-    if instance.acquire()? {
+    if instance.acquire(false)? {
         match fs::remove_file(path) {
             Ok(()) => return Ok(Some(instance)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -132,7 +143,7 @@ impl Instance {
     pub fn is_closing(&self) -> bool {
         self.closing.load(Ordering::Acquire)
     }
-    fn acquire(&self) -> Result<bool> {
+    fn acquire(&self, restarting: bool) -> Result<bool> {
         let marker = self.mailbox.join("closing");
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
@@ -141,7 +152,7 @@ impl Instance {
                 let _ = fs::remove_file(&marker);
                 return Ok(true);
             }
-            if !marker.try_exists()? {
+            if !restarting && !marker.try_exists()? {
                 return Ok(false);
             }
             ensure!(

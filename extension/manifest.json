@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "minimum_chrome_version": "102",
   "name": "Rill",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Send links and media to Rill for Windows, or let Rill handle browser downloads.",
   "permissions": [
     "nativeMessaging",
