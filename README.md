@@ -5,7 +5,8 @@
 <h1 align="center">Rill</h1>
 
 <p align="center">
-  A Rust download manager for Windows. Send a file, video or magnet link from your browser and follow it in one queue.
+  <strong>Download anything, anywhere at <img src="docs/images/maximum.svg" alt="maximum" width="74" height="14"> speed</strong><br>
+  A powerful, modern download accelerator and organizer for <a href="https://github.com/Mikethe3rd/Rill">Windows</a>
 </p>
 
 <p align="center">

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="74" height="14" viewBox="0 0 74 14" role="img" aria-label="maximum">
+  <style>
+    text { fill: #1a7f37; font: 600 16px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    @media (prefers-color-scheme: dark) { text { fill: #3fb950; } }
+  </style>
+  <text x="0" y="14" textLength="73" lengthAdjust="spacingAndGlyphs">maximum</text>
+</svg>
