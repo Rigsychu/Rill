@@ -2,7 +2,7 @@
 name = "rill"
 version = "0.4.2"
 license = "Apache-2.0"
-repository = "https://github.com/Mikethe3rd/Rill"
+repository = "https://github.com/Rigsychu/Rill"
 edition = "2024"
 default-run = "Rill"
 description = "Rill download manager"

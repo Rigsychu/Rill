@@ -1,6 +1,6 @@
 # Rill releases
 
-## [0.4.2](https://github.com/Mikethe3rd/Rill/releases/tag/v0.4.2)
+## [0.4.2](https://github.com/Rigsychu/Rill/releases/tag/v0.4.2)
 
 This release includes the Windows x64 desktop app, its Chromium extension and a portable Core ZIP.
 
@@ -16,4 +16,4 @@ This release includes the Windows x64 desktop app, its Chromium extension and a 
 - **Rill-Core-Windows-x64.zip** includes the extension and works without the media tools. Extract the whole directory before starting Rill.
 - To update an already-loaded extension after replacing its files, use **Apply update** in the popup or **Reload** on the extensions page, then refresh media tabs.
 
-See the [setup guide](README.md#get-started) and [release checksums](https://github.com/Mikethe3rd/Rill/releases/download/v0.4.2/SHA256SUMS.txt).
+See the [setup guide](README.md#get-started) and [release checksums](https://github.com/Rigsychu/Rill/releases/download/v0.4.2/SHA256SUMS.txt).

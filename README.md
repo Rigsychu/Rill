@@ -6,28 +6,28 @@
 
 <p align="center">
   <strong>Download anything, anywhere at <img src="docs/images/maximum.svg" alt="maximum" width="74" height="14"> speed</strong><br>
-  A powerful, modern download accelerator and organizer for <a href="https://github.com/Mikethe3rd/Rill">Windows</a>
+  A powerful, modern download accelerator and organizer for <a href="https://github.com/Rigsychu/Rill">Windows</a>
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/Mikethe3rd/Rill/releases/latest/download/Rill-Setup.exe">Download for Windows x64</a></strong>
+  <strong><a href="https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Setup.exe">Download for Windows x64</a></strong>
   &nbsp; · &nbsp;
-  <a href="https://github.com/Mikethe3rd/Rill/releases/latest/download/Rill-Core-Windows-x64.zip">Portable ZIP</a>
+  <a href="https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Core-Windows-x64.zip">Portable ZIP</a>
   &nbsp; · &nbsp;
   <a href="#connect-your-browser">Browser setup</a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/Mikethe3rd/Rill/releases/latest">Release notes &amp; checksums</a>
+  <a href="https://github.com/Rigsychu/Rill/releases/latest">Release notes &amp; checksums</a>
 </p>
 
 ![The Rill queue in Ocean, showing active, paused and completed downloads with a live speed graph](docs/images/queue.png)
 
 ## Get started
 
-1. **[Run the Windows installer](https://github.com/Mikethe3rd/Rill/releases/latest/download/Rill-Setup.exe).** Select **Add YouTube and X media tools** if you want video quality choices, audio extraction or GIFs. This downloads about 150 MB from the upstream projects on GitHub and verifies the files. This option gives you the full edition. Core installs offline.
+1. **[Run the Windows installer](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Setup.exe).** Select **Add YouTube and X media tools** if you want video quality choices, audio extraction or GIFs. This downloads about 150 MB from the upstream projects on GitHub and verifies the files. This option gives you the full edition. Core installs offline.
 2. Choose **Install and open Rill**. Press <kbd>Ctrl</kbd> + <kbd>N</kbd> to add a link or a torrent. Paste a batch with <kbd>Ctrl</kbd> + <kbd>V</kbd> or import a text file with <kbd>Ctrl</kbd> + <kbd>O</kbd>.
 3. Want browser downloads to go straight to Rill? [Connect the included extension](#connect-your-browser).
 
-Rill needs Windows x64 and the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). The installer is unsigned and intended for a fresh install. It leaves an existing installation alone. The [portable Core ZIP](https://github.com/Mikethe3rd/Rill/releases/latest/download/Rill-Core-Windows-x64.zip) includes the extension, direct file downloads, torrents and magnets. Extract the whole folder before running `Rill.exe`.
+Rill needs Windows x64 and the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). The installer is unsigned and intended for a fresh install. It leaves an existing installation alone. The [portable Core ZIP](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Core-Windows-x64.zip) includes the extension, direct file downloads, torrents and magnets. Extract the whole folder before running `Rill.exe`.
 
 ## Connect your browser
 
