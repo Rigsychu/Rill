@@ -160,8 +160,12 @@ def handoff(root, env, origin, binaries):
         eventually(lambda: (files / "sample.png").is_file())
         assert (files / "sample.png").read_bytes() == PNG
         assert set(p.name for p in files.iterdir()) == {"sample.png", "slow.zip"}
-        assert request(bridge, env, {"action": "queue"})["queue"]["items"] == []
-        assert not list((state / "browser").iterdir())
+        # A reply must be observable only after the corresponding request has
+        # been consumed. Check immediately on repeated reads without a grace period.
+        for _ in range(6):
+            assert request(bridge, env, {"action": "queue"})["queue"]["items"] == []
+            remaining = [p.suffix for p in (state / "browser").iterdir()]
+            assert not remaining, remaining
         for private in ("browser", "instance-mailbox", "instance.lock", "queue.key"):
             assert (state / private).stat().st_mode & 0o077 == 0, private
         assert token not in queue.read_text("utf-8")

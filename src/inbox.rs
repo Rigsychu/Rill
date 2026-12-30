@@ -571,8 +571,11 @@ pub async fn drain(
             }
             Err(e) => reply.error = Some(e.to_string()),
         }
-        work::write_json(&file.with_extension("ack"), &reply)?;
+        // The bridge can observe the reply as soon as the atomic rename
+        // completes, before the parent directory has finished syncing. Retire
+        // the consumed request first, even if publishing the reply fails.
         let _ = fs::remove_file(&working);
+        work::write_json(&file.with_extension("ack"), &reply)?;
     }
     Ok(())
 }
@@ -601,6 +604,32 @@ mod tests {
         fs::remove_dir(&browser)?;
         symlink(temp.path(), &browser)?;
         assert!(inbox(temp.path()).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn consumed_request_is_removed_even_if_the_reply_cannot_be_published() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let service = Service::start(root.into())?;
+        let file = inbox(root)?.join(format!("{}.json", Uuid::new_v4()));
+        let request = Item {
+            created: now(),
+            store: false,
+            delivery: None,
+            request: Request::Queue,
+        };
+        work::write_json(&file, &crate::privacy::encode(&request)?)?;
+        // Make the reply destination unavailable after the request is ready.
+        fs::create_dir(file.with_extension("ack"))?;
+        assert!(
+            drain(root, &service, |_| panic!("read-only request"))
+                .await
+                .is_err()
+        );
+        assert!(!file.exists());
+        assert!(!file.with_extension("working").exists());
+        service.call(Command::Shutdown).await?;
         Ok(())
     }
 
