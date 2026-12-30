@@ -566,6 +566,22 @@ test("wildcard permission never expands the named-site media or quality routes",
   assert.equal(f.ctx.readLink(yt.url + "&v=abcdefghijk").site, null);
 });
 
+test("quality checks explain separate browser sign-in without forwarding helper diagnostics", async () => {
+  const f = setup();
+  await f.enable();
+  for (const result of [
+    { code: "media-verification", error: "PRIVATE details" },
+    { code: "media-signin", error: "PRIVATE details" },
+    { error: "The site requires sign-in or verification. Rill only downloads publicly accessible media." },
+  ]) {
+    f.chrome.runtime.sendNativeMessage = async () => ({ ok: false, ...result });
+    const reply = await f.request({ ...media, action: "inspect" });
+    assert.equal(reply.ok, false);
+    assert.match(reply.error, /browser sign-in/);
+    assert.doesNotMatch(reply.error, /PRIVATE/);
+  }
+});
+
 test("native responses keep diagnostics private and never repeat an unconfirmed send without a negative receipt", async () => {
   const f = setup();
   await f.enable();

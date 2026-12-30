@@ -223,7 +223,22 @@ async fn handle(request: Request, store: bool) -> Result<Value> {
         }
         Request::Inspect { url } => {
             let url = links::normalize(&url)?;
-            let meta = Tools::required()?.inspect(&url).await?;
+            let Some(tools) = Tools::find() else {
+                return Ok(
+                    json!({"ok":false,"code":"media-tools","error":"Install Rill’s optional media tools to check qualities."}),
+                );
+            };
+            let meta = match tools.inspect(&url).await {
+                Ok(meta) => meta,
+                Err(err) => {
+                    if let Some(reason) = err.downcast_ref::<rill::media::MediaFailure>() {
+                        return Ok(
+                            json!({"ok":false, "code":reason.code, "error":reason.to_string()}),
+                        );
+                    }
+                    return Err(err);
+                }
+            };
             return Ok(
                 json!({"ok":true,"title":meta.title,"heights":meta.heights,"duration":meta.duration}),
             );

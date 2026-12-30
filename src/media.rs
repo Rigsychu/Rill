@@ -428,7 +428,9 @@ impl Tools {
         let (_, diagnostic, status) =
             tokio::try_join!(read, read_limited(stderr, 1024 * 1024, true), child.wait())?;
         drop(run);
-        ensure!(status.success(), "{}", failure(&diagnostic));
+        if !status.success() {
+            return Err(helper_error(&diagnostic));
+        }
         let raw = result
             .context("No downloadable file was returned. Choose a public, non-live video.")?;
         let path = PathBuf::from(raw);
@@ -627,7 +629,9 @@ where
         read_limited(stderr, 1024 * 1024, true),
         child.wait()
     )?;
-    ensure!(status.success(), "{}", failure(&diag));
+    if !status.success() {
+        return Err(helper_error(&diag));
+    }
     Ok(data)
 }
 
@@ -691,6 +695,37 @@ impl TrackProgress {
         })
     }
 }
+/// Only these fixed messages and codes may leave the native host on inspection failure.
+#[derive(Debug)]
+pub struct MediaFailure {
+    pub code: &'static str,
+    message: &'static str,
+}
+
+impl std::fmt::Display for MediaFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+impl std::error::Error for MediaFailure {}
+
+const VERIFY: &str = "The site requires sign-in or verification. Rill only downloads publicly accessible media and doesn’t use your browser sign-in.";
+const BOT_CHECK: &str = "YouTube requested a bot check. Rill doesn’t use your browser sign-in. Try again later or use YouTube’s own download option if available.";
+const REFUSED: &str = "The site refused the media request. Try again later.";
+const UNAVAILABLE: &str = "This video is unavailable or the post has no accessible video.";
+
+fn helper_error(diag: &[u8]) -> anyhow::Error {
+    let message = failure(diag);
+    let code = match message {
+        BOT_CHECK => "media-verification",
+        VERIFY => "media-signin",
+        REFUSED => "media-refused",
+        UNAVAILABLE => "media-unavailable",
+        _ => "media-error",
+    };
+    MediaFailure { code, message }.into()
+}
+
 fn failure(diag: &[u8]) -> &'static str {
     let output = String::from_utf8_lossy(diag).to_ascii_lowercase();
     // The helper can print a title, a numeric video ID and cookie advice
@@ -703,6 +738,9 @@ fn failure(diag: &[u8]) -> &'static str {
     if msg.contains("no space left") || msg.contains("not enough space") {
         return "Not enough disk space for this media file";
     }
+    if msg.contains("[youtube") && msg.contains("sign in to confirm") && msg.contains("not a bot") {
+        return BOT_CHECK;
+    }
     if msg.contains("sign in")
         || msg.contains("login required")
         || msg.contains("requires login")
@@ -711,12 +749,12 @@ fn failure(diag: &[u8]) -> &'static str {
         || msg.contains("use --cookies")
         || msg.contains("cookies are required")
     {
-        "The site requires sign-in or verification. Rill only downloads publicly accessible media."
+        VERIFY
     } else if msg.contains("video is unavailable")
         || msg.contains("no video could be found")
         || msg.contains("not available") && msg.contains("tweet")
     {
-        "This video is unavailable or the post has no accessible video."
+        UNAVAILABLE
     } else if msg.contains("requested format") || msg.contains("no video formats") {
         "That format is unavailable. Check qualities or try Best available."
     } else if [
@@ -731,7 +769,7 @@ fn failure(diag: &[u8]) -> &'static str {
     .iter()
     .any(|pattern| msg.contains(pattern))
     {
-        "The site refused the media request. Try again later."
+        REFUSED
     } else if msg.contains("unable to download") || msg.contains("network") {
         "Could not reach this media. Check the link and network, then retry."
     } else if msg.contains("drm") || msg.contains("protected") {
@@ -1016,6 +1054,12 @@ mod tests {
                 .contains("refused")
         );
         assert!(failure(b"ERROR: login required to view this post").contains("sign-in"));
+        let check = helper_error("ERROR: [youtube] id: Sign in to confirm you’re not a bot. Use --cookies or visit https://private.invalid".as_bytes());
+        assert_eq!(
+            check.downcast_ref::<MediaFailure>().unwrap().code,
+            "media-verification"
+        );
+        assert_eq!(check.to_string(), BOT_CHECK);
         assert!(
             failure(b"ERROR: this video is unavailable\nWARNING: Use --cookies")
                 .contains("unavailable")
