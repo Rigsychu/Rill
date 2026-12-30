@@ -1,18 +1,24 @@
 # Rill for Chromium
 
-This optional Windows companion sends links and media to Rill. **Take over downloads** is on by default. Right-click the Rill toolbar icon and check **Keep next download in Chrome** to skip just one eligible file. Switch off **Take over downloads** in the toolbar popup to keep normal downloads in the browser and use Rill only when you choose.
+This optional extension sends links and media to Rill on Windows, macOS and Linux. **Take over downloads** is on by default. Right-click the Rill toolbar icon and check **Keep next download in Chrome** to skip just one eligible file. Switch off **Take over downloads** in the toolbar popup to keep normal downloads in the browser and use Rill only when you choose.
 
 ## Choose an edition
 
-The extension in the Windows installer and Core ZIP is the **bundled edition**. The setup instructions below use that copy. The **Chrome Web Store edition** excludes YouTube downloads, including handoffs from supported YouTube domains. Both editions support direct downloads, the toolbar queue, X and Twitter controls and optional site access. The desktop app needs the optional media tools for video quality selection, GIFs and audio.
+The copy included with the desktop app is the **bundled edition**. The setup instructions below use that copy. The **Chrome Web Store edition** excludes YouTube downloads, including handoffs from supported YouTube domains. Both editions support direct downloads, the toolbar queue, X and Twitter controls and optional site access. The desktop app needs the optional media tools for video quality selection, GIFs and audio.
 
 Keep one edition enabled at a time. If the Store listing is unavailable, use **Set up Chrome** for the bundled copy. See the [privacy notice](https://github.com/Rigsychu/Rill/blob/main/docs/PRIVACY.md) for what the extension shares with Rill.
 
+For optional media tools, use the media option in the Windows installer. On macOS or Linux, install current versions of yt-dlp and FFmpeg, including ffprobe. Add Deno for YouTube in the bundled edition.
+
 ## Set up
 
-1. Keep Rill in its permanent folder. In Rill’s **Browser extension** panel, choose **Set up Chrome** (also for Helium) or **Set up Edge instead**. Rill enables the native messaging bridge for your Windows account if needed, copies `chrome://extensions` or `edge://extensions`, and selects the `extension` folder in File Explorer.
+1. Keep Rill in its permanent folder. On macOS, move `Rill.app` to Applications first. In Rill’s **Browser extension** panel, choose **Set up Chrome** (also for Helium) or **Set up Edge instead**. Rill enables the native messaging bridge for your account if needed, copies `chrome://extensions` or `edge://extensions`, and shows the `extension` folder in your file manager.
 2. Paste the address into your browser’s address bar and press **Enter**. Turn on **Developer mode** and drag the selected folder onto the extensions page. If dragging fails, choose **Load unpacked** and select the same folder containing `manifest.json`.
 3. Pin **Rill** to the toolbar and open it. Look for **Connected**. If it says **Offline**, check the **Browser extension** panel in Rill and click **Retry**. You can also enable the separate `rill://` protocol in that panel for the **Open Rill** fallback.
+
+On macOS, the bundled folder is `Rill.app/Contents/Resources/extension`. In Finder, use **Show Package Contents** to reach it. On Linux, look beside the `Rill` and `rill-bridge` executables. Setup registers Chrome, Chromium and Edge in your account and checks for existing browser folders such as Brave, Vivaldi and Helium. Start a derivative browser once before setup. A sandboxed browser or custom profile location may prevent it from finding or starting the host.
+
+If you move Rill, run setup again and load the extension from the new location. Before removing Rill, disable the native bridge and optional link handler in the desktop app, then remove the extension in your browser. On macOS the system may still open the app for `rill://` links while it is installed. Rill declines those links while the handler is off.
 
 After a local update, open the toolbar popup and choose **Apply update**. If that button is missing, click **Reload** for Rill on the extensions page. Refresh affected tabs. The extension keeps its saved preferences.
 

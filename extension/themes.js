@@ -35,7 +35,7 @@
       "090d15 141c2a eff5fd 4bd6ff 0c121d 1a2436 1f2a3c 35445d b0bed2 909eb4 04141e 5bdcae ffc164 ff8b8d"),
     theme("light", "Light", "Clean white and clear blue",
       "ffffff ffffff 0c1a2e 0b5bd8 edf3fb e8f0fa d8e2ee bccadb 42526a 57677d ffffff 0b7250 8f5800 bf2f3f"),
-    theme("system", "Match Windows", "Follows your light or dark mode"),
+    theme("system", "Match system", "Follows your light or dark mode"),
     theme("blurple", "Blurple", "Soft slate and bright indigo",
       "1e1f26 282a33 f2f3f7 5762ec 17181e 333641 30323d 4c5061 bcc0cf a3a8bb ffffff 4fd08b f3b94f ff8b90"),
     theme("harbor", "Harbor", "Night harbor and signal blue",

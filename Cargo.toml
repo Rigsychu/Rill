@@ -51,9 +51,11 @@ aws-lc-rs = "1"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
-  "std", "NSProcessInfo", "NSString", "NSUserNotification", "NSBundle", "NSUserDefaults"
+  "std", "NSProcessInfo", "NSString", "NSUserNotification", "NSBundle", "NSUserDefaults", "NSDate"
 ] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSScreen"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "std", "NSScreen", "NSWindow", "NSEvent", "NSGraphicsContext"
+] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

@@ -123,16 +123,22 @@ fn association(input: &str, group: &str, enable: bool) -> Result<String> {
 
 fn settings(before: Option<&[u8]>, enable: bool) -> Result<Option<Vec<u8>>> {
     let existing = std::str::from_utf8(before.unwrap_or_default())?;
-    let default = association(existing, DEFAULT, enable)?;
-    let both = association(&default, ADDED, enable)?;
+    // Only remove the preferences file if its entire content is the pair
+    // of entries we create for an otherwise unconfigured account.
     if !enable
         && (before.is_none()
-            || (both == format!("{DEFAULT}\n{ADDED}\n")
-                && before == settings(None, true)?.as_deref()))
+            || existing == format!("{DEFAULT}\n{MIME}={NAME};\n{ADDED}\n{MIME}={NAME};\n"))
     {
         return Ok(None);
     }
-    Ok(Some(both.into_bytes()))
+    let default = association(existing, DEFAULT, enable)?;
+    let mut updated = association(&default, ADDED, enable)?;
+    if enable {
+        // A previous removal through desktop settings can leave a stale
+        // exclusion, which takes precedence over a new association.
+        updated = association(&updated, "[Removed Associations]", false)?;
+    }
+    Ok(Some(updated.into_bytes()))
 }
 
 struct Handler {
@@ -213,13 +219,34 @@ mod tests {
 
     #[test]
     fn quoting_and_ownership_are_bound_to_the_complete_launcher() -> Result<()> {
-        let entry = desktop(Path::new("/opt/My Path & $apps/\"100%\"/Rill"))?;
+        let exe = "/opt/My Path & $apps/\"100%\"/Rill";
+        let entry = desktop(Path::new(exe))?;
         let text = std::str::from_utf8(&entry)?;
-        assert!(text.contains(r#"Exec="/opt/My Path & \\$apps/\\"100%%\\"/Rill" --link %u"#));
+        let parsed = gtk::glib::KeyFile::new();
+        parsed.load_from_data(text, gtk::glib::KeyFileFlags::NONE)?;
+        let command = parsed.string("Desktop Entry", "Exec")?.replace("%%", "%");
+        assert_eq!(gtk::glib::shell_parse_argv(command)?, [exe, "--link", "%u"]);
         assert!(owned(&entry));
         assert!(!owned(text.replace("--link", "--other").as_bytes()));
         assert!(desktop(Path::new("/opt/Rill\nextra")).is_err());
         assert!(desktop(Path::new("Rill")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn restores_a_removed_association_without_discarding_other_apps() -> Result<()> {
+        let original = format!(
+            "[Removed Associations]\n{MIME}={NAME};other.desktop;\n{ADDED}\n{MIME}=fallback.desktop;\n{DEFAULT}"
+        );
+        let active = settings(Some(original.as_bytes()), true)?.unwrap();
+        let active = std::str::from_utf8(&active)?;
+        assert!(active.contains(&format!("[Removed Associations]\n{MIME}=other.desktop;\n")));
+        assert!(active.contains(&format!("{ADDED}\n{MIME}={NAME};fallback.desktop;\n")));
+        assert!(active.ends_with(&format!("{DEFAULT}\n{MIME}={NAME};\n")));
+        let disabled = settings(Some(active.as_bytes()), false)?.unwrap();
+        let disabled = std::str::from_utf8(&disabled)?;
+        assert!(disabled.contains("other.desktop;") && disabled.contains("fallback.desktop;"));
+        assert!(!disabled.contains(NAME));
         Ok(())
     }
 

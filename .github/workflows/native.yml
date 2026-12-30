@@ -20,13 +20,15 @@ jobs:
           - os: macos-15-intel
             arch: x86_64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 70
+    timeout-minutes: 75
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_TERM_COLOR: never
       RILL_TORRENT_NO_DHT: "1"
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUTF8: "1"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,7 +64,7 @@ jobs:
             ~/.cargo/registry
             target/debug
             target/release
-          key: native-${{ matrix.os }}-1.98.1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-v1
+          key: native-${{ matrix.os }}-1.98.1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-v2
           restore-keys: native-${{ matrix.os }}-1.98.1-
       - name: Build Rill, native host and transfer driver
         id: build
@@ -70,7 +72,8 @@ jobs:
         run: |
           cargo build --locked --bins --example driver --message-format=short 2>&1 | tee build.log
       - name: Test the application
-        run: cargo test --locked --all-targets
+        shell: bash
+        run: cargo test --locked --all-targets --no-fail-fast --message-format=short 2>&1 | tee rust-test.log
       - name: Test the browser extension and UI
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: node --test tests/*.cjs
@@ -78,9 +81,17 @@ jobs:
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            dbus-run-session -- xvfb-run -a python3 tests/native_desktop.py
+            LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- xvfb-run -a python3 tests/native_desktop.py
           else
             python3 tests/native_desktop.py
+          fi
+      - name: Native host registration and delayed handoff
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- xvfb-run -a python3 tests/native_bridge.py
+          else
+            python3 tests/native_bridge.py
           fi
       - name: Transfer, restart, limits and torrent tests
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -113,6 +124,26 @@ jobs:
           test ! -e "$HOME/.local/bin/yt-dlp"
           install -m 755 "$RUNNER_TEMP/$name" "$HOME/.local/bin/yt-dlp"
           python3 tests/media.py
+      - name: Build and verify the native installer
+        id: package
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            command -v rsvg-convert || brew install librsvg
+          fi
+          python3 scripts/package_unix.py
+          python3 tests/native_package.py
+      - name: Upload tested packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Rill-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            dist/Rill-Core-*.zip
+            dist/Rill-*.deb
+            dist/Rill-*.dmg
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
       - name: Report Rust diagnostics
         if: failure() && steps.build.outcome == 'failure'
         shell: bash

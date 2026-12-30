@@ -293,6 +293,8 @@ class QueueTests(unittest.TestCase):
 
     def test_throttling_keeps_healthy_segments_and_reduces_connections(self):
         lock = threading.Lock()
+        retry_started = threading.Event()
+        resume = threading.Event()
         count = 0
 
         def throttle(request):
@@ -300,15 +302,24 @@ class QueueTests(unittest.TestCase):
             if request.headers.get("If-Range"):
                 with lock:
                     count += 1
-                    reject = count in (3, 4)
-                if reject:
+                    attempt = count
+                if attempt in (3, 4):
                     request._empty(429, **{"Retry-After": 0})
                     return True
+                if attempt > 4:
+                    # On fast loopback the last pieces can finish between two
+                    # snapshots. Hold the retry until its live budget is read.
+                    retry_started.set()
+                    resume.wait(10)
         self.origin.before_request = throttle
         self.configure(retries=1, connections=4)
         job, = self.add(f"/slow/burst.bin?size={MULTIPART}&delay=5")
-        self.wait_job(job, "retrying")
-        self.assertLessEqual(self.wait_job(job, "downloading")["connections"], 2)
+        try:
+            self.wait_job(job, "retrying")
+            self.assertTrue(retry_started.wait(6), self.origin.requests)
+            self.assertIn(self.wait_job(job, "downloading")["connections"], (1, 2))
+        finally:
+            resume.set()
         self.completed(job, MULTIPART)
         successful = [r["range"] for r in self.origin.requests if r["if_range"] and r["status"] == 206]
         self.assertEqual(len(successful), 4)

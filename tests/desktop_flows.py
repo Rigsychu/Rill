@@ -9,6 +9,16 @@ with fixture() as f, tempfile.TemporaryDirectory(dir=base,ignore_cleanup_errors=
     with app(profile) as (page, errors):
         loc=page.locator
         assert loc('html').get_attribute('data-theme') == 'obsidian'
+        # A second WebView ready signal must restore the queue even if the
+        # engine is idle and its revision has not changed since initial load.
+        folder_title = loc("#folder").get_attribute("title")
+        assert folder_title.removeprefix("Open ")
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_function(
+            "title => document.getElementById('folder')?.title === title",
+            arg=folder_title,
+        )
+        assert loc('html').get_attribute('data-theme') == 'obsidian'
         def click(selector):
             loc(selector).first.click()
         def wait(s):

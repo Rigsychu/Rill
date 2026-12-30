@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,7 +9,7 @@ use fs2::FileExt;
 use uuid::Uuid;
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
 const MAX_LINK_BYTES: usize = 16 * 1024;
 const MAX_AGE: Duration = Duration::from_secs(5 * 60);
@@ -121,32 +121,34 @@ fn claim_inner(
     let mailbox = dir.join("instance-mailbox");
     create_mailbox(&mailbox).context("Could not create the instance mailbox")?;
     check_mailbox(&mailbox)?;
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    options
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     #[cfg(windows)]
-    {
+    let lock = {
         use std::os::windows::fs::OpenOptionsExt;
         // FILE_SHARE_READ | FILE_SHARE_WRITE. Deny replacement while in use.
-        options.share_mode(0x01 | 0x02);
-    }
-    let lock = options
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join("instance.lock"))
-        .context("Could not open the queue lock")?;
+        File::options()
+            .share_mode(0x01 | 0x02)
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("instance.lock"))
+            .context("Could not open the queue lock")?
+    };
     #[cfg(unix)]
-    {
+    let lock = {
+        let lock = crate::unix_fs::open_partial(&dir.join("instance.lock"))
+            .context("Could not open the queue lock")?;
         let meta = lock.metadata()?;
+        // SAFETY: geteuid takes no arguments and does not change identity.
         ensure!(
-            meta.is_file() && meta.nlink() == 1,
-            "Expected a regular queue lock"
+            meta.uid() == unsafe { libc::geteuid() },
+            "The queue lock belongs to another account"
         );
-    }
+        if meta.mode() & 0o077 != 0 {
+            lock.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        lock
+    };
     let instance = Instance {
         lock,
         mailbox,
@@ -320,11 +322,20 @@ impl Instance {
     }
 }
 
-fn consume(path: &Path) -> io::Result<Option<String>> {
+/// Read one extra byte so the caller can reject an oversized message.
+/// Never follow a link or wait on a pipe in a Unix mailbox.
+pub(crate) fn read_message(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    let file = crate::unix_fs::open_regular(path)?;
+    #[cfg(windows)]
+    let file = File::open(path)?;
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_LINK_BYTES as u64 + 4096)
-        .read_to_end(&mut bytes)?;
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn consume(path: &Path) -> io::Result<Option<String>> {
+    let bytes = read_message(path, MAX_LINK_BYTES + 4096)?;
     fs::remove_file(path)?;
     Ok(crate::privacy::unprotect(&bytes)
         .ok()
@@ -498,10 +509,7 @@ mod tests {
         let old = SystemTime::now() - MAX_AGE - Duration::from_secs(60);
         for stale in [path("msg"), path("tmp")] {
             fs::write(&stale, "show")?;
-            OpenOptions::new()
-                .write(true)
-                .open(stale)?
-                .set_modified(old)?;
+            File::options().write(true).open(stale)?.set_modified(old)?;
         }
         fs::write(path("msg"), [0xff])?;
         fs::write(path("msg"), vec![b'x'; MAX_LINK_BYTES + 1])?;

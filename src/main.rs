@@ -37,8 +37,6 @@ fn activation(input: &str) -> Result<String> {
 
 fn launch() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    #[cfg(debug_assertions)]
-    desktop::check_test_dir(&args)?;
     let background = matches!(args.as_slice(), [flag] if flag == "--background");
     let mut updated = None;
     let link = match args.as_slice() {
@@ -74,8 +72,46 @@ fn launch() -> Result<()> {
 }
 
 fn main() {
+    #[cfg(debug_assertions)]
+    if let Err(error) = desktop::check_test_dir() {
+        // Startup diagnostics must never be written into a rejected profile.
+        eprintln!("{error:#}");
+        std::process::exit(1);
+    }
     if let Err(error) = launch() {
         desktop::show_error(&error);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_routes_keep_web_links_and_local_torrent_files_distinct() -> Result<()> {
+        let url = "https://example.test/collection.torrent";
+        assert_eq!(activation(url)?, url);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            activation("rill://add?url=https%3A%2F%2Fexample.test%2Fcollection.torrent")?,
+            url
+        );
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(activation(magnet)?, torrent::confirmation(magnet)?);
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("雪 #1.TORRENT");
+        std::fs::write(&file, b"Test path only")?;
+        let text = file.to_str().unwrap();
+        let link = activation(text)?;
+        assert_eq!(link, format!("torrent-file:{text}"));
+        #[cfg(unix)]
+        {
+            let file_url = url::Url::from_file_path(&file).unwrap();
+            assert_eq!(activation(file_url.as_str())?, link);
+            assert!(activation(&format!("{file_url}?q=extra")).is_err());
+            assert!(activation("file:///tmp/notes.txt").is_err());
+        }
+        Ok(())
     }
 }

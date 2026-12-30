@@ -561,6 +561,44 @@ fn reveal(window: &Window) {
     window.set_minimized(false);
     window.set_focus();
 }
+
+#[cfg(not(target_os = "macos"))]
+fn drag_window(window: &Window) {
+    let _ = window.drag_window();
+}
+
+#[cfg(target_os = "macos")]
+fn drag_window(window: &Window) {
+    use objc2_app_kit::{NSEvent, NSEventType, NSWindow};
+    use objc2_foundation::NSProcessInfo;
+    use tao::platform::macos::WindowExtMacOS;
+    if NSEvent::pressedMouseButtons() & 1 == 0 {
+        return;
+    }
+    // SAFETY: Tao keeps the NSWindow alive for this synchronous call on
+    // the AppKit thread. Its borrowed pointer does not escape this function.
+    let native = unsafe { &*window.ns_window().cast::<NSWindow>() };
+    let down = native.currentEvent().filter(|event| {
+        event.r#type() == NSEventType::LeftMouseDown
+            && event.windowNumber() == native.windowNumber()
+    });
+    // WKWebView sends IPC asynchronously. If AppKit has already cleared the
+    // original mouse-down, start a drag at the pointer's current position.
+    let event = down.or_else(|| {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            NSEventType::LeftMouseDown,
+            native.mouseLocationOutsideOfEventStream(),
+            NSEvent::modifierFlags_class(),
+            NSProcessInfo::processInfo().systemUptime(),
+            native.windowNumber(),
+            None, 0, 1, 1.0,
+        )
+    });
+    if let Some(event) = event {
+        native.performWindowDragWithEvent(&event);
+    }
+}
+
 fn resize(s: &str) -> Option<ResizeDirection> {
     use ResizeDirection::*;
     Some(match s {
@@ -622,6 +660,18 @@ fn build_view(
         .with_download_started_handler(|_, _| false)
         .with_background_color(color)
         .with_devtools(cfg!(debug_assertions));
+    #[cfg(debug_assertions)]
+    let builder = if smoke::enabled() {
+        builder
+            .with_initialization_script(include_str!("desktop/smoke.js"))
+            .with_on_page_load_handler(|event, url| {
+                let done = matches!(event, wry::PageLoadEvent::Finished);
+                let local = matches!(url.as_str(), APP | BASE);
+                eprintln!("Desktop page load (finished={done}, local={local})");
+            })
+    } else {
+        builder
+    };
     #[cfg(windows)]
     let web = builder
         .with_additional_browser_args(flags)
@@ -688,6 +738,7 @@ pub fn run(
     let mut smoke_pending = smoke::enabled();
     #[cfg(debug_assertions)]
     if smoke_pending {
+        eprintln!("Desktop event loop created");
         let timer = proxy.clone();
         runtime.spawn(async move {
             tokio::time::sleep(Duration::from_secs(40)).await;
@@ -732,6 +783,10 @@ pub fn run(
         ));
     }
     let window = builder.with_inner_size(size).build(&events)?;
+    #[cfg(debug_assertions)]
+    if smoke_pending {
+        eprintln!("Desktop window created");
+    }
     if settings.theme == "system" && window.theme() == Theme::Light {
         theme = settings
             .theme_colors(true)
@@ -776,6 +831,10 @@ pub fn run(
         window.set_visible(true);
     }
     let mut mini = mini::Mini::default();
+    #[cfg(debug_assertions)]
+    if smoke_pending {
+        eprintln!("Desktop WebView created");
+    }
     events.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         if !quitting && web.is_none()
@@ -915,6 +974,12 @@ pub fn run(
                     .unwrap_or(0);
                 match request["cmd"].as_str() {
                     #[cfg(debug_assertions)]
+                    Some("test_desktop_error") if smoke::enabled() => {
+                        let detail = request["error"].as_str().unwrap_or("Unknown script error");
+                        show_error(&anyhow::anyhow!("Desktop script failed: {detail}"));
+                        quit = true;
+                    }
+                    #[cfg(debug_assertions)]
                     Some("test_desktop_ready") if smoke::enabled() && ready && initialized && !smoke_pending => {
                         if let Err(error) = smoke::record(&root, &request) {
                             show_error(&error);
@@ -978,6 +1043,10 @@ pub fn run(
                         if let Some(cancel) = &preparing { cancel.cancel(); }
                     }
                     Some("ready") => {
+                        #[cfg(debug_assertions)]
+                        if smoke_pending {
+                            eprintln!("Desktop IPC ready, cached snapshot={}", !state.is_null());
+                        }
                         ready = true;
                         send(view, "mini", json!(mini.active()));
                         send(view, "tray", json!(tray.is_some()));
@@ -989,6 +1058,16 @@ pub fn run(
                         if !state.is_null() {
                             initialized = true;
                             send(view, "state", state.take());
+                        } else {
+                            // A fast first load or WebView reload may have no
+                            // cached state and no later queue revision to poll.
+                            let app = service.clone();
+                            let cb = proxy.clone();
+                            runtime.spawn(async move {
+                                if let Ok(snapshot) = app.call(Command::Snapshot).await {
+                                    let _ = cb.send_event(Ui::Update(snapshot));
+                                }
+                            });
                         }
                         send(view, "maximized", json!(window.is_maximized()));
                     }
@@ -1003,9 +1082,7 @@ pub fn run(
                             }
                         }
                         Some("maximize") if !mini.active() => window.set_maximized(!window.is_maximized()),
-                        Some("drag") => {
-                            let _ = window.drag_window();
-                        }
+                        Some("drag") => drag_window(&window),
                         Some("resize") if !mini.active() => {
                             if !window.is_maximized()
                                 && let Some(d) = request["edge"].as_str().and_then(resize)
@@ -1071,6 +1148,10 @@ pub fn run(
                 }
             }
             Event::UserEvent(Ui::Exit(result)) => {
+                #[cfg(debug_assertions)]
+                if smoke::enabled() {
+                    eprintln!("Desktop shutdown complete");
+                }
                 if let Err(e) = result {
                     show_error(&e);
                 }
@@ -1120,12 +1201,15 @@ pub fn run(
         #[cfg(debug_assertions)]
         if ready && initialized && smoke_pending && let Some(view) = view {
             smoke_pending = false;
-            if let Err(error) = view.evaluate_script(include_str!("desktop/smoke.js")) {
+            eprintln!("Desktop snapshot sent, checking rendered queue");
+            if let Err(error) = view.evaluate_script("window.rillTestDesktop()") {
                 show_error(&error.into());
                 quit = true;
             }
         }
-        if !hidden && let Some(view) = view {
+        // GTK shows the top-level window asynchronously. Do not suspend its
+        // WebView or discard the initial snapshot while the window is mapping.
+        if !hidden && initialized && let Some(view) = view {
             let inactive = !window.is_visible() || window.is_minimized();
             if inactive != reduced {
                 reduced = inactive;

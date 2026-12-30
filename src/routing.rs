@@ -361,11 +361,16 @@ mod tests {
             rule("", "video", ""),
             rule("site.test", "", "relative"),
             rule("site.test", "", path.join("nested/../escape")),
+            #[cfg(windows)]
             rule("site.test", "", path.join("nul.txt")),
+            #[cfg(unix)]
+            rule("site.test", "", path.join("a".repeat(256))),
         ] {
             let error = check_syntax(&[rule("", "other", path), invalid]).unwrap_err();
             assert!(error.to_string().starts_with("Folder rule 2:"));
         }
+        #[cfg(unix)]
+        assert!(check_syntax(&[rule("site.test", "", path.join("nul.txt"))]).is_ok());
     }
 
     #[test]

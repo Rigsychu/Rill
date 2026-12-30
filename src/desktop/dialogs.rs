@@ -154,3 +154,25 @@ impl Pick {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_cancel_and_native_paths_round_trip_without_ui() -> Result<()> {
+        for picker in [Pick::Links, Pick::Folder, Pick::Torrent] {
+            assert!(picker.read(None)?.is_null());
+        }
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("My downloads 雪");
+        assert_eq!(Pick::Folder.read(Some(path.clone()))?, json!(path));
+        let file = temp.path().join("batch.list");
+        let url = "https://example.test/one";
+        std::fs::write(&file, format!("# List\r\n{url}\r\n{url}\n"))?;
+        assert_eq!(Pick::Links.read(Some(file.clone()))?, url);
+        std::fs::write(&file, [0xff, 0xfe])?;
+        assert!(Pick::Links.read(Some(file)).is_err());
+        Ok(())
+    }
+}

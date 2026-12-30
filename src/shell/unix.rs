@@ -249,6 +249,14 @@ mod tests {
         assert!(document(&file).is_err());
         mark_download(&file)?;
         mark_download(&file)?;
+        #[cfg(target_os = "macos")]
+        {
+            let mark = Command::new("/usr/bin/xattr")
+                .args(["-p", "com.apple.quarantine"])
+                .arg(&file)
+                .output()?;
+            assert!(mark.status.success() && !mark.stdout.is_empty());
+        }
         assert_eq!(fs::read(&file)?, b"unchanged");
         assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o644);
         assert!(document(&file).is_ok());

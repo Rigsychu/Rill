@@ -1,20 +1,38 @@
 """Launch the real desktop on an isolated queue and assert a rendered IPC round trip."""
 import json
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORM = {"win32": "windows", "darwin": "macos", "linux": "linux"}[sys.platform]
 BINARY = ROOT / "target/debug" / ("Rill.exe" if os.name == "nt" else "Rill")
 
 
+@contextmanager
+def profile():
+    tmp = tempfile.TemporaryDirectory(prefix="rill-webview-")
+    try:
+        yield Path(tmp.name).resolve()
+    finally:
+        # WebView2 can flush a cache file shortly after the desktop exits.
+        for attempt in range(51):
+            try:
+                tmp.cleanup()
+                break
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 145) or attempt == 50:
+                    raise
+                time.sleep(0.1)
+
+
 def main():
     version = json.loads((ROOT / "extension/manifest.json").read_text(encoding="utf-8"))["version"]
-    with tempfile.TemporaryDirectory(prefix="rill-webview-") as tmp:
-        directory = Path(tmp).resolve()
+    with profile() as directory:
         state = directory / "state"
         env = dict(os.environ, RILL_TEST_DESKTOP="1", RILL_DATA_DIR=str(state), RILL_TORRENT_NO_DHT="1")
         if os.name == "nt":

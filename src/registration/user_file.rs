@@ -92,3 +92,41 @@ pub(crate) fn apply(changes: &[Change]) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_changes_abort_registration_and_restore_previous_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let old = dir.path().join("old");
+        let new = dir.path().join("new");
+        let conflict = dir.path().join("conflict");
+        fs::write(&old, b"original")?;
+        fs::write(&conflict, b"unrelated")?;
+        let changes = [
+            Change {
+                path: old.clone(),
+                before: read(&old)?,
+                after: Some(b"updated".to_vec()),
+            },
+            Change {
+                path: new.clone(),
+                before: None,
+                after: Some(b"new".to_vec()),
+            },
+            Change {
+                path: conflict.clone(),
+                before: read(&conflict)?,
+                after: Some(b"updated".to_vec()),
+            },
+        ];
+        fs::write(&conflict, b"changed elsewhere")?;
+        assert!(apply(&changes).is_err());
+        assert_eq!(fs::read(&old)?, b"original");
+        assert!(!new.exists());
+        assert_eq!(fs::read(&conflict)?, b"changed elsewhere");
+        Ok(())
+    }
+}

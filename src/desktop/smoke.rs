@@ -8,10 +8,10 @@ pub(super) fn enabled() -> bool {
     std::env::var("RILL_TEST_DESKTOP").as_deref() == Ok("1")
 }
 
-pub(crate) fn check_test_dir(args: &[String]) -> Result<()> {
+pub(crate) fn check_test_dir() -> Result<()> {
     if enabled() {
         ensure!(
-            args.is_empty() && std::env::var_os("RILL_DATA_DIR").is_some(),
+            std::env::args_os().len() == 1 && std::env::var_os("RILL_DATA_DIR").is_some(),
             "Desktop tests require no arguments and a private RILL_DATA_DIR"
         );
         let root = rill::app_dir()?;
@@ -28,8 +28,9 @@ pub(super) fn record(root: &Path, request: &Value) -> Result<()> {
         request["queueRendered"] == true
             && request["toolbarVisible"] == true
             && request["ipc"] == true
+            && request["platform"] == std::env::consts::OS
             && request["jobs"] == 0,
-        "The desktop did not render the initial queue: {request}"
+        "Desktop startup test failed: {request}"
     );
     let result = json!({
         "version": env!("CARGO_PKG_VERSION"),

@@ -12,7 +12,6 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -285,7 +284,8 @@ async fn wait_for_reply(
 ) -> Result<Reply> {
     let mut claimed = false;
     loop {
-        if let Ok(bytes) = fs::read(ack) {
+        if let Ok(bytes) = crate::instance::read_message(ack, MAX_INBOX_BYTES) {
+            ensure!(bytes.len() <= MAX_INBOX_BYTES, "Browser reply is too large");
             let reply: Reply = serde_json::from_slice(&bytes)?;
             let _ = fs::remove_file(ack);
             if let Some(reason) = reply.error {
@@ -378,8 +378,7 @@ fn launch(background: bool) -> Result<()> {
             Ok(())
         });
     }
-    command.spawn().context("Could not open Rill")?;
-    Ok(())
+    command.spawn().map(|_| ()).context("Could not open Rill")
 }
 
 fn pending(dir: &Path) -> Result<Vec<(Uuid, PathBuf)>> {
@@ -433,10 +432,7 @@ enum Accepted {
     Changed(bool),
 }
 async fn accept(service: &Service, ticket: Uuid, path: &Path) -> Result<Accepted> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(MAX_INBOX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    let bytes = crate::instance::read_message(path, MAX_INBOX_BYTES)?;
     ensure!(
         bytes.len() <= MAX_INBOX_BYTES,
         "Browser request is too large"

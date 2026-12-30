@@ -238,7 +238,7 @@ async fn handle(request: Request, store: bool) -> Result<Value> {
             quality::parse_quality(&q)?;
             if Tools::find().is_none() {
                 return Ok(
-                    json!({"ok":false,"code":"media-tools","error":"Install the full edition of Rill to save videos from posts."}),
+                    json!({"ok":false,"code":"media-tools","error":"Install Rill’s optional media tools to save videos from posts."}),
                 );
             }
             delivery_id = delivery;
@@ -334,13 +334,27 @@ async fn main() {
                 .is_some_and(|hwnd| hwnd.parse::<usize>().is_ok())
         });
         #[cfg(unix)]
-        let contact = std::env::args_os().len() == 2 && registration::enabled();
+        let contact = std::env::args_os().len() == 2;
         if reply["ok"] == true
             && contact
             && let Ok(root) = app_dir()
-            && std::fs::create_dir_all(&root).is_ok()
         {
-            let _ = std::fs::File::create_new(root.join("browser-contact"));
+            let marker = root.join("browser-contact");
+            #[cfg(windows)]
+            if std::fs::create_dir_all(&root).is_ok() {
+                let _ = std::fs::File::create_new(marker);
+            }
+            #[cfg(unix)]
+            if !marker.exists() && registration::enabled() {
+                use std::os::unix::fs::OpenOptionsExt;
+                // Check the manifests just once. Subsequent popup reads and
+                // acknowledgements should not need browser profile access.
+                let _ = std::fs::File::options()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(marker);
+            }
         }
         Ok::<_, anyhow::Error>(reply)
     }
