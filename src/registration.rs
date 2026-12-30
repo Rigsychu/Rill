@@ -1,4 +1,4 @@
-//! Opt-in native messaging for the current Windows user.
+//! Opt-in native messaging for the current user.
 
 pub const HOST: &str = "com.rill.downloads";
 pub const EXTENSION_ID: &str = include_str!("../assets/extension-id.txt");
@@ -52,20 +52,25 @@ pub fn check_origin(origin: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(any(windows, test))]
 mod host {
     use super::{EXTENSION_ID, HOST, STORE_ID, approved_ids};
     use anyhow::{Context, Result, ensure};
     use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
 
-    const BRIDGE: &str = "rill-bridge.exe";
+    const BRIDGE: &str = if cfg!(windows) {
+        "rill-bridge.exe"
+    } else {
+        "rill-bridge"
+    };
 
+    #[cfg(windows)]
     pub(super) fn keys() -> [String; 3] {
         [r"Google\Chrome", r"Microsoft\Edge", "Chromium"]
             .map(|browser| format!(r"Software\{browser}\NativeMessagingHosts\{HOST}"))
     }
 
+    #[cfg(windows)]
     pub(super) fn manifest_path(local: &Path) -> PathBuf {
         local
             .join("Rill")
@@ -323,19 +328,18 @@ mod registry {
     }
 }
 
-#[cfg(not(windows))]
-pub fn enabled() -> bool {
-    false
-}
-
-#[cfg(not(windows))]
-pub fn set_enabled(_: bool) -> anyhow::Result<()> {
-    anyhow::bail!("Rill browser registration requires Windows")
-}
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub(crate) mod user_file;
+#[cfg(unix)]
+pub use unix::{enabled, set_enabled};
 
 #[cfg(test)]
 mod tests {
-    use super::host::{bridge_path, keys, manifest, manifest_path, owned};
+    use super::host::{bridge_path, manifest, owned};
+    #[cfg(windows)]
+    use super::host::{keys, manifest_path};
     use super::{EXTENSION_ID, HOST};
     use serde_json::json;
     use std::path::Path;
@@ -348,6 +352,7 @@ mod tests {
         })
     }
 
+    #[cfg(windows)]
     #[test]
     fn targets_only_the_three_browser_host_keys() {
         assert_eq!(
@@ -360,6 +365,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn manifest_stays_in_local_data_when_the_bridge_moves() {
         let local = root().join("Local AppData");
@@ -378,7 +384,7 @@ mod tests {
 
     #[test]
     fn stdio_manifest_allows_only_the_paired_extensions() {
-        let bridge = root().join("Rill apps/rill-bridge.exe");
+        let bridge = bridge_path(&root().join("Rill apps/Rill"));
         let value = manifest(&bridge).unwrap();
         assert_eq!(value["name"], HOST);
         assert_eq!(value["type"], "stdio");
@@ -443,7 +449,7 @@ mod tests {
 
     #[test]
     fn rejects_foreign_or_modified_manifests() {
-        let valid = manifest(&root().join("Rill/rill-bridge.exe")).unwrap();
+        let valid = manifest(&bridge_path(&root().join("Rill/Rill"))).unwrap();
         for (field, replacement) in [
             ("name", json!("another.host")),
             ("path", json!("rill-bridge.exe")),

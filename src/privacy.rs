@@ -1,13 +1,17 @@
 //! Protect the queue and short-lived browser / launcher messages for this
-//! Windows user. A whole list takes one DPAPI operation per structural save.
+//! user. A whole list takes one encryption operation per structural save.
 //! Normal UI progress updates do not write, encrypt or decrypt the queue.
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
+#[cfg(windows)]
+use anyhow::{Context, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Serialize, de::DeserializeOwned};
+#[cfg(windows)]
 use std::{
     io,
     ptr::{null, null_mut},
 };
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::Cryptography::{
@@ -15,6 +19,12 @@ use windows_sys::Win32::{
     },
 };
 
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::{protect, unprotect};
+
+#[cfg(windows)]
 fn dpapi(bytes: &[u8], protect: bool) -> Result<Vec<u8>> {
     ensure!(!bytes.is_empty(), "Missing private data");
     let input = CRYPT_INTEGER_BLOB {
@@ -60,9 +70,11 @@ fn dpapi(bytes: &[u8], protect: bool) -> Result<Vec<u8>> {
         Ok(data)
     }
 }
+#[cfg(windows)]
 pub fn protect(bytes: &[u8]) -> Result<Vec<u8>> {
     dpapi(bytes, true)
 }
+#[cfg(windows)]
 pub fn unprotect(bytes: &[u8]) -> Result<Vec<u8>> {
     dpapi(bytes, false)
 }

@@ -168,7 +168,7 @@ struct Plan {
     // A validator is only meaningful for this particular resource.
     resource: String,
     #[serde(default)]
-    identity: Option<[u32; 3]>,
+    identity: Option<work::FileId>,
 }
 fn fingerprint(url: &str) -> String {
     use sha2::{Digest, Sha256};

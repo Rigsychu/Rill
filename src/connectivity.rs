@@ -1,7 +1,8 @@
-//! A Windows connectivity hint can hold new Internet jobs without probing a site.
+//! Hold Internet jobs when the OS reports no network. Never probe a site.
 use std::{net::Ipv4Addr, time::Duration};
 use tokio::sync::watch;
 use url::{Host, Url};
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{ERROR_SUCCESS, FreeLibrary, WIN32_ERROR},
     Networking::WinSock::{
@@ -11,7 +12,7 @@ use windows_sys::Win32::{
     System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
 };
 
-/// True means Windows reports no Internet access. Start on the background
+/// True means the OS reports no Internet access. Start on the background
 /// queue task before its first scheduling pass. The initial reading is
 /// synchronous so a restored queue cannot race the monitor.
 pub(crate) fn monitor() -> watch::Receiver<bool> {
@@ -40,6 +41,30 @@ fn offline() -> bool {
         return value;
     }
 
+    platform_offline()
+}
+
+#[cfg(unix)]
+fn platform_offline() -> bool {
+    // UDP connect only asks the kernel to choose a route. No packet or
+    // DNS request is sent. Hold on an explicit lack of routes to both
+    // address families. A permission or socket error is inconclusive.
+    use std::net::{SocketAddr, UdpSocket};
+    fn no_route(local: &str, target: SocketAddr) -> bool {
+        let Some(error) = UdpSocket::bind(local).and_then(|s| s.connect(target)).err() else {
+            return false;
+        };
+        matches!(
+            error.raw_os_error(),
+            Some(libc::ENETUNREACH | libc::ENETDOWN | libc::EHOSTUNREACH | libc::EAFNOSUPPORT)
+        )
+    }
+    no_route("0.0.0.0:0", ([192, 0, 2, 1], 443).into())
+        && no_route("[::]:0", ([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 443).into())
+}
+
+#[cfg(windows)]
+fn platform_offline() -> bool {
     // Resolve on demand so Windows versions without this export can still
     // launch the app. Only load the system copy and hold it through the call.
     type GetHint = unsafe extern "system" fn(*mut NL_NETWORK_CONNECTIVITY_HINT) -> WIN32_ERROR;
@@ -66,6 +91,7 @@ fn offline() -> bool {
     disconnected(status, hint.ConnectivityLevel)
 }
 
+#[cfg(windows)]
 fn disconnected(status: Option<WIN32_ERROR>, level: NL_NETWORK_CONNECTIVITY_LEVEL_HINT) -> bool {
     status == Some(ERROR_SUCCESS)
         && (level == NetworkConnectivityLevelHintNone
@@ -155,6 +181,7 @@ fn local_v4(ip: Ipv4Addr) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn requires_a_successful_unambiguous_hint() {
         use windows_sys::Win32::Networking::WinSock::{

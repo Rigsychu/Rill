@@ -46,7 +46,7 @@ fn with_redirects(redirects: Policy) -> anyhow::Result<Client> {
         .user_agent(concat!(
             "Rill/",
             env!("CARGO_PKG_VERSION"),
-            " (Windows download manager)"
+            " (download manager)"
         ))
         .default_headers(headers)
         // Preserve byte offsets even if another dependency enables compression.

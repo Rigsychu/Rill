@@ -1,4 +1,4 @@
-use super::{Tools, capture, integrity};
+use super::{Tools, capture};
 use crate::quality;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -33,7 +33,7 @@ impl Tools {
     }
 
     async fn discover(&self, url: &str) -> Result<Playlist> {
-        integrity::verify(&self.root).await?;
+        self.verify().await?;
         let mut cmd = self.base_extractor();
         cmd.args([
             "--yes-playlist",

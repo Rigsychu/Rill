@@ -26,6 +26,8 @@ Open the popup to see combined progress and speed while Rill is downloading. In 
 
 Use **Refresh** to check again or **Back** to return to your link. The ↗ shortcut opens the full desktop queue, including scheduled and completed files. If Rill is closed, use that shortcut to start it. Reading the list does not start Rill.
 
+If the connection briefly drops, the popup keeps the last list visible and disables its controls. It tries to read the queue twice more. Choose **Refresh** if the list is still out of date. The popup never repeats a pause, resume or retry command on its own.
+
 The default queue summary contains only an active count, speed and combined progress. The detailed view asks the local app for file names, random IDs, status, byte counts and speeds. It clears the list when you go back or hide the popup. It sends no queue details to websites, page buttons or browser storage. See [how Rill handles your data](https://github.com/Rigsychu/Rill/blob/main/docs/PRIVACY.md).
 
 ## Send a link
@@ -60,6 +62,8 @@ Buttons appear only on the main page, outside embedded frames. Protected media i
 **Remember source pages** starts off. When you turn it on, Rill can retain an eligible referring page for future automatic handoffs. Only the origin and path are kept. These may still identify a private page. If the link expires, use **Get a fresh link** on the partial file to return to the website. Rill clears the saved page from its queue and regular backup when the download finishes or you remove the job.
 
 Capture pauses eligible HTTP and HTTPS downloads, sends the original and final URL, filename and known size to the local `com.rill.downloads` host, and cancels the browser transfer only after Rill confirms. If confirmation fails, the extension tries to resume the browser download. Check both queues before retrying. Private windows, other extensions’ downloads and files that finish too quickly stay in the browser.
+
+Rill allows six seconds to check the file with the server. If that check times out and Chrome resumes the download, the toolbar shows **!**. Open the popup for the reason and check Chrome’s Downloads for progress.
 
 Magnet links may include private tracker credentials. The right-click command sends the complete link to the local native host. The extension keeps the link and tracker details out of the fallback window, browser history and `rill://` requests.
 

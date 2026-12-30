@@ -8,6 +8,9 @@ use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use uuid::Uuid;
 
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
 const MAX_LINK_BYTES: usize = 16 * 1024;
 const MAX_AGE: Duration = Duration::from_secs(5 * 60);
 
@@ -15,6 +18,7 @@ const MAX_AGE: Duration = Duration::from_secs(5 * 60);
 /// On Windows, fs2 locks the entire byte range, even on an empty file.
 /// Reading one byte through another handle distinguishes that lock from EOF
 /// without briefly taking ownership or blocking other probes.
+#[cfg(windows)]
 pub(crate) fn owner_running(dir: &Path) -> Result<bool> {
     let mut file = match File::open(dir.join("instance.lock")) {
         Ok(file) => file,
@@ -28,6 +32,47 @@ pub(crate) fn owner_running(dir: &Path) -> Result<bool> {
         }
         Err(e) => Err(e).context("Could not check the queue lock"),
     }
+}
+
+// Unix flock is advisory. Shared probes coexist and a contending launch
+// distinguishes them from the real exclusive owner in try_claim.
+#[cfg(unix)]
+pub(crate) fn owner_running(dir: &Path) -> Result<bool> {
+    let file = match crate::unix_fs::open_regular(&dir.join("instance.lock")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).context("Could not open the queue lock"),
+    };
+    match FileExt::try_lock_shared(&file) {
+        Ok(()) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            Ok(!dir.join("instance-mailbox/closing").try_exists()?)
+        }
+        Err(e) => Err(e).context("Could not check the queue lock"),
+    }
+}
+
+pub(crate) fn create_mailbox(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        let folder = crate::unix_fs::pin_directory(path)?;
+        let metadata = folder.metadata()?;
+        // SAFETY: geteuid takes no arguments and does not change identity.
+        ensure!(
+            metadata.uid() == unsafe { libc::geteuid() },
+            "The mailbox belongs to another account"
+        );
+        if metadata.mode() & 0o077 != 0 {
+            folder.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
 }
 
 /// The open file holds the queue lock for the owner's lifetime. Leave the
@@ -63,14 +108,24 @@ fn claim_inner(
     background: bool,
     restarting: bool,
 ) -> Result<Option<Instance>> {
-    fs::create_dir_all(dir).context("Could not create the app data directory")?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder
+        .recursive(true)
+        .create(dir)
+        .context("Could not create the app data directory")?;
     // Keep an absolute path across polls and use extended-length paths for
     // tempfile's Windows rename calls.
     let dir = dir.canonicalize()?;
     let mailbox = dir.join("instance-mailbox");
-    fs::create_dir_all(&mailbox).context("Could not create the instance mailbox")?;
+    create_mailbox(&mailbox).context("Could not create the instance mailbox")?;
     check_mailbox(&mailbox)?;
     let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -84,6 +139,14 @@ fn claim_inner(
         .write(true)
         .open(dir.join("instance.lock"))
         .context("Could not open the queue lock")?;
+    #[cfg(unix)]
+    {
+        let meta = lock.metadata()?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1,
+            "Expected a regular queue lock"
+        );
+    }
     let instance = Instance {
         lock,
         mailbox,
@@ -125,7 +188,7 @@ fn claim_inner(
     Ok(None)
 }
 
-fn try_claim(lock: &File) -> Result<bool> {
+fn exclusive(lock: &File) -> Result<bool> {
     match FileExt::try_lock_exclusive(lock) {
         Ok(()) => Ok(true),
         Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
@@ -133,6 +196,29 @@ fn try_claim(lock: &File) -> Result<bool> {
         }
         Err(error) => Err(error).context("Could not lock the download queue"),
     }
+}
+
+#[cfg(windows)]
+use exclusive as try_claim;
+
+#[cfg(unix)]
+fn try_claim(lock: &File) -> Result<bool> {
+    let start = Instant::now();
+    while !exclusive(lock)? {
+        match FileExt::try_lock_shared(lock) {
+            Ok(()) => {
+                FileExt::unlock(lock)?;
+                ensure!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "The queue lock is busy"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) => return Err(e).context("Could not check the queue lock"),
+        }
+    }
+    Ok(true)
 }
 
 fn check_mailbox(path: &Path) -> Result<()> {
@@ -270,6 +356,33 @@ mod tests {
         drop(owner);
         assert!(!owner_running(path)?);
         drop(open_probe);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn brief_browser_probes_are_not_queue_owners_and_ipc_stays_private() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Rill");
+        drop(claim_background(&path)?);
+        let probe = File::open(path.join("instance.lock"))?;
+        FileExt::try_lock_shared(&probe)?;
+        assert!(!owner_running(&path)?);
+        let owner = std::thread::scope(|threads| {
+            threads.spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                drop(probe);
+            });
+            claim_background(&path)
+        })?
+        .unwrap();
+        assert!(owner_running(&path)?);
+        assert_eq!(fs::metadata(path.join("instance.lock"))?.mode() & 0o077, 0);
+        assert_eq!(fs::metadata(&owner.mailbox)?.mode() & 0o077, 0);
+        let redirect = path.join("redirect");
+        symlink(&owner.mailbox, &redirect)?;
+        assert!(create_mailbox(&redirect).is_err());
         Ok(())
     }
 

@@ -33,16 +33,17 @@ class TorrentTransfers(unittest.TestCase):
         self.folder = self.root / "downloads"
         self.folder.mkdir()
         # Leave Cargo free to replace the executable, even during a relaunch.
-        self.exe = shutil.copyfile(DRIVER, self.root / "driver.exe")
+        self.exe = shutil.copy(DRIVER, self.root / Path(DRIVER).name)
 
     @contextmanager
     def driver(self):
         env = {**os.environ, "RILL_DATA_DIR": str(self.state), "RILL_TORRENT_NO_DHT": "1",
                "NO_PROXY": "*", "APPDATA": str(self.root), "LOCALAPPDATA": str(self.root),
-               "TEMP": str(self.root), "TMP": str(self.root)}
+               "TEMP": str(self.root), "TMP": str(self.root), "TMPDIR": str(self.root),
+               "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.root), "XDG_DATA_HOME": str(self.root)}
         with subprocess.Popen([self.exe, self.state], cwd=self.root, env=env, encoding="utf-8",
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
             self.proc = proc
             # Bound a stalled JSON read, targeting only the child this test created.
             watchdog = threading.Timer(60, proc.kill)
@@ -264,6 +265,7 @@ class TorrentTransfers(unittest.TestCase):
                 self.assertEqual(result["torrent"]["uploaded"], swarm.uploaded)
                 swarm.assert_files(self.folder)
 
+    @unittest.skipUnless(os.name == "nt", "Windows readers can block a rename")
     def test_retry_after_file_in_use_preserves_verified_bytes(self):
         with torrent_fixture(size=48 * BLOCK, delay=0.025, request_upload=True) as swarm:
             with self.driver():

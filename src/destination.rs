@@ -88,7 +88,9 @@ pub(crate) fn check_syntax(path: &Path) -> Result<()> {
 
     // Inspect the original spelling before Path::components normalizes away
     // interior '.' and repeated separators. Keep the original Path for all I/O.
-    let text = path.to_string_lossy();
+    let text = path
+        .to_str()
+        .context("Choose a folder with a valid Unicode path")?;
     #[cfg(windows)]
     let tail = {
         ensure!(
@@ -98,7 +100,7 @@ pub(crate) fn check_syntax(path: &Path) -> Result<()> {
         );
         &text[3..] // Absolute disk prefix and one separator.
     };
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     let tail = &text[1..]; // Leading slash.
 
     for name in tail.split_terminator(is_separator) {
@@ -107,24 +109,32 @@ pub(crate) fn check_syntax(path: &Path) -> Result<()> {
             "Enter the full folder path without . or .. components"
         );
         ensure!(
-            !name.is_empty() && name.trim() == name && !name.ends_with('.'),
-            "Avoid empty folder names, leading or trailing spaces, and trailing dots"
+            !name.is_empty() && !name.contains(char::is_control),
+            "Avoid empty folder names and control characters"
         );
-        ensure!(
-            !name.contains(['<', '>', ':', '"', '\\', '|', '?', '*'])
-                && !name.contains(char::is_control),
-            "The download folder contains an invalid character"
-        );
-        ensure!(!reserved(name), "{name} is a reserved device name");
         #[cfg(windows)]
-        ensure!(
-            name.encode_utf16().count() <= 255,
-            "A folder name is too long"
-        );
+        {
+            ensure!(
+                name.trim() == name && !name.ends_with('.'),
+                "Avoid leading or trailing spaces and trailing dots"
+            );
+            ensure!(
+                !name.contains(['<', '>', ':', '"', '\\', '|', '?', '*']),
+                "The download folder contains an invalid character"
+            );
+            ensure!(!reserved(name), "{name} is a reserved device name");
+            ensure!(
+                name.encode_utf16().count() <= 255,
+                "A folder name is too long"
+            );
+        }
+        #[cfg(unix)]
+        ensure!(name.len() <= 255, "A folder name exceeds 255 UTF-8 bytes");
     }
     Ok(())
 }
 
+#[cfg(windows)]
 fn reserved(name: &str) -> bool {
     // Device names still apply before an extension, even with padding.
     let base = name
@@ -214,6 +224,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn rejects_ambiguous_and_reserved_components_at_any_depth() {
         let base = tempdir().unwrap();
@@ -290,6 +301,31 @@ mod tests {
         check_syntax(&root.join("a".repeat(255))).unwrap();
         assert!(check_syntax(&root.join("🗂".repeat(128))).is_err());
         assert!(check_local_drive(Path::new(r"\\?\UNC\host\share")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_components_use_bytes_and_allow_native_punctuation() {
+        let base = tempdir().unwrap();
+        for name in [
+            "a/../b",
+            "a/./b",
+            "a//b",
+            "bad\u{0}",
+            "bad\n",
+            &"📦".repeat(64),
+        ] {
+            assert!(check_syntax(&base.path().join(name)).is_err(), "{name}");
+        }
+        for name in [
+            "Screenshots: 2026",
+            "Code | notes",
+            "NUL",
+            "notes.",
+            &"雪".repeat(85),
+        ] {
+            check_syntax(&base.path().join(name)).unwrap();
+        }
     }
 
     #[cfg(unix)]

@@ -26,12 +26,17 @@ fn check_size(bytes: u64) -> io::Result<()> {
 }
 
 fn read_state(path: &Path) -> io::Result<Vec<u8>> {
+    #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
+    #[cfg(windows)]
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    #[cfg(windows)]
     let file = fs::File::options()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
+    #[cfg(unix)]
+    let file = crate::unix_fs::open_regular(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(

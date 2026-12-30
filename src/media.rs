@@ -22,8 +22,11 @@ use tokio::{
 };
 
 mod edit;
+#[cfg(windows)]
 mod integrity;
 mod playlist;
+#[cfg(unix)]
+mod system;
 pub use edit::Options;
 pub use playlist::Playlist;
 
@@ -47,27 +50,36 @@ struct Scratch {
 
 impl Scratch {
     fn new() -> Result<Self> {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let root = builder.prefix("rill-media-").rand_bytes(12).tempdir()?;
+        #[cfg(unix)]
+        let pin = crate::unix_fs::pin_directory(root.path())?;
+        #[cfg(windows)]
+        let pin = {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            // Deny delete sharing while the child knows the path and while we
+            // retry cleanup. The private root cannot be renamed or replaced.
+            let pin = std::fs::File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(root.path())?;
+            let meta = pin.metadata()?;
+            ensure!(
+                meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                "Invalid media helper folder"
+            );
+            pin
         };
-        let root = tempfile::Builder::new()
-            .prefix("rill-media-")
-            .rand_bytes(12)
-            .tempdir()?;
-        // Deny delete sharing while the child knows the path and while we
-        // retry cleanup. The private root cannot be renamed or replaced.
-        let pin = std::fs::File::options()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(root.path())?;
-        let meta = pin.metadata()?;
-        ensure!(
-            meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-            "Invalid media helper folder"
-        );
         let path = root.path().join("tmp");
         std::fs::create_dir(&path)?;
         Ok(Self {
@@ -80,6 +92,11 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if crate::unix_fs::check_path(self._root.path(), &self._pin).is_err() {
+            self._root.disable_cleanup(true);
+            return;
+        }
         // Windows can report zero active processes just before releasing a
         // loaded DLL. Retry sharing violations on this one owned directory.
         // The standard library's Windows removal opens links without following
@@ -107,8 +124,11 @@ impl MediaRun {
 #[derive(Clone)]
 pub struct Tools {
     root: PathBuf,
+    #[cfg(unix)]
+    programs: system::Programs,
 }
 impl Tools {
+    #[cfg(windows)]
     pub fn find() -> Option<Self> {
         let root = std::env::current_exe().ok()?.with_file_name("media");
         #[cfg(debug_assertions)]
@@ -119,19 +139,56 @@ impl Tools {
         };
         integrity::present(&root).then_some(Self { root })
     }
-    pub fn required() -> Result<Self> {
-        Self::find().context(
-            "Media tools are missing. Keep Rill with the media folder from the full package.",
-        )
+    #[cfg(unix)]
+    pub fn find() -> Option<Self> {
+        let programs = system::Programs::find()?;
+        let root = programs.path("ffmpeg.exe").parent()?.to_path_buf();
+        Some(Self { root, programs })
     }
+    pub fn required() -> Result<Self> {
+        #[cfg(windows)]
+        let missing =
+            "Media tools are missing. Keep Rill with the media folder from the full package.";
+        #[cfg(unix)]
+        let missing =
+            "Install a current yt-dlp and FFmpeg (including ffprobe). Add Deno for YouTube.";
+        Self::find().context(missing)
+    }
+
+    async fn verify(&self) -> Result<()> {
+        #[cfg(windows)]
+        return integrity::verify(&self.root).await;
+        #[cfg(unix)]
+        return self.programs.verify();
+    }
+
+    fn program(&self, name: &str) -> PathBuf {
+        #[cfg(windows)]
+        return self.root.join(name);
+        #[cfg(unix)]
+        return self.programs.path(name).to_owned();
+    }
+
     fn helper(&self, name: &str) -> Command {
-        let mut cmd = Command::new(self.root.join(name));
-        // Helpers need Windows directories and the user's network route, not
-        // the parent application's environment or its executable search path.
-        // MediaRun supplies a private temp directory separately.
-        cmd.env_clear()
-            .env("PATH", &self.root)
-            .env("DENO_NO_UPDATE_CHECK", "1");
+        let mut cmd = Command::new(self.program(name));
+        // Only use known tool locations. MediaRun assigns a private temp
+        // directory. Drop unrelated application variables before launch.
+        cmd.env_clear().env("DENO_NO_UPDATE_CHECK", "1");
+        #[cfg(windows)]
+        cmd.env("PATH", &self.root);
+        #[cfg(unix)]
+        {
+            cmd.env(
+                "PATH",
+                "/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin",
+            )
+            .env("LANG", "en_US.UTF-8")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONNOUSERSITE", "1");
+            if let Some(home) = dirs::home_dir() {
+                cmd.env("HOME", home);
+            }
+        }
         for key in [
             "SystemRoot",
             "WINDIR",
@@ -150,20 +207,24 @@ impl Tools {
         cmd
     }
     fn base_extractor(&self) -> Command {
-        let mut deno = OsString::from("deno:");
-        deno.push(self.root.join("deno.exe"));
+        #[cfg(windows)]
+        let deno = Some(self.root.join("deno.exe"));
+        #[cfg(unix)]
+        let deno = self.programs.deno.clone();
         let mut cmd = self.helper("yt-dlp.exe");
-        cmd.current_dir(&self.root)
-            .args([
-                "--ignore-config",
-                "--no-plugin-dirs",
-                "--no-cache-dir",
-                "--no-remote-components",
-                "--no-js-runtimes",
-                "--js-runtimes",
-            ])
-            .arg(deno)
-            .arg("--ffmpeg-location")
+        cmd.current_dir(&self.root).args([
+            "--ignore-config",
+            "--no-plugin-dirs",
+            "--no-cache-dir",
+            "--no-remote-components",
+            "--no-js-runtimes",
+        ]);
+        if let Some(path) = deno {
+            let mut runtime = OsString::from("deno:");
+            runtime.push(path);
+            cmd.arg("--js-runtimes").arg(runtime);
+        }
+        cmd.arg("--ffmpeg-location")
             .arg(&self.root)
             .args([
                 "--encoding",
@@ -198,7 +259,7 @@ impl Tools {
         self.metadata(url).await
     }
     async fn metadata(&self, url: &str) -> Result<quality::Metadata> {
-        integrity::verify(&self.root).await?;
+        self.verify().await?;
         let mut cmd = self.extractor();
         cmd.args([
             "--dump-single-json",
@@ -238,7 +299,7 @@ impl Tools {
         if let Some(options) = &job.media {
             options.validate(job.quality.as_deref())?;
         }
-        integrity::verify(&self.root).await?;
+        self.verify().await?;
         let folder = job.temp();
         let mut cmd = self.extractor();
         cmd.current_dir(&folder)
@@ -732,14 +793,16 @@ mod tests {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args(["--ignored", "--nocapture", "rill_scratch_fixture"])
-            .env("RILL_SCRATCH_FIXTURE", role)
-            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            .env("RILL_SCRATCH_FIXTURE", role);
+        #[cfg(windows)]
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         command
     }
 
     #[test]
     #[ignore = "subprocess fixture for the media cancellation test"]
     fn rill_scratch_fixture() -> Result<()> {
+        #[cfg(windows)]
         use std::os::windows::fs::OpenOptionsExt;
         match std::env::var("RILL_SCRATCH_FIXTURE").as_deref() {
             Ok("parent") => {
@@ -760,10 +823,12 @@ mod tests {
                 let unpack = dir.join("_MEI_fixture");
                 fs::create_dir(&unpack)?;
                 // Prevent deletion until this descendant actually exits.
-                let _lock = fs::OpenOptions::new()
+                let mut opts = fs::OpenOptions::new();
+                #[cfg(windows)]
+                opts.share_mode(0);
+                let _lock = opts
                     .write(true)
                     .create_new(true)
-                    .share_mode(0)
                     .open(unpack.join("helper.dll"))?;
                 fs::write("ready.tmp", serde_json::to_vec(&dir)?)?;
                 fs::rename("ready.tmp", "ready")?;
@@ -814,8 +879,12 @@ mod tests {
         fs::write(&sentinel, "untouched")?;
         let scratch = Scratch::new()?;
         let root = scratch.path.parent().unwrap().to_owned();
+        #[cfg(windows)]
         assert!(fs::rename(&root, outside.path().join("moved")).is_err());
         // Making symlinks can require Windows Developer Mode or a privilege.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), scratch.path.join("link"))?;
+        #[cfg(windows)]
         match std::os::windows::fs::symlink_dir(outside.path(), scratch.path.join("link")) {
             Ok(()) => {}
             Err(e) if e.raw_os_error() == Some(1314) => {}
@@ -864,7 +933,7 @@ mod tests {
                 name.ends_with(&format!(".{format}")),
                 "Unexpected file name {name}"
             );
-            let output = std::process::Command::new(tools.root.join("ffprobe.exe"))
+            let output = std::process::Command::new(tools.program("ffprobe.exe"))
                 .args([
                     "-v",
                     "error",

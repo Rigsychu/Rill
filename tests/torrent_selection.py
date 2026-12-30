@@ -257,8 +257,9 @@ class TorrentSelection(unittest.TestCase):
             size = sum(len(data) for _, data in chosen)
             self.assertEqual((result["done"], result["total"]), (size, size))
 
-    def test_dotfiles_and_long_windows_members_are_saved_exactly(self):
-        long_name = "📦" * 125 + "x.bin"  # 255 UTF-16 units
+    def test_dotfiles_and_maximum_size_members_are_saved_exactly(self):
+        # 255 UTF-16 units on Windows or 255 UTF-8 bytes on Unix.
+        long_name = "📦" * 125 + "x.bin" if os.name == "nt" else "📦" * 62 + "xyz.bin"
         members = [(".github/workflows/check.yml", 23), (".gitignore", 41),
                    ("empty/.nomedia", 0), ("a" * 177 + ".dat", 17),
                    ("data/" + long_name, BLOCK), ("skip.bin", BLOCK)]
@@ -268,6 +269,42 @@ class TorrentSelection(unittest.TestCase):
             chosen = [0, 1, 2, 3, 4]
             job = self.add(self.preview(swarm), chosen)
             self.check_output(swarm, job, chosen, [0, 1])
+
+    @unittest.skipUnless(os.name == "posix", "Unix filenames use native volume semantics")
+    def test_unix_member_spelling_matches_the_destination_volume(self):
+        # A case-sensitive volume can store both names. Other volumes must
+        # reject the collision before a peer can write into either member.
+        probe = self.rill.root / "Photo"
+        probe.write_bytes(b"case test")
+        insensitive = (self.rill.root / "photo").exists()
+        with torrent_fixture(multi=True, size=3 * BLOCK) as swarm, self.rill.driver():
+            split_bundle(swarm, [("Photo", BLOCK), ("photo", BLOCK), ("notes:2026", BLOCK)])
+            self.rill.settings()
+            job = self.add(self.preview(swarm), [0, 1, 2])
+            if insensitive:
+                result = self.rill.wait(job, "failed")
+                self.assertIn("collide", result["error"])
+                self.assertEqual(swarm.requests, [])
+            else:
+                self.check_output(swarm, job, [0, 1, 2], range(3))
+
+    @unittest.skipUnless(os.name == "posix", "Unix volumes can normalize Unicode names")
+    def test_unicode_directory_normalization_preserves_both_members(self):
+        with torrent_fixture(multi=True, size=2 * BLOCK) as swarm, self.rill.driver():
+            split_bundle(swarm, [("caf\u00e9/a", BLOCK), ("cafe\u0301/b", BLOCK)])
+            self.rill.settings()
+            job = self.add(self.preview(swarm), [0, 1])
+            self.rill.wait(job, "completed")
+            swarm.assert_files(self.rill.folder)
+
+    def test_overlong_member_is_a_permanent_metadata_error(self):
+        with torrent_fixture(multi=True, size=BLOCK) as swarm, self.rill.driver():
+            split_bundle(swarm, [("keep", 1), ("a" * 256, BLOCK - 1)])
+            self.rill.settings(retries=2)
+            result = self.rill.wait(self.rill.add(swarm), "failed")
+            self.assertIn("too long", result["error"])
+            self.assertEqual(swarm.metadata_requests, 1)
+            self.assertEqual(swarm.requests, [])
 
     def test_opted_in_peer_can_read_a_verified_shared_piece(self):
         # Every requested piece spans more than one member. The receiver

@@ -9,7 +9,12 @@ use std::{
 
 mod badge;
 mod mark;
+#[cfg(windows)]
 mod notice;
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::notify;
 use crate::model::ThemeColors;
 use anyhow::{Context, Result, ensure};
 pub use mark::icon_pixels;
@@ -93,6 +98,8 @@ impl Transfer<'_> {
 
 struct Entry {
     icon: TrayIcon,
+    #[cfg(target_os = "linux")]
+    show: MenuItem,
     badge: Option<(usize, Option<u8>)>,
     tip: String,
     next_tip: Instant,
@@ -100,7 +107,10 @@ struct Entry {
 
 impl Entry {
     fn new(image: Icon, menu: &Menu) -> Result<Self> {
-        let icon = TrayIconBuilder::new()
+        let builder = TrayIconBuilder::new();
+        #[cfg(target_os = "linux")]
+        let (menu, show) = unix::indicator_menu(menu, builder.id())?;
+        let icon = builder
             .with_icon(image)
             .with_tooltip(IDLE_TIP)
             .with_menu(Box::new(menu.clone()))
@@ -110,6 +120,8 @@ impl Entry {
             .context("Failed to create the Rill tray icon")?;
         Ok(Self {
             icon,
+            #[cfg(target_os = "linux")]
+            show,
             badge: None,
             tip: IDLE_TIP.to_owned(),
             next_tip: Instant::now(),
@@ -145,6 +157,12 @@ impl Entry {
         if changed || now >= self.next_tip {
             let tip = file.map_or_else(|| IDLE_TIP.to_owned(), |(job, _)| job.tooltip());
             if self.tip != tip && self.icon.set_tooltip(Some(&tip)).is_ok() {
+                #[cfg(target_os = "linux")]
+                self.show.set_text(if file.is_some() {
+                    tip.replace('\n', " · ").replace('&', "&&")
+                } else {
+                    "Show Rill".to_owned()
+                });
                 self.tip = tip;
             }
             self.next_tip = now + Duration::from_secs(1);
@@ -179,6 +197,8 @@ pub struct Tray {
     idle: Icon,
     colors: badge::Palette,
     menu: Menu,
+    #[cfg(target_os = "macos")]
+    _app_menu: Menu,
     assigned: Vec<(Uuid, usize)>,
     targets: Arc<Mutex<HashMap<TrayIconId, Option<Uuid>>>>,
     retry_after: Instant,
@@ -189,6 +209,8 @@ pub struct Tray {
 impl Tray {
     /// Create once on the UI thread and keep alive for the event loop's lifetime.
     pub fn new(theme: ThemeColors, emit: impl Fn(Action) + Send + Sync + 'static) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        ensure!(unix::tray_available(), "No desktop tray available");
         let image = Icon::from_rgba(icon_pixels(theme), 64, 64).context("Invalid tray icon")?;
         let show = MenuItem::new("Show Rill", true, None);
         let pause = MenuItem::new("Pause all", true, None);
@@ -216,7 +238,10 @@ impl Tray {
         );
         let primary = Entry::new(image.clone(), &menu)
             .inspect_err(|_| MOUNTED.store(false, Ordering::Relaxed))?;
+        #[cfg(windows)]
         notice::listen(&primary.icon, &menu, &show);
+        #[cfg(target_os = "macos")]
+        let app_menu = unix::app_menu(&show, &quit)?;
         let targets = Arc::new(Mutex::new(HashMap::from([(
             primary.icon.id().clone(),
             None,
@@ -246,7 +271,19 @@ impl Tray {
 
         let previous_menu_handler = MenuEvent::set_event_handler(None);
         let previous = previous_menu_handler.clone();
+        #[cfg(target_os = "linux")]
+        let indicators = Arc::downgrade(&targets);
         let menu_handler: MenuEventHandler = Arc::new(move |event| {
+            #[cfg(target_os = "linux")]
+            if let Some(id) = event.id().as_ref().strip_prefix("rill-transfer-") {
+                let target = indicators.upgrade().and_then(|map| {
+                    map.lock().ok()?.get(&TrayIconId::new(id)).copied()
+                });
+                if let Some(job) = target {
+                    emit(Action::Show(job));
+                }
+                return;
+            }
             if let Some((_, action)) = actions.iter().find(|(id, _)| id == event.id()) {
                 emit(*action);
             } else if let Some(handler) = &previous {
@@ -260,6 +297,8 @@ impl Tray {
             idle: image,
             colors: badge::palette(theme.accent),
             menu,
+            #[cfg(target_os = "macos")]
+            _app_menu: app_menu,
             targets,
             assigned: Vec::new(),
             retry_after: Instant::now(),
@@ -269,6 +308,7 @@ impl Tray {
     }
 
     /// Request one Windows notification for a finished batch on the UI thread.
+    #[cfg(windows)]
     pub fn notify(&self, completed: usize, failed: usize) {
         notice::notify(&self.entries[0].icon, completed, failed);
     }

@@ -99,11 +99,12 @@ window.RillUpdates = function RillUpdates(options) {
       $("update-help").hidden = $("update-idle").hidden = true;
       offer = null;
     }
+    const platform = ({linux: "Linux", macos: "macOS"})[window.rillPlatform] || "Windows x64";
     function ready() {
       meter.hidden = true;
       mark("download");
       headline.textContent = "Rill " + offer.latest + " is available";
-      info.textContent = "Installed " + state().version + " · Windows x64 · " + fmt.bytes(offer.size);
+      info.textContent = "Installed " + state().version + " · " + platform + " · " + fmt.bytes(offer.size);
       install.hidden = false;
       $("update-help").hidden = false;
       $("update-help").textContent = "Rill will verify the Core package from GitHub and restart. Your queue, settings and optional media tools stay in place.";
@@ -112,7 +113,7 @@ window.RillUpdates = function RillUpdates(options) {
     async function check() {
       mark("refresh");
       headline.textContent = "Checking GitHub…";
-      info.textContent = "Installed " + state().version + " · Windows x64";
+      info.textContent = "Installed " + state().version + " · " + platform;
       meter.removeAttribute("value");
       meter.hidden = false;
       retry.hidden = true;

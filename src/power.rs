@@ -1,7 +1,9 @@
 //! Opt-in idle-sleep prevention for active transfers. The display may sleep.
 
 use std::io;
+#[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::INVALID_HANDLE_VALUE,
     System::{
@@ -38,8 +40,10 @@ impl Awake {
 
 // Only a successfully set request reaches this type, so Drop balances exactly
 // one PowerSetRequest on the transition to idle or when Awake is dropped.
+#[cfg(windows)]
 struct Request(OwnedHandle);
 
+#[cfg(windows)]
 impl Request {
     fn create() -> io::Result<Self> {
         let mut reason: Vec<u16> = "Rill is downloading files.\0".encode_utf16().collect();
@@ -65,11 +69,70 @@ impl Request {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Request {
     fn drop(&mut self) {
         // SAFETY: This is the same open handle and type used by PowerSetRequest.
         // OwnedHandle closes it even if Windows already ended the request.
         unsafe { PowerClearRequest(self.0.as_raw_handle(), PowerRequestSystemRequired) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct Request {
+    // logind releases an inhibitor when the last copy of the fd closes.
+    _inhibitor: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+impl Request {
+    fn create() -> io::Result<Self> {
+        use gtk::{gio::{self, prelude::*}, glib::variant::Handle};
+        let bus = gio::bus_get_sync(gio::BusType::System, None::<&gio::Cancellable>)
+            .map_err(io::Error::other)?;
+        let args = ("sleep", "Rill", "Downloading files", "block").to_variant();
+        let (reply, descriptors) = bus.call_with_unix_fd_list_sync(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "Inhibit",
+            Some(&args),
+            None,
+            gio::DBusCallFlags::NONE,
+            1000,
+            None::<&gio::UnixFDList>,
+            None::<&gio::Cancellable>,
+        ).map_err(io::Error::other)?;
+        let Some(((Handle(index),), fds)) = reply.get::<(Handle,)>().zip(descriptors) else {
+            return Err(io::Error::other("No sleep inhibitor returned by logind"));
+        };
+        Ok(Self { _inhibitor: fds.get(index).map_err(io::Error::other)? })
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct Request(
+    objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2::runtime::NSObjectProtocol>>,
+);
+
+#[cfg(target_os = "macos")]
+impl Request {
+    fn create() -> io::Result<Self> {
+        use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
+        let token = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+            NSActivityOptions::IdleSystemSleepDisabled,
+            &NSString::from_str("Rill is downloading files."),
+        );
+        Ok(Self(token))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Request {
+    fn drop(&mut self) {
+        // SAFETY: this is our outstanding NSProcessInfo activity token, and
+        // only this destructor ends it.
+        unsafe { objc2_foundation::NSProcessInfo::processInfo().endActivity(&self.0) };
     }
 }
 

@@ -1491,6 +1491,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
     #[test]
     fn only_a_successful_torrent_add_can_change_upload_consent() -> Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
@@ -1795,6 +1796,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_failed_save_defers_partial_cleanup_until_a_successful_retry() -> Result<()> {
         use std::os::windows::fs::OpenOptionsExt;

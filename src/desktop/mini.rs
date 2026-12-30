@@ -4,9 +4,11 @@ use serde_json::json;
 use tao::{
     dpi::{LogicalPosition, LogicalSize, LogicalUnit, PhysicalPosition, PhysicalSize},
     monitor::MonitorHandle,
-    platform::windows::{MonitorHandleExtWindows, WindowExtWindows},
     window::{Window, WindowSizeConstraints},
 };
+#[cfg(windows)]
+use tao::platform::windows::{MonitorHandleExtWindows, WindowExtWindows};
+#[cfg(windows)]
 use windows_sys::Win32::{
     Graphics::Gdi::{GetMonitorInfoW, MONITORINFO},
     UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT},
@@ -46,12 +48,14 @@ struct WorkArea {
 
 impl WorkArea {
     fn of(monitor: &MonitorHandle) -> Self {
+        #[cfg(windows)]
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         // SAFETY: Tao supplies the HMONITOR. info is writable for this call
         // and declares its exact size. A just-unplugged display can fail.
+        #[cfg(windows)]
         let (origin, size) = if unsafe { GetMonitorInfoW(monitor.hmonitor() as _, &mut info) } != 0
         {
             let rect = info.rcWork;
@@ -64,6 +68,43 @@ impl WorkArea {
             )
         } else {
             (monitor.position(), monitor.size())
+        };
+        #[cfg(target_os = "linux")]
+        let (origin, size) = {
+            use gtk::gdk::prelude::MonitorExt;
+            use tao::platform::unix::MonitorHandleExtUnix;
+            let rect = monitor.gdk_monitor().workarea();
+            let scale = monitor.scale_factor();
+            (
+                LogicalPosition::new(rect.x(), rect.y()).to_physical(scale),
+                LogicalSize::new(rect.width(), rect.height()).to_physical(scale),
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let (origin, size) = {
+            use objc2::rc::Retained;
+            use objc2_app_kit::NSScreen;
+            use tao::platform::macos::MonitorHandleExtMacOS;
+            let screen = monitor.ns_screen().and_then(|raw| {
+                // SAFETY: Tao's ns_screen returns a retained NSScreen via
+                // Retained::into_raw on this same main thread.
+                unsafe { Retained::<NSScreen>::from_raw(raw.cast()) }
+            });
+            if let Some(screen) = screen {
+                let frame = screen.frame();
+                let work = screen.visibleFrame();
+                let scale = monitor.scale_factor();
+                // Cocoa uses a bottom-left origin. Convert the visible frame
+                // offsets back to Tao's top-left display coordinates.
+                let mut origin = monitor.position();
+                origin.x += ((work.origin.x - frame.origin.x) * scale).round() as i32;
+                let top = frame.origin.y + frame.size.height - work.origin.y - work.size.height;
+                origin.y += (top * scale).round() as i32;
+                let size = LogicalSize::new(work.size.width, work.size.height).to_physical(scale);
+                (origin, size)
+            } else {
+                (monitor.position(), monitor.size())
+            }
         };
         Self {
             origin,
@@ -178,6 +219,7 @@ impl Mini {
             window.set_resizable(full.resizable);
             window.set_maximizable(full.maximizable);
             place(window, full.position.as_ref(), full.size, false);
+            #[cfg(windows)]
             if full.maximized && !window.is_visible() {
                 // On close to tray, Tao updates the hidden HWND's style
                 // without a ShowWindow call. Read the new normal placement

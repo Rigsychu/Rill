@@ -325,13 +325,18 @@ async fn main() {
         // Registration already checked the exact extension origin above.
         let store = wire::check_origin(&origin, registration::STORE_ID).is_ok();
         let reply = handle(message, store).await?;
-        // Browser contact is a setup hint only. Direct diagnostic invocations
-        // have no Chrome parent-window argument and mustn't mark it connected.
+        // Chromium provides the parent handle on Windows only. On Unix,
+        // require the installed manifest to point to this bridge before
+        // updating the setup hint. Neither check authorizes a request.
+        #[cfg(windows)]
+        let contact = std::env::args().skip(2).any(|arg| {
+            arg.strip_prefix("--parent-window=")
+                .is_some_and(|hwnd| hwnd.parse::<usize>().is_ok())
+        });
+        #[cfg(unix)]
+        let contact = std::env::args_os().len() == 2 && registration::enabled();
         if reply["ok"] == true
-            && std::env::args().skip(2).any(|arg| {
-                arg.strip_prefix("--parent-window=")
-                    .is_some_and(|hwnd| hwnd.parse::<usize>().is_ok())
-            })
+            && contact
             && let Ok(root) = app_dir()
             && std::fs::create_dir_all(&root).is_ok()
         {

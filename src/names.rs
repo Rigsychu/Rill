@@ -1,11 +1,24 @@
-//! Pick a single Windows-safe filename. Never treat a server's suggestion as a path.
+//! Pick a single portable filename. Never treat a server's suggestion as a path.
 
 use percent_encoding::percent_decode_str;
 use url::Url;
 
-// Leave room in a 255 UTF-16 unit component for temporary download suffixes.
+#[cfg(windows)]
 const MAX_UNITS: usize = 180;
+#[cfg(unix)]
+const MAX_UNITS: usize = 255;
 const FALLBACK: &str = "download";
+
+pub(crate) fn units(value: &str) -> usize {
+    #[cfg(windows)]
+    {
+        value.encode_utf16().count()
+    }
+    #[cfg(unix)]
+    {
+        value.len()
+    }
+}
 
 /// RFC 6266. Prefer a decodable extended filename over the legacy parameter,
 /// regardless of order. Quoted semicolons belong to their parameter value.
@@ -246,15 +259,27 @@ fn clean_char(c: char) -> Option<char> {
 
 /// Bundle members retain their exact names, including a single leading
 /// dot. Only the published root needs room for a collision suffix.
+#[cfg(windows)]
 pub(crate) fn valid_torrent_member(name: &str) -> bool {
     let plain = name.strip_prefix('.').unwrap_or(name);
     !plain.is_empty()
         && plain.trim_matches(trim_edge) == plain
         && !reserved(plain)
-        && name.encode_utf16().count() <= 255
+        && units(name) <= 255
         && plain
             .chars()
             .all(|c| !matches!(c, '/' | '\\' | '\u{fffd}') && clean_char(c) == Some(c))
+}
+
+#[cfg(unix)]
+pub(crate) fn valid_torrent_member(name: &str) -> bool {
+    // Never reinterpret peer-provided names as paths or silently rename
+    // members. Native Unix filenames can include colons and leading dots.
+    !matches!(name, "" | "." | "..")
+        && units(name) <= 255
+        && name
+            .chars()
+            .all(|c| !matches!(c, '/' | '\\' | '\u{fffd}') && clean_char(c).is_some())
 }
 
 fn trim_edge(c: char) -> bool {
@@ -303,11 +328,12 @@ fn compose(name: &str, marker: &str) -> String {
     }
     let (stem, mut extension) = name.split_at(split);
     let budget = MAX_UNITS - marker.len();
-    if extension.encode_utf16().count() > budget - 3 {
+    let min_stem = if cfg!(unix) { 4 } else { 3 };
+    if units(extension) > budget - min_stem {
         // Truncating an absurdly long extension could turn it into another file type.
         extension = ".download";
     }
-    let available = budget - extension.encode_utf16().count();
+    let available = budget - units(extension);
     let mut stem = prefix(stem, available);
     let mut result = format!("{stem}{marker}{extension}");
     if reserved(&result) {
@@ -320,10 +346,15 @@ fn compose(name: &str, marker: &str) -> String {
 fn prefix(value: &str, units: usize) -> &str {
     let mut remaining = units;
     for (offset, c) in value.char_indices() {
-        if c.len_utf16() > remaining {
+        let size = if cfg!(unix) {
+            c.len_utf8()
+        } else {
+            c.len_utf16()
+        };
+        if size > remaining {
             return value[..offset].trim_end_matches(trim_edge);
         }
-        remaining -= c.len_utf16();
+        remaining -= size;
     }
     value
 }
@@ -572,6 +603,7 @@ mod tests {
         assert_eq!(sanitize(r#"a<>:"|?*b"#), "a_______b");
     }
 
+    #[cfg(windows)]
     #[test]
     fn torrent_members_allow_dotfiles_and_full_length_components() {
         let max = format!("{}x.bin", "📦".repeat(125));
@@ -601,6 +633,25 @@ mod tests {
         // Preserve the policy for ordinary download names and bundle roots.
         assert_eq!(sanitize(".gitignore"), "gitignore");
         assert_eq!(sanitize(&max).encode_utf16().count(), MAX_UNITS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_members_and_collision_suffixes_respect_utf8_byte_lengths() {
+        let name = format!("{}x.gz", "📦".repeat(63));
+        assert_eq!(name.len(), 256);
+        assert!(!valid_torrent_member(&name));
+        assert!(valid_torrent_member(&"雪".repeat(85)));
+        assert!(valid_torrent_member(".notes:2026"));
+        assert!(valid_torrent_member("CON"));
+        for text in ["", ".", "..", "dir/name", "dir\\name", "x\u{202e}y"] {
+            assert!(!valid_torrent_member(text));
+        }
+        for index in [0, 1, 9999] {
+            let leaf = numbered(&name, index);
+            assert!(leaf.len() <= 255 && leaf.ends_with(".gz"));
+            assert_eq!(sanitize(&leaf), leaf);
+        }
     }
 
     #[test]

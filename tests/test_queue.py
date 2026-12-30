@@ -18,7 +18,9 @@ else:
     from fixture import fixture, payload
 
 
-DRIVER = Path(__file__).resolve().parents[1] / "target/debug/examples/driver.exe"
+DRIVER = Path(__file__).resolve().parents[1] / "target/debug/examples" / (
+    "driver.exe" if os.name == "nt" else "driver"
+)
 MULTIPART = 2 * 1024 * 1024 + 13
 PROBE = "bytes=0-0"
 
@@ -29,7 +31,7 @@ class QueueTests(unittest.TestCase):
         # Windows locks a running executable. Leave Cargo free to replace the build.
         temp = tempfile.TemporaryDirectory(prefix="rill-driver-")
         cls.addClassCleanup(temp.cleanup)
-        cls.driver = shutil.copyfile(DRIVER, Path(temp.name) / "driver.exe")
+        cls.driver = shutil.copy(DRIVER, Path(temp.name) / DRIVER.name)
 
     def setUp(self):
         stack = ExitStack()
@@ -47,7 +49,7 @@ class QueueTests(unittest.TestCase):
         self.proc = subprocess.Popen(
             [self.driver, self.state], cwd=self.state.parent, encoding="utf-8",
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            env={**os.environ, "NO_PROXY": "*", **overrides},
+            env={**os.environ, "NO_PROXY": "*", "RILL_DATA_DIR": str(self.state), **overrides},
         )
         # Bound blocking JSON-line reads, including shutdown if a worker hangs.
         self.watchdog = threading.Timer(25, self.proc.kill)

@@ -3,6 +3,14 @@
 use anyhow::{Context, Result, ensure};
 use percent_encoding::percent_decode_str;
 
+/// macOS dispatches declared URL schemes to app bundles even before the
+/// user opts in. Enforce that choice on both CLI and OpenURLs events.
+pub fn parse_registered(input: &str) -> Result<String> {
+    #[cfg(target_os = "macos")]
+    ensure!(enabled(), "Enable Rill links in Settings first");
+    parse(input)
+}
+
 /// Accept one encoded component. Splitting a parsed URL into query pairs would
 /// silently discard empty fields and accept malformed UTF-8 or repaired paths.
 pub fn parse(input: &str) -> Result<String> {
@@ -240,15 +248,14 @@ mod registry {
     }
 }
 
-#[cfg(not(windows))]
-pub fn enabled() -> bool {
-    false
-}
-
-#[cfg(not(windows))]
-pub fn set_enabled(_: bool) -> Result<()> {
-    anyhow::bail!("Rill protocol registration requires Windows")
-}
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{enabled, set_enabled};
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{enabled, set_enabled};
 
 #[cfg(test)]
 mod tests {

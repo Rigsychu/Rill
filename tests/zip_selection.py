@@ -77,7 +77,7 @@ class ZipSelection(unittest.TestCase):
         self.folder = self.root / "files"
         self.folder.mkdir()
         self.state = self.root / "state"
-        self.driver = shutil.copyfile(DRIVER, self.root / "driver.exe")
+        self.driver = shutil.copy(DRIVER, self.root / Path(DRIVER).name)
         self.requests = []
         self.tag = '"archive-v1"'
         self.modified = None
@@ -94,11 +94,12 @@ class ZipSelection(unittest.TestCase):
     @contextmanager
     def running(self, **settings):
         env = {**os.environ, "RILL_DATA_DIR": str(self.state), "NO_PROXY": "*",
-               "TEMP": str(self.root), "TMP": str(self.root),
+               "TEMP": str(self.root), "TMP": str(self.root), "TMPDIR": str(self.root),
+               "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.root), "XDG_DATA_HOME": str(self.root),
                "APPDATA": str(self.root), "LOCALAPPDATA": str(self.root)}
         with subprocess.Popen([self.driver, self.state], cwd=self.root, env=env, encoding="utf-8",
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              creationflags=subprocess.CREATE_NO_WINDOW) as child:
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
             self.proc = child
             timer = threading.Timer(35, child.kill)
             timer.start()
@@ -163,7 +164,8 @@ class ZipSelection(unittest.TestCase):
         self.assertEqual((job["done"], job["total"]), (len(expected), len(expected)))
         path = self.folder / job["name"]
         self.assertEqual(path.read_bytes(), expected)
-        self.assertIn("ZoneId=3", Path(f"{path}:Zone.Identifier").read_text())
+        if os.name == "nt":
+            self.assertIn("ZoneId=3", Path(f"{path}:Zone.Identifier").read_text())
         return path
 
     def test_only_selected_ranges_and_safe_flat_publication(self):

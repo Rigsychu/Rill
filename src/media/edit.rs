@@ -508,7 +508,7 @@ mod tests {
             "Expected local fixture"
         );
         let tools = Tools::required()?;
-        super::super::integrity::verify(&tools.root).await?;
+        tools.verify().await?;
         let temp = tempfile::tempdir()?;
         // HLS has no automatic-caption flag. Supply an entirely local
         // extractor result in this test to exercise both options for one code.

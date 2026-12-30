@@ -1,5 +1,13 @@
 # Rill releases
 
+## [0.7.0](docs/GUIDE.md#installation)
+
+- Rill now runs on Linux and macOS, including Intel and Apple Silicon Macs. These editions use system media tools and keep their own queue and settings in your profile.
+- Large downloads share connections more fairly when a host stalls. A pinned queue item keeps its place through a temporary connection loss.
+- Torrent speed and time left follow received bytes, including when pieces take several seconds to finish. Stalled peers back off so other downloads get a turn.
+- Browser handoffs allow more time for Rill to start. Retrying a delayed confirmation keeps the same request ID.
+- This release also fixes clip end times, keyboard focus, queue selection and updates on slow connections.
+
 ## [0.6.3](docs/GUIDE.md#torrents-and-magnet-links)
 
 - Fixed a false “A torrent filename is unsafe on Windows” error for Internet Archive torrents and magnets. Rill recognizes their padding entries and leaves them out of the file list, saved folder and progress total.

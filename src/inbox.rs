@@ -172,7 +172,7 @@ impl Overview {
 
 fn inbox(root: &Path) -> Result<PathBuf> {
     let dir = root.join("browser");
-    fs::create_dir_all(&dir)?;
+    crate::instance::create_mailbox(&dir)?;
     ensure!(
         fs::symlink_metadata(&dir)?.is_dir(),
         "Invalid browser inbox"
@@ -266,7 +266,10 @@ async fn exchange(
     crate::storage::write_atomic(&file, &bytes)?;
     // A concurrent owner may have claimed the file despite this launch
     // failing. Fall back early only when we actually retract the request.
-    if needs_app && let Err(e) = wake(root, background) && fs::remove_file(&file).is_ok() {
+    if needs_app
+        && let Err(e) = wake(root, background)
+        && fs::remove_file(&file).is_ok()
+    {
         return Err(e);
     }
     wait_for_reply(&file, &ack, started, limits).await
@@ -323,6 +326,7 @@ pub fn show_queue() -> Result<()> {
     launch(false)
 }
 
+#[cfg(windows)]
 fn launch(background: bool) -> Result<()> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command as Exec, Stdio};
@@ -348,6 +352,36 @@ fn launch(background: bool) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+fn launch(background: bool) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command as Exec, Stdio};
+
+    // Both the Linux installation and Contents/MacOS contain the two
+    // executables. Never look up a desktop binary on the browser's PATH.
+    let exe = std::env::current_exe()?.with_file_name("Rill");
+    ensure!(exe.is_file(), "Rill must be beside rill-bridge");
+    let mut command = Exec::new(exe);
+    command
+        .args(background.then_some("--background"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe. Only the child moves to a new
+    // session so closing the native host cannot terminate the queue owner.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.spawn().context("Could not open Rill")?;
+    Ok(())
+}
+
 fn pending(dir: &Path) -> Result<Vec<(Uuid, PathBuf)>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -559,6 +593,19 @@ mod tests {
             paused: true,
             ..Default::default()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_directory_is_private_and_cannot_be_a_redirect() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let temp = tempfile::tempdir()?;
+        let browser = inbox(temp.path())?;
+        assert_eq!(fs::metadata(&browser)?.mode() & 0o077, 0);
+        fs::remove_dir(&browser)?;
+        symlink(temp.path(), &browser)?;
+        assert!(inbox(temp.path()).is_err());
+        Ok(())
     }
 
     #[tokio::test]
@@ -855,6 +902,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
     #[tokio::test(start_paused = true)]
     async fn a_busy_pending_file_does_not_force_a_premature_browser_fallback() -> Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
@@ -863,9 +911,14 @@ mod tests {
         let file = temp.path().join("request.json");
         let ack = file.with_extension("ack");
         fs::write(&file, b"pending")?;
-        let reader = fs::OpenOptions::new().read(true).share_mode(3).open(&file)?;
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&file)?;
         let started = tokio::time::Instant::now();
-        let limits = timeouts(&Request::Add { url: "https://example.test/file".into() });
+        let limits = timeouts(&Request::Add {
+            url: "https://example.test/file".into(),
+        });
         let claim = limits.claim;
         let (result, written) = tokio::join!(wait_for_reply(&file, &ack, started, limits), async {
             tokio::time::sleep(claim + Duration::from_millis(100)).await;

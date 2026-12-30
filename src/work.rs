@@ -1,20 +1,26 @@
 //! A transfer owns one private staging directory on the destination volume.
 //! Final publication uses a non-replacing rename, including on Windows.
+#[cfg(unix)]
+use crate::unix_fs::{self, move_new};
 use crate::{destination, model::Job, names, shell, storage};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+#[cfg(windows)]
+use std::os::windows::{
+    ffi::OsStrExt,
+    fs::{MetadataExt, OpenOptionsExt},
+    io::AsRawHandle,
+};
 use std::{
     fs,
     io::{self, Read, Write},
-    os::windows::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    },
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -24,12 +30,35 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 const TORRENT_DATA: &str = "torrent-data";
 
+// Keep the existing Windows receipt and range-plan format. Unix device
+// identifiers can be wider, so don't truncate them to a volume serial.
+#[cfg(windows)]
+pub(crate) type FileId = [u32; 3];
+#[cfg(unix)]
+pub(crate) type FileId = [u64; 3];
+
+#[derive(Clone, Copy)]
+struct FileInfo {
+    id: FileId,
+    size: u64,
+    modified: u64,
+    directory: bool,
+    links: u64,
+}
+
 pub(crate) fn staging_path(folder: &Path, id: Uuid) -> PathBuf {
     folder.join(format!(".rill-{}", id.simple()))
 }
 
 fn plain(meta: &fs::Metadata) -> bool {
-    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    #[cfg(windows)]
+    {
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+    #[cfg(unix)]
+    {
+        !meta.is_symlink()
+    }
 }
 
 pub fn regular(path: &Path) -> Result<bool> {
@@ -41,7 +70,7 @@ pub fn regular(path: &Path) -> Result<bool> {
             );
             let info = info(path)?;
             ensure!(
-                info.nNumberOfLinks == 1,
+                !info.directory && info.links == 1,
                 "A staging file has multiple names"
             );
             Ok(true)
@@ -51,28 +80,66 @@ pub fn regular(path: &Path) -> Result<bool> {
     }
 }
 
-fn info(path: &Path) -> Result<BY_HANDLE_FILE_INFORMATION> {
+fn info(path: &Path) -> Result<FileInfo> {
+    #[cfg(windows)]
     let file = storage::retry_lock(|| fs::File::open(path))?;
+    #[cfg(unix)]
+    let file = unix_fs::open_regular(path)?;
     handle_info(&file)
 }
 
-fn handle_info(file: &fs::File) -> Result<BY_HANDLE_FILE_INFORMATION> {
+#[cfg(windows)]
+fn handle_info(file: &fs::File) -> Result<FileInfo> {
     let mut data = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: file lives across the synchronous call and data is writable.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut data) } == 0 {
         return Err(io::Error::last_os_error().into());
     }
-    Ok(data)
+    ensure!(
+        data.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE) == 0,
+        "A download entry is a link, placeholder or device"
+    );
+    let timestamp = data.ftLastWriteTime;
+    Ok(FileInfo {
+        id: [
+            data.dwVolumeSerialNumber,
+            data.nFileIndexHigh,
+            data.nFileIndexLow,
+        ],
+        size: (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow),
+        modified: (u64::from(timestamp.dwHighDateTime) << 32) | u64::from(timestamp.dwLowDateTime),
+        directory: data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+        links: u64::from(data.nNumberOfLinks),
+    })
 }
 
-pub(crate) fn file_id(path: &Path) -> Result<[u32; 3]> {
-    Ok(identity(&info(path)?))
+#[cfg(unix)]
+fn handle_info(file: &fs::File) -> Result<FileInfo> {
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_dir() || meta.is_file(),
+        "Expected a regular file or folder"
+    );
+    Ok(FileInfo {
+        id: [meta.dev(), meta.ino() >> 32, meta.ino() & 0xffff_ffff],
+        size: meta.len(),
+        modified: (meta.mtime() as u64)
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(meta.mtime_nsec() as u64),
+        directory: meta.is_dir(),
+        links: meta.nlink(),
+    })
+}
+
+pub(crate) fn file_id(path: &Path) -> Result<FileId> {
+    Ok(info(path)?.id)
 }
 
 /// Hold a read handle from the first byte of a checksum until the final
-/// non-replacing rename. Delete sharing permits that rename, but no writer
-/// can change the file's contents while it is being checked and published.
+/// non-replacing rename. Windows sharing excludes writers. Unix uses a
+/// shared advisory lock plus a check that the staged name still matches.
 pub(crate) fn for_verification(path: &Path) -> Result<fs::File> {
+    #[cfg(windows)]
     let file = storage::retry_lock(|| {
         fs::File::options()
             .read(true)
@@ -80,20 +147,21 @@ pub(crate) fn for_verification(path: &Path) -> Result<fs::File> {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
     })?;
+    #[cfg(unix)]
+    let file = {
+        let file = unix_fs::open_regular(path)?;
+        file.try_lock_shared().context("The download is in use")?;
+        file
+    };
     let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && plain(&meta) && handle_info(&file)?.nNumberOfLinks == 1,
+        meta.is_file() && plain(&meta) && handle_info(&file)?.links == 1,
         "Expected a regular download to verify"
     );
     Ok(file)
 }
 
-fn identity(i: &BY_HANDLE_FILE_INFORMATION) -> [u32; 3] {
-    [i.dwVolumeSerialNumber, i.nFileIndexHigh, i.nFileIndexLow]
-}
-
-/// Pin the staging directory before consulting the owner marker. This keeps
-/// the directory in place for the caller's walk or publication.
+/// Pin the staging directory before consulting its owner marker.
 fn check_owner(dir: &Path, id: Uuid) -> Result<Option<fs::File>> {
     match fs::symlink_metadata(dir) {
         Ok(m) => ensure!(m.is_dir() && plain(&m), "Unsafe staging location"),
@@ -101,10 +169,17 @@ fn check_owner(dir: &Path, id: Uuid) -> Result<Option<fs::File>> {
         Err(e) => return Err(e.into()),
     }
     let (guard, info) = inspect_member(dir)?;
-    ensure!(
-        info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
-        "Unsafe staging location"
-    );
+    ensure!(info.directory, "Unsafe staging location");
+    #[cfg(unix)]
+    {
+        let meta = guard.metadata()?;
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        ensure!(
+            meta.uid() == uid && meta.mode() & 0o022 == 0,
+            "Unsafe staging folder permissions"
+        );
+    }
     let owner = dir.join("owner");
     let meta = fs::symlink_metadata(&owner).context("This partial download has no owner marker")?;
     ensure!(
@@ -113,13 +188,18 @@ fn check_owner(dir: &Path, id: Uuid) -> Result<Option<fs::File>> {
     );
     // The actor can retry on a later tick. Do not sleep here if a scanner
     // temporarily holds the marker, and always bound reads of the marker.
+    #[cfg(windows)]
     let mut marker = fs::File::open(owner)?;
+    #[cfg(unix)]
+    let mut marker = unix_fs::open_regular(&owner)?;
     let mut bytes = [0; 16];
     marker.read_exact(&mut bytes)?;
     ensure!(
-        handle_info(&marker)?.nNumberOfLinks == 1 && &bytes == id.as_bytes(),
+        handle_info(&marker)?.links == 1 && &bytes == id.as_bytes(),
         "This partial download belongs to a different job"
     );
+    #[cfg(unix)]
+    unix_fs::check_path(dir, &guard)?;
     Ok(Some(guard))
 }
 
@@ -131,7 +211,11 @@ pub fn prepare(job: &Job) -> Result<PathBuf> {
     destination::validate(&job.folder)?;
     fs::create_dir_all(&job.folder).context("Could not create the download folder")?;
     let dir = job.temp();
-    match fs::create_dir(&dir) {
+    #[cfg(unix)]
+    let created = fs::DirBuilder::new().mode(0o700).create(&dir);
+    #[cfg(windows)]
+    let created = fs::create_dir(&dir);
+    match created {
         Ok(()) => {
             let mut marker = fs::File::create_new(dir.join("owner"))?;
             marker.write_all(job.id.as_bytes())?;
@@ -155,23 +239,28 @@ pub fn prepare(job: &Job) -> Result<PathBuf> {
 
 struct Member {
     path: PathBuf,
-    info: BY_HANDLE_FILE_INFORMATION,
-    // Keep every inspected directory pinned against rename while inspecting
-    // or cleaning descendants. No file handles are retained for leaf files.
+    info: FileInfo,
+    // Hold each directory while inspecting its descendants.
     directory: Option<fs::File>,
 }
 
-fn inspect_member(path: &Path) -> Result<(fs::File, BY_HANDLE_FILE_INFORMATION)> {
+fn inspect_member(path: &Path) -> Result<(fs::File, FileInfo)> {
+    #[cfg(windows)]
     let file = fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
+    #[cfg(unix)]
+    let file = if fs::symlink_metadata(path)?.is_dir() {
+        unix_fs::pin_directory(path)?
+    } else {
+        unix_fs::open_regular(path)?
+    };
     let info = handle_info(&file)?;
     ensure!(
-        info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE) == 0
-            && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 || info.nNumberOfLinks == 1),
-        "A torrent entry is a link, placeholder or device"
+        info.directory || info.links == 1,
+        "A torrent file has multiple names"
     );
     Ok((file, info))
 }
@@ -183,7 +272,7 @@ fn torrent_tree(root: &Path) -> Result<Vec<Member>> {
     let mut pending = vec![root.to_owned()];
     while let Some(path) = pending.pop() {
         let (file, info) = inspect_member(&path)?;
-        let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let directory = info.directory;
         ensure!(directory || path != root, "Expected a torrent data folder");
         if directory {
             let start = pending.len();
@@ -197,6 +286,8 @@ fn torrent_tree(root: &Path) -> Result<Vec<Member>> {
                 pending.push(child);
             }
             pending[start..].sort_unstable();
+            #[cfg(unix)]
+            unix_fs::check_path(&path, &file)?;
         }
         entries.push(Member {
             path,
@@ -209,18 +300,16 @@ fn torrent_tree(root: &Path) -> Result<Vec<Member>> {
 
 impl Member {
     fn size(&self) -> u64 {
-        (u64::from(self.info.nFileSizeHigh) << 32) | u64::from(self.info.nFileSizeLow)
+        self.info.size
     }
 
     fn unchanged_file(&self) -> Result<fs::File> {
         let (handle, now) = inspect_member(&self.path)?;
         ensure!(
-            now.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
-                && identity(&now) == identity(&self.info)
-                && now.nFileSizeHigh == self.info.nFileSizeHigh
-                && now.nFileSizeLow == self.info.nFileSizeLow
-                && now.ftLastWriteTime.dwHighDateTime == self.info.ftLastWriteTime.dwHighDateTime
-                && now.ftLastWriteTime.dwLowDateTime == self.info.ftLastWriteTime.dwLowDateTime,
+            !now.directory
+                && now.id == self.info.id
+                && now.size == self.info.size
+                && now.modified == self.info.modified,
             "A torrent file changed during this operation"
         );
         Ok(handle)
@@ -276,12 +365,18 @@ impl Cleanup {
                 plain(&meta) && meta.is_file(),
                 "Unexpected item inside transfer data"
             );
+            #[cfg(unix)]
+            ensure!(meta.nlink() == 1, "A staging file has multiple names");
             flat.push(entry.path());
         }
         // Delete only inspected paths. A newly added child blocks removal of
         // its containing directory and leaves the owner marker for a retry.
+        #[cfg(unix)]
+        unix_fs::check_path(&dir, &stage)?;
         for mut member in nested.into_iter().rev() {
             if let Some(handle) = member.directory.take() {
+                #[cfg(unix)]
+                unix_fs::check_path(&member.path, &handle)?;
                 drop(handle);
                 fs::remove_dir(member.path)?;
             } else {
@@ -292,6 +387,8 @@ impl Cleanup {
         for path in flat {
             fs::remove_file(path)?;
         }
+        #[cfg(unix)]
+        unix_fs::check_path(&dir, &stage)?;
         fs::remove_file(dir.join("owner"))?;
         drop(stage);
         if let Err(e) = fs::remove_dir(&dir) {
@@ -344,7 +441,7 @@ pub struct Published {
     pub size: u64,
     pub hash: Option<String>,
     pub warning: Option<String>,
-    identity: [u32; 3],
+    identity: FileId,
     #[serde(default)]
     staged: Option<String>,
     #[serde(default)]
@@ -353,10 +450,6 @@ pub struct Published {
     // does not track replacement of a nested file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tree: Option<[u8; 32]>,
-}
-
-fn modified(path: &Path) -> Option<u64> {
-    Some(fs::metadata(path).ok()?.last_write_time())
 }
 
 /// Compact metadata check for restart recovery. The torrent engine already
@@ -398,13 +491,12 @@ fn folder_stamp(
                 .as_encoded_bytes(),
         );
         digest.update([0, u8::from(entry.directory.is_some())]);
-        for word in identity(&info) {
+        for word in info.id {
             digest.update(word.to_le_bytes());
         }
         if entry.directory.is_none() {
             digest.update(entry.size().to_le_bytes());
-            digest.update(info.ftLastWriteTime.dwLowDateTime.to_le_bytes());
-            digest.update(info.ftLastWriteTime.dwHighDateTime.to_le_bytes());
+            digest.update(info.modified.to_le_bytes());
         }
     }
     Ok((digest.finalize().into(), warning))
@@ -419,7 +511,11 @@ fn publication(job: &Job) -> Option<Published> {
     if !regular(&path).ok()? || fs::metadata(&path).ok()?.len() > 16 * 1024 {
         return None;
     }
-    let data: String = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    #[cfg(windows)]
+    let source = fs::File::open(path).ok()?;
+    #[cfg(unix)]
+    let source = unix_fs::open_regular(&path).ok()?;
+    let data: String = serde_json::from_reader(source.take(16 * 1024)).ok()?;
     let (id, record): (uuid::Uuid, Published) = crate::privacy::decode(&data).ok()?;
     (id == job.id
         && record.name == names::sanitize(&record.name)
@@ -435,17 +531,17 @@ impl Published {
         if let Some(stamp) = self.tree {
             // Check the root before walking anything that might belong to another job.
             let (_guard, info) = inspect_member(path)?;
-            if identity(&info) != self.identity {
+            if info.id != self.identity {
                 return Ok(false);
             }
             let entries = torrent_tree(path)?;
             return Ok(folder_stamp(&entries, self.size, false)?.0 == stamp);
         }
-        Ok(self.modified.is_some()
-            && regular(path)?
-            && file_id(path)? == self.identity
-            && fs::metadata(path)?.len() == self.size
-            && modified(path) == self.modified)
+        if !regular(path)? {
+            return Ok(false);
+        }
+        let now = info(path)?;
+        Ok(now.id == self.identity && now.size == self.size && Some(now.modified) == self.modified)
     }
 }
 
@@ -492,7 +588,7 @@ pub(crate) fn publish_file(
     );
     let identity = match verified.as_ref() {
         Some(held) => {
-            let id = identity(&handle_info(held)?);
+            let id = handle_info(held)?.id;
             ensure!(
                 id == file_id(source)?,
                 "The verified download changed before it could be saved"
@@ -501,17 +597,23 @@ pub(crate) fn publish_file(
         }
         None => file_id(source)?,
     };
+    let warning = shell::mark_download(source).err().map(|e| e.to_string());
+    let held = info(source)?;
+    ensure!(
+        held.id == identity && held.links == 1,
+        "The staged download changed before publication"
+    );
     let record = Published {
         name: String::new(),
-        size: fs::metadata(source)?.len(),
+        size: held.size,
         hash,
-        warning: shell::mark_download(source).err().map(|e| e.to_string()),
+        warning,
         identity,
         staged: source
             .file_name()
             .and_then(|s| s.to_str())
             .map(String::from),
-        modified: modified(source),
+        modified: Some(held.modified),
         tree: None,
     };
     commit(job, source, name, record)
@@ -547,7 +649,7 @@ pub fn publish_folder(
         size: expected_size,
         hash: None,
         warning,
-        identity: identity(&entries[0].info),
+        identity: entries[0].info.id,
         staged: Some(TORRENT_DATA.into()),
         modified: None,
         tree: Some(stamp),
@@ -556,17 +658,42 @@ pub fn publish_folder(
     commit(job, source, name, record)
 }
 
+#[cfg(windows)]
+fn move_new(source: &Path, dest: &Path) -> io::Result<()> {
+    let from: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
+    let to: Vec<u16> = dest.as_os_str().encode_wide().chain([0]).collect();
+    storage::retry_lock(|| {
+        // SAFETY: both buffers are NUL-terminated and live for the call.
+        // Deliberately omit REPLACE_EXISTING, even if the existence check raced.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    })
+}
+
+// A dangling symlink occupies a name even when its target is absent.
+fn occupied(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn commit(job: &Job, source: &Path, name: &str, mut record: Published) -> Result<Published> {
     let root = job.folder.canonicalize()?;
     // Resolve only the destination root. Never follow a replacement link at
     // the source leaf while converting it to a verbatim Windows path.
     let source =
         staging_path(&root, job.id).join(source.file_name().context("Missing output name")?);
-    let from: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
+    #[cfg(unix)]
+    let stage = owned(job)?;
     for i in 0..10000 {
         record.name = names::numbered(name, i);
         let dest = root.join(&record.name);
-        if dest.try_exists()? {
+        if occupied(&dest)? {
             continue;
         }
         write_json(
@@ -575,24 +702,23 @@ fn commit(job: &Job, source: &Path, name: &str, mut record: Published) -> Result
         )?;
         let (guard, info) = inspect_member(&source)?;
         ensure!(
-            identity(&info) == record.identity
-                && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) == record.tree.is_some(),
+            info.id == record.identity
+                && info.directory == record.tree.is_some()
+                && (info.directory
+                    || (info.size == record.size && Some(info.modified) == record.modified)),
             "The finished download changed before it could be saved"
         );
+        #[cfg(unix)]
+        {
+            unix_fs::check_path(&staging_path(&root, job.id), &stage)?;
+            unix_fs::check_path(&source, &guard)?;
+        }
+        #[cfg(windows)]
         drop(guard);
-        let to: Vec<u16> = dest.as_os_str().encode_wide().chain([0]).collect();
-        let Err(e) = storage::retry_lock(|| {
-            // SAFETY: both buffers are NUL-terminated and live for the call.
-            // Deliberately omit REPLACE_EXISTING, even if try_exists raced.
-            if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
-        }) else {
+        let Err(e) = move_new(&source, &dest) else {
             return Ok(record);
         };
-        if e.kind() != io::ErrorKind::AlreadyExists && !dest.try_exists()? {
+        if e.kind() != io::ErrorKind::AlreadyExists && !occupied(&dest)? {
             return Err(e).context("Cannot save the finished download");
         }
     }
@@ -620,7 +746,16 @@ mod tests {
         let path = prepare(&job)?.join("download.part");
         fs::write(&path, b"complete")?;
         let hold = for_verification(&path)?;
+        #[cfg(windows)]
         assert!(fs::File::options().write(true).open(&path).is_err());
+        #[cfg(unix)]
+        assert!(
+            fs::File::options()
+                .write(true)
+                .open(&path)?
+                .try_lock()
+                .is_err()
+        );
         let published = publish_file(&job, &path, &job.name, None, Some(hold))?;
         assert_eq!(fs::read(dir.path().join(published.name))?, b"complete");
         Ok(())
@@ -651,6 +786,7 @@ mod tests {
         assert_eq!(fs::read(dir.path().join(published.name))?, b"new");
         Ok(())
     }
+    #[cfg(windows)]
     #[test]
     fn locked_rename_can_finish_without_another_download() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -709,6 +845,7 @@ mod tests {
         other.torrent = None;
         assert!(receipt(&other).is_none());
         let dest = dir.path().join(&published.name);
+        #[cfg(windows)]
         if published.warning.is_none() {
             for leaf in ["index.txt", "part/notes/readme.txt", "part/empty"] {
                 let mut stream = dest.join(leaf).into_os_string();
@@ -726,6 +863,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
     #[test]
     fn locked_folder_can_finish_locally_but_only_with_original_contents() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -805,18 +943,24 @@ mod tests {
         fs::create_dir(&outside)?;
         fs::write(outside.join("keep.txt"), b"private")?;
         let link = data.join("part/shortcut");
+        #[cfg(windows)]
         match std::os::windows::fs::symlink_dir(&outside, &link) {
             Ok(()) => {}
             // Some Windows accounts lack the privilege to create symlinks.
             Err(e) if e.raw_os_error() == Some(1314) => return Ok(()),
             Err(e) => return Err(e.into()),
         }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link)?;
         assert!(prepare(&job).is_err());
         assert!(publish_folder(&job, &data, "Album", 10).is_err());
         assert!(cleanup(&job).is_err());
         assert_eq!(fs::read(data.join("index.txt"))?, b"index");
         assert_eq!(fs::read(outside.join("keep.txt"))?, b"private");
+        #[cfg(windows)]
         fs::remove_dir(link)?;
+        #[cfg(unix)]
+        fs::remove_file(link)?;
         cleanup(&job)?;
         assert_eq!(fs::read(outside.join("keep.txt"))?, b"private");
         Ok(())

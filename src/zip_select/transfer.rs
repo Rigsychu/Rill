@@ -11,13 +11,15 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use flate2::{Decompress, FlushDecompress, Status as Inflate};
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, Write},
-    os::windows::fs::OpenOptionsExt,
     path::PathBuf,
 };
 use tokio_util::sync::CancellationToken;
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
 
 const BLOCK: usize = 128 * 1024;
@@ -36,6 +38,7 @@ impl Partial {
     fn open(job: &Job, entry: &Entry, cancel: &CancellationToken) -> Result<Self> {
         let path = job.temp().join("zip.part");
         let side = job.temp().join("zip.json");
+        #[cfg(windows)]
         let mut data = File::options()
             .read(true)
             .write(true)
@@ -44,6 +47,8 @@ impl Partial {
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&path)?;
+        #[cfg(unix)]
+        let mut data = crate::unix_fs::open_partial(&path)?;
         ensure!(work::regular(&path)?, "Unsafe ZIP staging file");
         // The sidecar contains only a byte count and digest. It cannot select
         // a path, job or version. Hash the prefix with the queue's own metadata.
@@ -52,8 +57,9 @@ impl Partial {
         hash.update(serde_json::to_vec(entry)?);
         let mut done = 0;
         if work::regular(&side)?
-            && let Ok((length, digest)) =
-                serde_json::from_reader::<_, (u64, String)>(File::open(&side)?.take(256))
+            && let Ok((length, digest)) = serde_json::from_reader::<_, (u64, String)>(
+                work::for_verification(&side)?.take(256),
+            )
             && length <= entry.compressed
             && length <= data.metadata()?.len()
         {

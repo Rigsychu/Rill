@@ -1,6 +1,10 @@
 //! Validate a complete v1 manifest before handing its paths to filesystem storage.
 
-use std::{collections::HashSet, path::PathBuf, str};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    str,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use url::Url;
@@ -107,6 +111,20 @@ impl<'a> Envelope<'a> {
     }
 }
 
+fn path_key(path: &Path) -> String {
+    let name = path.to_string_lossy();
+    // A Unix volume can be case-sensitive or normalization-insensitive.
+    // Compare the actual inode identities during staging as well.
+    #[cfg(unix)]
+    {
+        name.into_owned()
+    }
+    #[cfg(windows)]
+    {
+        name.to_uppercase()
+    }
+}
+
 pub(crate) fn parse(bytes: &[u8]) -> Result<Manifest> {
     ensure!(bytes.len() <= MAX_META, "Torrent metadata exceeds 8 MiB");
     let mut envelope = Envelope {
@@ -168,9 +186,13 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Manifest> {
         .into_owned();
     // The published root follows the same naming rules as any other job.
     // Only members inside a bundle can use the entire Windows component limit.
+    #[cfg(windows)]
+    let root_error = "Unsupported torrent output name. Use a Windows filename of up to 180 UTF-16 units without a leading dot.";
+    #[cfg(unix)]
+    let root_error = "Unsupported torrent output name. Use a portable filename of up to 255 UTF-8 bytes without a leading dot.";
     ensure!(
         !name.contains('\u{fffd}') && names::sanitize(&name) == name,
-        "Unsupported torrent output name. Use a Windows filename of up to 180 UTF-16 units without a leading dot."
+        root_error
     );
     let mut files = Vec::new();
     let mut paths = HashSet::new();
@@ -184,14 +206,14 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Manifest> {
         let mut path = PathBuf::new();
         let mut units = 0;
         for (index, component) in file.filename.iter_components().enumerate() {
-            units += component.encode_utf16().count() + usize::from(index > 0);
+            units += names::units(&component) + usize::from(index > 0);
             ensure!(
                 index < MAX_COMPONENTS && units <= 512,
                 "Torrent path is too long"
             );
             ensure!(
                 names::valid_torrent_member(&component),
-                "A torrent file or folder name is invalid or too long for Windows"
+                "A torrent file or folder name is invalid or too long"
             );
             path.push(component.as_ref());
         }
@@ -200,10 +222,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Manifest> {
         if attrs.padding {
             continue;
         }
-        ensure!(
-            paths.insert(path.to_string_lossy().to_uppercase()),
-            "Torrent filenames collide on Windows"
-        );
+        ensure!(paths.insert(path_key(&path)), "Torrent filenames collide");
         files.push(Entry {
             path,
             size: file.len,
@@ -218,7 +237,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Manifest> {
     for file in &files {
         for folder in file.path.ancestors().skip(1) {
             ensure!(
-                !paths.contains(&folder.to_string_lossy().to_uppercase()),
+                !paths.contains(&path_key(folder)),
                 "A torrent path is both a file and a folder"
             );
         }
@@ -440,9 +459,12 @@ mod tests {
             "..",
             "../x",
             ".x\\y",
+            #[cfg(windows)]
             ".x:y",
+            #[cfg(windows)]
             ".x.",
             ".x\u{202e}y",
+            #[cfg(windows)]
             "CON",
         ] {
             assert!(entry("4:attr1:p", invalid).is_err(), "{invalid}");
@@ -456,10 +478,13 @@ mod tests {
             "",
             ".",
             "..",
+            #[cfg(windows)]
             "CON",
+            #[cfg(windows)]
             "a:b",
             "C:\\abs",
             "../file",
+            #[cfg(windows)]
             "name.",
             "x\u{202e}png",
         ] {
@@ -469,14 +494,21 @@ mod tests {
         for entries in [
             "d4:attr1:l6:lengthi1e4:pathl1:aee",
             "d6:lengthi1e4:pathl1:ae12:symlink pathl1:bee",
-            "d6:lengthi1e4:pathl1:aeed6:lengthi1e4:pathl1:Aee",
-            "d6:lengthi1e4:pathl1:aeed6:lengthi1e4:pathl1:A1:bee",
-            "d6:lengthi1e4:pathl1:A1:beed6:lengthi1e4:pathl1:aee",
+            "d6:lengthi1e4:pathl1:aeed6:lengthi1e4:pathl1:aee",
+            "d6:lengthi1e4:pathl1:aeed6:lengthi1e4:pathl1:a1:bee",
+            "d6:lengthi1e4:pathl1:a1:beed6:lengthi1e4:pathl1:aee",
             "d4:attr1:p6:lengthi1e4:pathl4:.pad1:1ee",
             "d6:lengthi0e4:pathl1:aee",
             "d6:lengthi16385e4:pathl1:aee",
         ] {
             assert!(parse(&bundle(entries)).is_err(), "{entries}");
+        }
+        for entries in [
+            "d6:lengthi1e4:pathl1:aeed6:lengthi1e4:pathl1:Aee",
+            "d6:lengthi1e4:pathl1:aeed6:lengthi1e4:pathl1:A1:bee",
+            "d6:lengthi1e4:pathl1:A1:beed6:lengthi1e4:pathl1:aee",
+        ] {
+            assert_eq!(parse(&bundle(entries)).is_ok(), cfg!(unix), "{entries}");
         }
     }
 

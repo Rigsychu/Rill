@@ -1,5 +1,6 @@
 //! Manual, public GitHub updates. The renderer can confirm an offer, but it
 //! cannot choose a repository, a URL, an install directory or a launch command.
+#[cfg_attr(unix, path = "update/unix.rs")]
 mod install;
 pub use install::{Staged, finish};
 
@@ -15,10 +16,20 @@ pub const CHANGELOG: &str = include_str!("../CHANGELOG.md");
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const LATEST: &str = "https://api.github.com/repos/Rigsychu/Rill/releases/latest";
 const REPO: &str = "https://github.com/Rigsychu/Rill";
+#[cfg(windows)]
 const CORE: &str = "Rill-Core-Windows-x64.zip";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const CORE: &str = "Rill-Core-Linux-x64.zip";
+#[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
+const CORE: &str = "Rill-Core-Linux-other.zip";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const CORE: &str = "Rill-Core-macOS-arm64.zip";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const CORE: &str = "Rill-Core-macOS-x64.zip";
 const SUMS: &str = "SHA256SUMS.txt";
 const INVALID: &str = "GitHub returned an unexpected Rill release. Check again later.";
-const INCOMPLETE: &str = "The release is missing a verified Windows package. Check again later.";
+const INCOMPLETE: &str =
+    "This release has no verified package for this platform. Check again later.";
 const MISMATCH: &str =
     "The update did not match the published SHA-256 checksums. No files were installed.";
 
@@ -271,15 +282,19 @@ pub async fn prepare(token: &str, mut progress: impl FnMut(u64, u64)) -> Result<
         "The release has changed. Check for updates again before installing."
     );
     let exe = std::env::current_exe()?;
+    #[cfg(windows)]
     ensure!(
         exe.file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("Rill.exe")),
         "Start Rill.exe from its installed folder to update."
     );
+    #[cfg(windows)]
     let root = exe
         .parent()
         .context("Missing installation folder")?
         .to_owned();
+    #[cfg(unix)]
+    let root = install::root(&exe)?;
     let bytes = download(&client, &release, &mut progress).await?;
     let expected = release.package()?.0.hash()?.to_owned();
     let version = release.number()?.to_owned();

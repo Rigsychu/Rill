@@ -1,0 +1,95 @@
+name: Native desktop builds
+on:
+  workflow_dispatch:
+  push:
+    branches: ["build/native-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 70
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      RILL_TORRENT_NO_DHT: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install GTK, WebKit and test display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get -q update
+          sudo apt-get -qy install --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev libxdo-dev libssl-dev libdbus-1-dev librsvg2-bin \
+            libwayland-dev libxkbcommon-dev pkg-config xvfb xauth dbus-x11 desktop-file-utils \
+            ffmpeg gstreamer1.0-plugins-good gstreamer1.0-libav
+      - name: Set up the native toolchain
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          rustup toolchain install 1.98.1 --profile minimal --component clippy
+          echo "RUSTUP_TOOLCHAIN=1.98.1" >> "$GITHUB_ENV"
+          npm ci --ignore-scripts
+          python3 --version
+      - name: Restore native dependencies
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target/debug
+            target/release
+          key: native-${{ matrix.os }}-1.98.1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-v1
+          restore-keys: native-${{ matrix.os }}-1.98.1-
+      - name: Build Rill, native host and transfer driver
+        shell: bash
+        run: |
+          cargo build --locked --bins --example driver --message-format=short 2>&1 | tee build.log
+      - name: Check the application and browser extension
+        run: |
+          cargo test --locked --all-targets
+          node --test tests/*.cjs
+      - name: Verify the native WebView and queue
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            dbus-run-session -- xvfb-run -a python3 tests/native_desktop.py
+          else
+            python3 tests/native_desktop.py
+          fi
+      - name: Report Rust diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          if test -s build.log; then
+            tail -60 build.log | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+            grep -E 'error|warning' build.log | head -30 | sed 's/^/::error::/' || true
+          fi
+      - name: Save native dependencies
+        if: always() && steps.cache.outputs.cache-hit != 'true' && hashFiles('build.log') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target/debug
+            target/release
+          key: ${{ steps.cache.outputs.cache-primary-key }}

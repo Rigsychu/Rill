@@ -1,27 +1,36 @@
 //! One lazy rqbit session per running torrent. There is no web API, persistent
 //! peer database, port forwarding, LAN multicast or post-completion seeding.
+#[cfg(windows)]
+use super::selection::OVERLAP;
+#[cfg(unix)]
+use super::unix::{Prepared, prepare_files};
 use super::{
     Info, cached_source,
     metadata::{self, Manifest},
-    selection::{OVERLAP, Selection},
+    selection::Selection,
     write_source,
 };
+#[cfg(unix)]
+use crate::unix_fs::move_new;
 use crate::{
     model::{Job, Live, Settings, Status},
-    storage,
     work::{self, Published},
 };
 use anyhow::{Context, Result, bail, ensure};
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse,
-    ManagedTorrentState, Session, SessionOptions, TorrentStats, TorrentStatsState, limits::LimitsConfig,
+    ManagedTorrentState, Session, SessionOptions, TorrentStats, TorrentStatsState,
+    limits::LimitsConfig,
 };
+#[cfg(windows)]
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+};
+use std::{
     fmt, fs, io,
     net::SocketAddr,
     num::NonZeroU32,
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -31,6 +40,7 @@ use tokio::{
     time::{self, MissedTickBehavior},
 };
 use tokio_util::sync::CancellationToken;
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -395,6 +405,12 @@ fn pin_directory(path: &Path) -> Result<fs::File> {
     pin_existing(path)
 }
 
+#[cfg(unix)]
+fn pin_existing(path: &Path) -> Result<fs::File> {
+    Ok(crate::unix_fs::pin_directory(path)?)
+}
+
+#[cfg(windows)]
 fn pin_existing(path: &Path) -> Result<fs::File> {
     let pin = fs::File::options()
         .read(true)
@@ -411,6 +427,7 @@ fn pin_existing(path: &Path) -> Result<fs::File> {
 
 /// Prevent replacing a validated leaf with a link between preflight and
 /// rqbit's open. Never truncate an interrupted file or follow a reparse point.
+#[cfg(windows)]
 fn pin_file(path: &Path, expected: u64, pins: &mut Vec<fs::File>) -> Result<u64> {
     let mut options = fs::File::options();
     options
@@ -434,7 +451,13 @@ fn pin_file(path: &Path, expected: u64, pins: &mut Vec<fs::File>) -> Result<u64>
     Ok(expected - existing)
 }
 
-fn prepare_files(root: &Path, meta: &Manifest, overlap: u64) -> Result<Vec<fs::File>> {
+#[cfg(windows)]
+struct Prepared {
+    _pins: Vec<fs::File>,
+}
+
+#[cfg(windows)]
+fn prepare_files(root: &Path, meta: &Manifest, overlap: u64) -> Result<Prepared> {
     let stage = root.parent().context("Missing torrent staging folder")?;
     let mut pins = vec![pin_existing(stage)?, pin_directory(root)?];
     // Different members can spell a shared directory differently (e.g.
@@ -477,7 +500,7 @@ fn prepare_files(root: &Path, meta: &Manifest, overlap: u64) -> Result<Vec<fs::F
         crate::destination::free_space(root).is_none_or(|free| free >= needed),
         "Not enough space for the remaining torrent files"
     );
-    Ok(pins)
+    Ok(Prepared { _pins: pins })
 }
 
 enum Exit {
@@ -509,18 +532,20 @@ fn peer_progress(stats: &TorrentStats) -> (u64, Option<u64>) {
 async fn pump(
     session: &Arc<Session>,
     source: &Source,
-    payload: &Path,
+    _prepared: &Prepared,
     live: &Live,
     policies: &mut watch::Receiver<Policy>,
     initial: Policy,
     cancel: &CancellationToken,
 ) -> Result<Exit> {
+    let job = live.get();
+    let payload = job.temp().join(super::DATA);
     // The selected-file storage adapter keeps shared fragments in the
     // staging root, alongside (never within) the publishable folder.
     let output = if source.selection.is_some() {
         payload.parent().context("Missing torrent staging folder")?
     } else {
-        payload
+        &payload
     };
     let options = AddTorrentOptions {
         overwrite: true, // Only inside our per-job, pre-checked staging directory.
@@ -528,7 +553,10 @@ async fn pump(
             .selection
             .as_ref()
             .map(|selection| selection.ids.clone()),
+        #[cfg(windows)]
         storage_factory: source.selection.as_ref().map(Selection::storage),
+        #[cfg(unix)]
+        storage_factory: Some(_prepared.storage(source.selection.clone())),
         output_folder: Some(
             output
                 .to_str()
@@ -544,7 +572,7 @@ async fn pump(
         .map_err(|error| transfer_error(&error))?
         .into_handle()
         .context("Missing torrent handle")?;
-    let base = live.get().torrent.map_or(0, |t| t.uploaded);
+    let base = job.torrent.map_or(0, |t| t.uploaded);
     let stall_timeout = network_timeout("RILL_TEST_TORRENT_STALL_MS", Duration::from_secs(300));
     let mut last_data = None;
     let mut tick = time::interval(Duration::from_millis(250));
@@ -629,6 +657,11 @@ async fn pump(
     }
 }
 
+#[cfg(windows)]
+fn move_new(source: &Path, dest: &Path) -> io::Result<()> {
+    crate::storage::retry_lock(|| fs::rename(source, dest))
+}
+
 fn publish(job: Job, meta: Manifest, payload: PathBuf) -> Result<Published> {
     let size = meta.files.iter().map(|file| file.size).sum();
     for member in &meta.files {
@@ -646,7 +679,7 @@ fn publish(job: Job, meta: Manifest, payload: PathBuf) -> Result<Published> {
             !work::regular(&dest)?,
             "A staged torrent is already waiting to be saved"
         );
-        storage::retry_lock(|| fs::rename(payload.join(&meta.files[0].path), &dest))?;
+        move_new(&payload.join(&meta.files[0].path), &dest)?;
         work::publish(&job, &dest, &meta.name, None)
     }
 }
@@ -694,7 +727,7 @@ pub(crate) async fn download(
                 !work::regular(&partial)?,
                 "Conflicting torrent partial files"
             );
-            storage::retry_lock(|| fs::rename(&pending, &partial))?;
+            move_new(&pending, &partial)?;
         }
     }
     let mut changes = control.0.subscribe();
@@ -733,7 +766,7 @@ pub(crate) async fn download(
             allow_dht(src.as_ref().map(|s| s.meta.private), &job.url),
         )
         .await?;
-        let mut pins = Vec::new();
+        let mut pins = None;
         let result: Result<Exit> = async {
             if src.is_none() {
                 let obtained = tokio::select! {
@@ -752,8 +785,10 @@ pub(crate) async fn download(
             let source = src.as_ref().context("Missing torrent details")?;
             let (root, manifest) = (payload.clone(), source.meta.clone());
             let overlap = source.selection.as_ref().map_or(0, |s| s.overlap);
-            pins = tokio::task::spawn_blocking(move || prepare_files(&root, &manifest, overlap))
-                .await??;
+            let prepared = pins.insert(
+                tokio::task::spawn_blocking(move || prepare_files(&root, &manifest, overlap))
+                    .await??,
+            );
             if cancel.is_cancelled() {
                 return Ok(Exit::Pause);
             }
@@ -763,7 +798,7 @@ pub(crate) async fn download(
             pump(
                 &session,
                 source,
-                &payload,
+                prepared,
                 live,
                 &mut changes,
                 policy,
@@ -793,6 +828,11 @@ pub(crate) async fn download(
             }
         });
         drop(session);
+        #[cfg(unix)]
+        if matches!(result, Ok(Exit::Complete)) {
+            let prepared = pins.take().context("Torrent files were not prepared")?;
+            tokio::task::spawn_blocking(move || prepared.validate()).await??;
+        }
         drop(pins);
         if cancel.is_cancelled() {
             return Ok(None);
@@ -812,11 +852,64 @@ pub(crate) async fn download(
 
 #[cfg(test)]
 mod tests {
-    use super::{allow_dht, cancel_magnet_preview, preview_magnet};
+    use super::{
+        NetworkFailure, allow_dht, cancel_magnet_preview, lookup_error, peer_progress,
+        preview_magnet, retryable, transfer_error,
+    };
+    use librqbit::{TorrentStats, TorrentStatsState};
+    use std::io;
     use tokio::{
         net::TcpListener,
         time::{Duration, timeout},
     };
+
+    #[test]
+    fn only_temporary_peer_failures_are_retryable() {
+        let timeout = anyhow::Error::new(NetworkFailure::MetadataTimeout).context("lookup");
+        assert!(retryable(&timeout));
+        let lost = io::Error::new(io::ErrorKind::ConnectionReset, "private tracker address");
+        let error = lookup_error(lost.into());
+        assert!(retryable(&error));
+        assert!(!format!("{error:#}").contains("private tracker address"));
+        assert!(retryable(&transfer_error(
+            &librqbit::Error::PeerDisconnected.into()
+        )));
+        assert!(!retryable(&lookup_error(
+            librqbit::Error::WrongInfoHash.into()
+        )));
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::StorageFull,
+        ] {
+            let error = transfer_error(&io::Error::from(kind).into());
+            assert!(!retryable(&error));
+        }
+    }
+
+    #[test]
+    fn peer_eta_accounts_for_cached_and_in_flight_data_separately() {
+        let mut stats = TorrentStats {
+            state: TorrentStatsState::Live,
+            total_bytes: 100,
+            progress_bytes: 60, // 40 resumed bytes, 20 verified in this session
+            live: Some(Default::default()),
+            file_progress: Vec::new(),
+            error: None,
+            uploaded_bytes: 0,
+            finished: false,
+        };
+        let snapshot = &mut stats.live.as_mut().unwrap().snapshot;
+        snapshot.fetched_bytes = 25;
+        snapshot.downloaded_and_checked_bytes = 20;
+        assert_eq!(peer_progress(&stats), (25, Some(35)));
+        stats.live.as_mut().unwrap().snapshot.fetched_bytes = 120;
+        assert_eq!(peer_progress(&stats), (120, Some(1)));
+        stats.finished = true;
+        assert_eq!(peer_progress(&stats), (120, Some(0)));
+        stats.live = None;
+        assert_eq!(peer_progress(&stats), (0, None));
+    }
 
     #[test]
     fn magnet_uses_its_tracker_until_metadata_confirms_it_is_public() {

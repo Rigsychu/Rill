@@ -5,13 +5,11 @@
 //! outside the folder that will be published.
 use super::metadata::Manifest;
 use anyhow::{Context, Result, ensure};
-use librqbit::{
-    ManagedTorrentShared, TorrentMetadata,
-    storage::{
-        BoxStorageFactory, StorageFactory, StorageFactoryExt, TorrentStorage,
-        filesystem::FilesystemStorageFactory,
-    },
+#[cfg(windows)]
+use librqbit::storage::{
+    BoxStorageFactory, StorageFactory, StorageFactoryExt, filesystem::FilesystemStorageFactory,
 };
+use librqbit::{ManagedTorrentShared, TorrentMetadata, storage::TorrentStorage};
 use std::{collections::HashMap, ops::Range, path::Path, sync::Arc};
 
 pub(super) const OVERLAP: &str = "torrent-overlap.part";
@@ -136,14 +134,30 @@ impl Selection {
         Ok((sidecar, span.destination + (offset - span.offsets.start)))
     }
 
+    #[cfg(windows)]
     pub fn storage(self: &Arc<Self>) -> BoxStorageFactory {
         Factory(self.clone()).boxed()
     }
+
+    #[cfg(unix)]
+    pub(super) fn wrap(
+        self: &Arc<Self>,
+        inner: Box<dyn TorrentStorage>,
+        sidecar: usize,
+    ) -> Box<dyn TorrentStorage> {
+        Box::new(SelectedStorage {
+            inner,
+            selection: self.clone(),
+            sidecar,
+        })
+    }
 }
 
+#[cfg(windows)]
 #[derive(Clone)]
 struct Factory(Arc<Selection>);
 
+#[cfg(windows)]
 impl StorageFactory for Factory {
     type Storage = SelectedStorage;
 

@@ -64,8 +64,34 @@ fn system_light() -> bool {
             .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
             .is_ok_and(|value| value != 0)
     }
-    #[cfg(not(windows))]
-    false
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSString, NSUserDefaults};
+        !NSUserDefaults::standardUserDefaults()
+            .stringForKey(&NSString::from_str("AppleInterfaceStyle"))
+            .is_some_and(|mode| mode.to_string().eq_ignore_ascii_case("dark"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::gio::{self, prelude::*};
+        // The browser bridge may run without a display. Reading GSettings
+        // does not initialize GTK and checking the schema first avoids a
+        // fatal error on desktops without the GNOME settings schemas.
+        let Some(schema) = gio::SettingsSchemaSource::default()
+            .and_then(|source| source.lookup("org.gnome.desktop.interface", true))
+        else {
+            return true;
+        };
+        let settings = gio::Settings::new_full(&schema, None::<&gio::SettingsBackend>, None);
+        if schema.has_key("color-scheme") {
+            match settings.string("color-scheme").as_str() {
+                "prefer-dark" => return false,
+                "prefer-light" => return true,
+                _ => {}
+            }
+        }
+        !schema.has_key("gtk-theme") || !settings.string("gtk-theme").to_ascii_lowercase().contains("dark")
+    }
 }
 
 pub fn for_browser(root: &Path) -> Option<Value> {

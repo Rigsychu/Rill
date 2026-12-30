@@ -5,6 +5,8 @@
 mod metadata;
 mod runner;
 mod selection;
+#[cfg(unix)]
+mod unix;
 pub(crate) use runner::{Control, download, retryable};
 pub use runner::{cancel_magnet_preview, preview_magnet};
 
@@ -14,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    fs,
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -95,7 +96,7 @@ pub fn confirmation(value: &str) -> Result<String> {
     links::normalize(value)
 }
 
-/// File activation is restricted to local .torrent files passed by Windows.
+/// File activation is restricted to local .torrent files passed by the OS.
 /// Browser requests and arbitrary WebView strings never take this route.
 pub fn launch_file(raw: &str) -> Result<String> {
     let path = PathBuf::from(raw);
@@ -121,7 +122,7 @@ fn validate_path(path: &Path) -> Result<()> {
             && path
                 .file_name()
                 .and_then(|e| e.to_str())
-                .is_some_and(|s| !s.contains(':'))
+                .is_some_and(|s| cfg!(unix) || !s.contains(':'))
             && work::regular(path)?,
         "Choose a regular .torrent file"
     );
@@ -251,18 +252,24 @@ pub(crate) fn consume(ticket: Uuid) {
 }
 
 fn read_limited(path: &Path, maximum: u64) -> Result<Vec<u8>> {
+    #[cfg(windows)]
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(windows)]
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
     };
     let mut bytes = Vec::new();
-    let file = fs::File::options()
+    #[cfg(windows)]
+    let file = std::fs::File::options()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .share_mode(FILE_SHARE_READ)
         .open(path)
         .context("Couldn’t open the torrent file")?;
+    #[cfg(unix)]
+    let file = crate::unix_fs::open_regular(path).context("Couldn’t open the torrent file")?;
     let metadata = file.metadata()?;
+    #[cfg(windows)]
     ensure!(
         metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
         "Choose a regular torrent file"

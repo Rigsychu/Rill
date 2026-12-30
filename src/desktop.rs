@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rill::{
     checksum,
     engine::{Action, Command, Completion, Service},
-    inbox,
+    extension_dir, inbox,
     instance::Instance,
     links,
     media::Tools,
@@ -13,7 +13,6 @@ use serde_json::{Value, json};
 use std::{
     borrow::Cow,
     fs,
-    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -25,19 +24,24 @@ use tao::{
     dpi::{LogicalSize, PhysicalPosition},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
-    platform::windows::{WindowBuilderExtWindows, WindowExtWindows},
     window::{
         Icon, ProgressBarState, ProgressState, ResizeDirection, Theme, Window, WindowBuilder,
     },
 };
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
-use wry::{
-    MemoryUsageLevel, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
-    WebViewExtWindows, http::Response,
-};
+#[cfg(windows)]
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+use wry::{WebContext, WebView, WebViewBuilder, http::Response};
+#[cfg(windows)]
+use wry::{MemoryUsageLevel, WebViewBuilderExtWindows, WebViewExtWindows};
 
+mod dialogs;
 mod mini;
+#[cfg(debug_assertions)]
+mod smoke;
+#[cfg(debug_assertions)]
+pub(crate) use smoke::check_test_dir;
 
 const APP: &str = "rill://localhost/";
 const BASE: &str = "http://rill.localhost/";
@@ -118,19 +122,9 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
         .body(Cow::Borrowed(body)).unwrap()
 }
 
-fn extension_dir() -> Result<PathBuf> {
-    let path = std::env::current_exe()?.with_file_name("extension");
-    #[cfg(debug_assertions)]
-    let path = if path.is_dir() {
-        path
-    } else {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extension")
-    };
-    ensure!(
-        path.join("manifest.json").is_file(),
-        "Keep the extension folder beside Rill.exe"
-    );
-    Ok(path)
+#[cfg(target_os = "linux")]
+fn clipboard() -> gtk::Clipboard {
+    gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD)
 }
 
 fn prepare_browser(edge: bool) -> Result<()> {
@@ -143,18 +137,35 @@ fn prepare_browser(edge: bool) -> Result<()> {
     } else {
         "chrome://extensions"
     };
-    arboard::Clipboard::new()?.set_text(url)?;
+    copy_text(url)?;
     shell::reveal_folder(&folder)
+}
+
+fn copy_text(text: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // GTK owns the selection on both X11 and Wayland until another
+        // application replaces it. Keep every access on Tao's GTK thread.
+        if gtk::is_initialized_main_thread() {
+            clipboard().set_text(text);
+            clipboard().store();
+        } else {
+            let text = text.to_owned();
+            gtk::glib::idle_add_once(move || clipboard().set_text(&text));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    arboard::Clipboard::new()?.set_text(text.to_owned())?;
+    Ok(())
 }
 
 /// Works even when an earlier copy of Rill owns the running queue.
 pub fn setup_chrome() -> Result<()> {
-    let answer = rfd::MessageDialog::new()
-        .set_title("Set up Rill for Chrome")
-        .set_description("Rill will enable the browser bridge, copy chrome://extensions and select the extension folder in Explorer.\n\n1. Paste the address into Chrome and press Enter.\n2. Turn on Developer mode and drag the selected folder onto the page.\n\nYou can also use Load unpacked and select the same folder.")
-        .set_buttons(rfd::MessageButtons::OkCancel)
-        .show();
-    if answer == rfd::MessageDialogResult::Ok {
+    if dialogs::message(
+        "Set up Rill for Chrome",
+        "Rill will enable the browser bridge, copy chrome://extensions and show the extension folder.\n\n1. Paste the address into Chrome and press Enter.\n2. Turn on Developer mode and drag the extension folder onto the page.\n\nYou can also use Load unpacked and select the same folder.",
+        dialogs::Message::Confirm,
+    ) {
         prepare_browser(false)?;
     }
     Ok(())
@@ -273,31 +284,6 @@ async fn handle(service: Service, arg: Value, owner: isize) -> Result<Value> {
             })
             .await??;
         }
-        "choose_folder" => {
-            let current = arg["folder"].as_str().unwrap_or_default().to_owned();
-            let selected = tokio::task::spawn_blocking(move || {
-                let mut dialog = rfd::FileDialog::new().set_title("Choose a download folder");
-                if !current.is_empty() && rill::destination::validate(Path::new(&current)).is_ok() {
-                    dialog = dialog.set_directory(current);
-                }
-                dialog.pick_folder()
-            })
-            .await?;
-            return Ok(json!(selected));
-        }
-        "pick_torrent" => {
-            return tokio::task::spawn_blocking(|| {
-                let Some(path) = rfd::FileDialog::new()
-                    .set_title("Open a torrent")
-                    .add_filter("BitTorrent files", &["torrent"])
-                    .pick_file()
-                else {
-                    return Ok(Value::Null);
-                };
-                rill::torrent::preview(&path)
-            })
-            .await?;
-        }
         "read_torrent" => {
             let id = serde_json::from_value(arg["job"].clone())?;
             let job: Job = serde_json::from_value(service.call(Command::Target { id }).await?)?;
@@ -308,27 +294,7 @@ async fn handle(service: Service, arg: Value, owner: isize) -> Result<Value> {
             return tokio::task::spawn_blocking(move || rill::torrent::preview(&job.path()))
                 .await?;
         }
-        "import" => {
-            let path = tokio::task::spawn_blocking(|| {
-                rfd::FileDialog::new()
-                    .set_title("Import download links")
-                    .add_filter("Text links", &["txt", "list"])
-                    .pick_file()
-            })
-            .await?;
-            if let Some(path) = path {
-                return tokio::task::spawn_blocking(move || {
-                    let mut list = String::new();
-                    fs::File::open(&path)?
-                        .take(4 * 1024 * 1024 + 1)
-                        .read_to_string(&mut list)
-                        .context("Choose a UTF-8 text file")?;
-                    ensure!(list.len() <= 4 * 1024 * 1024, "The link list exceeds 4 MB");
-                    Ok(json!(links::parse_batch(&list)?.join("\n")))
-                })
-                .await?;
-            }
-        }
+        #[cfg(not(target_os = "linux"))]
         "paste" => {
             return Ok(json!(
                 arboard::Clipboard::new()?
@@ -336,7 +302,7 @@ async fn handle(service: Service, arg: Value, owner: isize) -> Result<Value> {
                     .context("Copy a link first")?
             ));
         }
-        "copy" => arboard::Clipboard::new()?.set_text(string(&arg, "text")?.to_owned())?,
+        "copy" => copy_text(string(&arg, "text")?)?,
         "open_app" | "open" | "reveal" | "verify" => {
             let id = serde_json::from_value(arg["job"].clone())?;
             let job: Job = serde_json::from_value(service.call(Command::Target { id }).await?)?;
@@ -388,6 +354,8 @@ async fn handle(service: Service, arg: Value, owner: isize) -> Result<Value> {
 }
 
 enum Ui {
+    #[cfg(debug_assertions)]
+    SmokeTimeout,
     Request(Value),
     Update(Value),
     UpdateProgress(u64, u64),
@@ -516,6 +484,7 @@ fn active(job: &Value) -> bool {
 fn window_icon(window: &Window, theme: ThemeColors) -> Result<()> {
     let icon = Icon::from_rgba(tray::icon_pixels(theme), 64, 64)?;
     window.set_window_icon(Some(icon.clone()));
+    #[cfg(windows)]
     window.set_taskbar_icon(Some(icon));
     Ok(())
 }
@@ -575,7 +544,7 @@ fn update_native(window: &Window, tray: Option<&mut tray::Tray>, state: &mut Val
     window.set_progress_bar(ProgressBarState {
         state: Some(progress),
         progress: Some(((100 * done) / total.max(1)) as u64),
-        desktop_filename: None,
+        desktop_filename: cfg!(target_os = "linux").then(|| "app.rill.downloads.desktop".into()),
     });
     if let Some(tray) = tray {
         let changed = tray.update(&transfers);
@@ -616,8 +585,9 @@ fn build_view(
 ) -> Result<(WebView, WebContext)> {
     let mut context = WebContext::new(Some(root.join("WebView")));
     let forward = proxy.clone();
+    #[cfg(windows)]
     let flags = String::from("--disable-features=msWebOOUI,msPdfOOUI");
-    #[cfg(debug_assertions)]
+    #[cfg(all(windows, debug_assertions))]
     let flags = if let (Some(_), Ok(port)) = (
         std::env::var_os("RILL_TEST_BACKGROUND"),
         std::env::var("RILL_TEST_PORT")
@@ -628,9 +598,9 @@ fn build_view(
     } else {
         flags
     };
-    let web = WebViewBuilder::new_with_web_context(&mut context)
+    let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_focused(!hidden)
-        .with_additional_browser_args(flags)
+        .with_initialization_script(format!("window.rillPlatform = '{}';", std::env::consts::OS))
         .with_asynchronous_custom_protocol("rill".into(), move |_, request, responder| {
             if request.uri().path().starts_with("/play/") {
                 player.serve(request, responder);
@@ -651,11 +621,24 @@ fn build_view(
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_download_started_handler(|_, _| false)
         .with_background_color(color)
+        .with_devtools(cfg!(debug_assertions));
+    #[cfg(windows)]
+    let web = builder
+        .with_additional_browser_args(flags)
         .with_browser_accelerator_keys(false)
         .with_default_context_menus(false)
-        .with_devtools(cfg!(debug_assertions))
         .build(window)
         .context("Rill needs Microsoft Edge WebView2 Runtime")?;
+    #[cfg(target_os = "linux")]
+    let web = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        // Embedding in Tao's GTK container works under both X11 and Wayland.
+        let container = window.default_vbox().context("Missing desktop container")?;
+        builder.build_gtk(container).context("Cannot start WebKitGTK")?
+    };
+    #[cfg(target_os = "macos")]
+    let web = builder.build(window).context("Cannot start WebKit")?;
     Ok((web, context))
 }
 
@@ -676,15 +659,13 @@ pub fn run(
         match Service::start_with_settings(root.clone()) {
             Ok(service) => service,
             Err(e) if !hidden && !background && e.is::<storage::Unreadable>() => {
-                let answer = rfd::MessageDialog::new()
-                    .set_title("Recover the Rill queue")
-                    .set_level(rfd::MessageLevel::Warning)
-                    .set_description(format!(
-                        "Rill cannot read the download queue or its backup. If you changed Windows accounts, try the original account first.\n\nKeep the old queue files under {} and start a new queue? Your downloads will stay on disk. Recovery copies keep their original format and may contain private links from older versions. Choose No to close Rill without changes.",
-                        root.display()))
-                    .set_buttons(rfd::MessageButtons::YesNo)
-                    .show();
-                if answer != rfd::MessageDialogResult::Yes {
+                if !dialogs::message(
+                    "Recover the Rill queue",
+                    &format!(
+                        "Rill cannot read the download queue or its backup. If you changed accounts, try the original account first.\n\nKeep the old queue files under {} and start a new queue? Your downloads will stay on disk. Recovery copies keep their original format and may contain private links from older versions. Choose No to close Rill without changes.",
+                        root.display()),
+                    dialogs::Message::Recover,
+                ) {
                     return Ok(());
                 }
                 storage::archive_unreadable_queue(&root)?;
@@ -700,6 +681,16 @@ pub fn run(
         .context("Invalid saved theme")?;
     let events = EventLoopBuilder::<Ui>::with_user_event().build();
     let proxy = events.create_proxy();
+    #[cfg(debug_assertions)]
+    let mut smoke_pending = smoke::enabled();
+    #[cfg(debug_assertions)]
+    if smoke_pending {
+        let timer = proxy.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            let _ = timer.send_event(Ui::SmokeTimeout);
+        });
+    }
     // The event loop retains the queue lock through the last save, even if
     // the monitor exits as soon as the service stops taking commands.
     let owner = Arc::new(owner);
@@ -718,10 +709,13 @@ pub fn run(
         .with_focusable(!hidden)
         .with_title("Rill")
         .with_decorations(false)
-        .with_undecorated_shadow(true)
         .with_min_inner_size(mini::FULL_MIN)
         .with_background_color(theme.background())
         .with_visible(false);
+    #[cfg(windows)]
+    {
+        builder = builder.with_undecorated_shadow(true);
+    }
     let mut size = LogicalSize::new(1160., 750.);
     if let Some(monitor) = events.primary_monitor() {
         let scale = monitor.scale_factor();
@@ -746,7 +740,7 @@ pub fn run(
         let _ = tray_proxy.send_event(Ui::Tray(action));
     })
     .ok();
-    // A browser capture can finish without ever creating a WebView2 process.
+    // A browser capture can finish without ever creating a WebView process.
     // A missing tray must fall back to a visible, accessible window.
     let start_in_tray = start_in_tray && tray.is_some();
     let player = crate::playback::Player::new(runtime.handle().clone(), service.clone());
@@ -799,6 +793,26 @@ pub fn run(
         let mut quit = false;
         let mut new_theme = None;
         match event {
+            #[cfg(target_os = "macos")]
+            Event::Opened { urls } if !quitting => {
+                for url in urls {
+                    match crate::activation(url.as_str()) {
+                        Ok(link) => {
+                            let _ = proxy.send_event(Ui::New(Some(inbox::Open::Link(link))));
+                        }
+                        Err(error) => show_error(&error),
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Event::Reopen { .. } if !quitting => {
+                let _ = proxy.send_event(Ui::New(None));
+            }
+            #[cfg(debug_assertions)]
+            Event::UserEvent(Ui::SmokeTimeout) if !quitting => {
+                show_error(&anyhow::anyhow!("Desktop startup timed out (ready={ready}, initialized={initialized})"));
+                quit = true;
+            }
             // With a WebView, matchMedia handles this, including unsaved previews.
             Event::WindowEvent {
                 event: WindowEvent::ThemeChanged(mode),
@@ -860,8 +874,13 @@ pub fn run(
                 Err(e) => send(view, "notice", json!(e.to_string())),
             },
             Event::UserEvent(Ui::Completion(summary)) if !quitting => {
-                if !hidden && !window.is_focused() && let Some(tray) = tray.as_ref() {
-                    tray.notify(summary.completed, summary.failed);
+                if !hidden && !window.is_focused() && (cfg!(unix) || tray.is_some()) {
+                    #[cfg(windows)]
+                    if let Some(tray) = tray.as_ref() {
+                        tray.notify(summary.completed, summary.failed);
+                    }
+                    #[cfg(unix)]
+                    tray::notify(summary.completed, summary.failed);
                 } else if ready {
                     send(view, "completed", json!({"completed": summary.completed, "failed": summary.failed}));
                 }
@@ -874,7 +893,7 @@ pub fn run(
                 let failed = awake.error().is_some();
                 awake.set(prevent_sleep && busy);
                 if !failed && awake.error().is_some() && ready {
-                    send(view, "notice", json!("Windows could not keep this PC awake. Downloads will continue while it is on."));
+                    send(view, "notice", json!("Rill could not prevent sleep. Downloads will continue while the computer is awake."));
                 }
                 if next.get("activity").is_none() && rendering.load(Ordering::Relaxed) {
                     if ready {
@@ -892,6 +911,36 @@ pub fn run(
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
                 match request["cmd"].as_str() {
+                    #[cfg(debug_assertions)]
+                    Some("test_desktop_ready") if smoke::enabled() && ready && initialized && !smoke_pending => {
+                        if let Err(error) = smoke::record(&root, &request) {
+                            show_error(&error);
+                        }
+                        quit = true;
+                    }
+                    #[cfg(target_os = "linux")]
+                    Some("paste") => {
+                        let cb = proxy.clone();
+                        clipboard().request_text(move |_, text| {
+                            let result = text.map(|s| json!(s)).context("Copy a link first");
+                            let _ = cb.send_event(Ui::Reply(id, result));
+                        });
+                    }
+                    Some(cmd @ ("choose_folder" | "pick_torrent" | "import")) => {
+                        let picker = match cmd {
+                            "choose_folder" => dialogs::Pick::Folder,
+                            "pick_torrent" => dialogs::Pick::Torrent,
+                            _ => dialogs::Pick::Links,
+                        };
+                        let selection = picker.choose(&window, &request);
+                        let cb = proxy.clone();
+                        runtime.spawn(async move {
+                            let path = selection.await;
+                            let result = tokio::task::spawn_blocking(move || picker.read(path))
+                                .await.unwrap_or_else(|err| Err(err.into()));
+                            let _ = cb.send_event(Ui::Reply(id, result));
+                        });
+                    }
                     Some("install_update") => {
                         let Some(token) = request["token"].as_str().filter(|s| s.len() == 64 && request["confirmed"] == true) else {
                             return report(view, Err(anyhow::anyhow!("Review the release before installing")), id);
@@ -928,6 +977,7 @@ pub fn run(
                     Some("ready") => {
                         ready = true;
                         send(view, "mini", json!(mini.active()));
+                        send(view, "tray", json!(tray.is_some()));
                         if let Some(id) = updated.take() {
                             // Retain the old files until this desktop is ready.
                             runtime.spawn_blocking(move || rill::update::finish(id));
@@ -965,7 +1015,10 @@ pub fn run(
                     _ => {
                         let app = service.clone();
                         let cb = proxy.clone();
+                        #[cfg(windows)]
                         let hwnd = window.hwnd();
+                        #[cfg(unix)]
+                        let hwnd = 0;
                         runtime.spawn(async move {
                             let reply = handle(app, request, hwnd).await;
                             let _ = cb.send_event(Ui::Reply(id, reply));
@@ -1061,14 +1114,25 @@ pub fn run(
         if ready && initialized && let Some(id) = pending_transfer.take() {
             send(view, "locate", json!(id));
         }
+        #[cfg(debug_assertions)]
+        if ready && initialized && smoke_pending && let Some(view) = view {
+            smoke_pending = false;
+            if let Err(error) = view.evaluate_script(include_str!("desktop/smoke.js")) {
+                show_error(&error.into());
+                quit = true;
+            }
+        }
         if !hidden && let Some(view) = view {
             let inactive = !window.is_visible() || window.is_minimized();
             if inactive != reduced {
                 reduced = inactive;
                 rendering.store(!inactive, Ordering::Relaxed);
                 let _ = view.set_visible(!inactive);
-                let level = if inactive { MemoryUsageLevel::Low } else { MemoryUsageLevel::Normal };
-                let _ = view.set_memory_usage_level(level);
+                #[cfg(windows)]
+                {
+                    let level = if inactive { MemoryUsageLevel::Low } else { MemoryUsageLevel::Normal };
+                    let _ = view.set_memory_usage_level(level);
+                }
                 if !inactive && ready {
                     // A fast minimize/restore can happen between two polls.
                     // Refresh even if the monitor missed the hidden interval.
@@ -1110,12 +1174,10 @@ pub fn show_error(error: &anyhow::Error) {
     if let Some(path) = std::env::var_os("RILL_DATA_DIR") {
         let _ = fs::write(PathBuf::from(path).join("startup-error.txt"), &detail);
     }
-    if cfg!(debug_assertions) && std::env::var_os("RILL_TEST_BACKGROUND").is_some() {
+    #[cfg(debug_assertions)]
+    if smoke::enabled() || std::env::var_os("RILL_TEST_BACKGROUND").is_some() {
+        eprintln!("{detail}");
         return;
     }
-    rfd::MessageDialog::new()
-        .set_title("Rill")
-        .set_level(rfd::MessageLevel::Error)
-        .set_description(detail)
-        .show();
+    dialogs::message("Rill", &detail, dialogs::Message::Error);
 }
