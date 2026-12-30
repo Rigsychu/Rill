@@ -7,6 +7,7 @@
     <title>Send to Rill</title>
     <script src="appearance.js"></script>
     <link rel="stylesheet" href="handoff.css">
+    <script defer src="routes.js"></script>
     <script defer src="handoff.js"></script>
   </head>
   <body>
@@ -32,6 +33,10 @@
     <main>
       <h1 id="heading">Getting the link…</h1>
       <p id="detail"></p>
+      <section id="consent" hidden>
+        <div class="actions"><button id="enable"></button></div>
+        <p id="consent-status" role="status"></p>
+      </section>
       <section id="options" aria-label="Send link" hidden>
         <textarea id="address" aria-label="Selected address" dir="ltr" rows="3" readonly spellcheck="false"></textarea>
         <div class="actions">

@@ -12,6 +12,9 @@
     "contextMenus",
     "activeTab"
   ],
+  "optional_permissions": [
+    "cookies"
+  ],
   "optional_host_permissions": [
     "https://www.youtube.com/*",
     "https://m.youtube.com/*",

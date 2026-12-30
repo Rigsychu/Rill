@@ -1,9 +1,10 @@
-//! A single-request Chrome Native Messaging host. No listener or browser
-//! credentials. Only known commands can be forwarded to the desktop app.
+//! A single-request Chrome Native Messaging host. No listener. Browser
+//! cookies are accepted only for YouTube after the user opts in, and are
+//! saved protected instead of forwarded. Only known commands reach the app.
 use anyhow::{Context, Result, ensure};
 use rill::{
     app_dir, client, inbox, links,
-    media::Tools,
+    media::{Tools, session},
     names, probe, quality, registration,
     wire::{self, AssetKind, Request},
 };
@@ -169,6 +170,15 @@ async fn asset(store: bool, url: String, kind: AssetKind) -> Result<Request> {
     })
 }
 
+// The extension sends cookies only after the user opts in. Save the newest
+// copy for this account. A failed save must not block a public download.
+fn remember(store: bool, url: &str, cookies: Option<Vec<session::Cookie>>) {
+    if let (false, true, Some(cookies), Ok(root)) = (store, session::site(url), cookies, app_dir())
+    {
+        let _ = session::save(&root, &cookies);
+    }
+}
+
 async fn handle(request: Request, store: bool) -> Result<Value> {
     if store && request.store_excluded() {
         return Ok(
@@ -211,6 +221,7 @@ async fn handle(request: Request, store: bool) -> Result<Value> {
             reply["controls"] = Value::Bool(true);
             reply["review_links"] = Value::Bool(true);
             reply["source_pages"] = Value::Bool(true);
+            reply["sessions"] = Value::Bool(!store);
             if let Ok(root) = app_dir() {
                 if inbox::running(&root).unwrap_or(false) {
                     reply["running"] = Value::Bool(true);
@@ -221,8 +232,13 @@ async fn handle(request: Request, store: bool) -> Result<Value> {
             }
             return Ok(reply);
         }
-        Request::Inspect { url } => {
+        Request::Forget => {
+            session::forget(&app_dir()?)?;
+            return Ok(json!({"ok":true}));
+        }
+        Request::Inspect { url, session } => {
             let url = links::normalize(&url)?;
+            remember(store, &url, session);
             let Some(tools) = Tools::find() else {
                 return Ok(
                     json!({"ok":false,"code":"media-tools","error":"Install Rill’s optional media tools to check qualities."}),
@@ -243,10 +259,12 @@ async fn handle(request: Request, store: bool) -> Result<Value> {
             url,
             quality: q,
             delivery,
+            session,
         } => {
             let url = links::normalize(&url)?;
             ensure!(quality::supported(&url), "Choose a public video or post");
             quality::parse_quality(&q)?;
+            remember(store, &url, session);
             if Tools::find().is_none() {
                 return Ok(
                     json!({"ok":false,"code":"media-tools","error":"Install Rill’s optional media tools to save videos from posts."}),
@@ -257,6 +275,7 @@ async fn handle(request: Request, store: bool) -> Result<Value> {
                 url,
                 quality: q,
                 delivery: None,
+                session: None,
             }
         }
         Request::Add { url } => Request::Add {

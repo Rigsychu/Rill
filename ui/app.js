@@ -2483,7 +2483,7 @@
       <div class="division"></div>
       ${toggle("bridge", "Enable browser integration", "Let the extension send downloads to Rill on this account.", links.native)}
       ${toggle("protocol", "Enable rill:// links", "Optional fallback for sending a link to the desktop dialog.", links.protocol)}
-      <p class="hint">The extension sends download addresses without copying your cookies. Sign-in-only and protected media are unsupported.</p>`,
+      <p class="hint">The extension sends download addresses without copying your cookies, unless you turn on “Use my YouTube sign-in” in its popup. That sends only YouTube cookies to Rill on this computer. Protected media is unsupported.</p>`,
       `<span class="grow hint">${links.media ? "Media tools ready" : "Media tools missing"}</span>` +
         doneButton,
       true,

@@ -77,12 +77,13 @@ test("websites and other extensions get no direct entry point", () => {
   assert.equal(manifest.web_accessible_resources, undefined);
 });
 
-test("required permissions are exactly the reviewed set, without cookies or site access", () => {
+test("required permissions are exactly the reviewed set, with cookies only as an optional grant", () => {
   assert.deepEqual(sorted(manifest.permissions), [
     "activeTab", "contextMenus", "downloads", "nativeMessaging", "scripting", "storage",
   ]);
   assert.equal(manifest.host_permissions, undefined);
-  assert.equal(manifest.optional_permissions, undefined);
+  // The user turns on "Use my YouTube sign-in" and answers Chrome's prompt.
+  assert.deepEqual(manifest.optional_permissions, ["cookies"]);
   assert.equal(manifest.content_scripts, undefined);
 });
 
@@ -135,8 +136,77 @@ test("script files named by the extension code are all bundled", () => {
   }
 });
 
-test("no extension script uses a cookie API or sends credentialed requests", () => {
+test("only the opt-in YouTube sign-in reads cookies, and nothing sends credentialed requests", () => {
   assert.ok(scripts.length > 0);
-  const cookies = /\bdocument\s*\??\.\s*cookie\b|\bcookieStore\b|\b(?:chrome|browser)\s*\??\.\s*cookies\b|\bcredentials\s*:\s*["'`]include\b|\bwithCredentials\b/;
-  for (const script of scripts) assert.doesNotMatch(read(script), cookies, script);
+  const cookies = /\bdocument\s*\??\.\s*cookie\b|\bcookieStore\b|\b(?:chrome|browser)\s*\??\.\s*cookies\b|\bcredentials\s*:\s*["'`]include\b|\bwithCredentials\b/g;
+  for (const script of scripts) {
+    const uses = read(script).match(cookies) ?? [];
+    assert.deepEqual(uses, script === "routes.js" ? ["chrome.cookies"] : [], script);
+  }
+  // One read, limited to the YouTube site, behind the stored opt-in and the
+  // browser permission, and never from a private window.
+  const routes = read("routes.js");
+  assert.ok(routes.includes('chrome.cookies.getAll({ url: "https://www.youtube.com/" })'));
+  assert.match(routes, /youtubeSession === true && await chrome\.permissions\.contains\(grant\)/);
+  assert.match(routes, /const available = typeof chrome !== "undefined" && chrome\.extension\?\.inIncognitoContext === false;/);
+});
+
+test("the opt-in sign-in attaches cookies only for YouTube and only when enabled", async () => {
+  const vm = require("node:vm");
+  const jar = [
+    { domain: ".youtube.com", name: "SID", value: "s", path: "/", secure: true, httpOnly: true, hostOnly: false, session: false, expirationDate: 4102444800.9 },
+    { domain: "www.youtube.com", name: "PREF", value: "p", path: "/", secure: false, httpOnly: false, hostOnly: true, session: true },
+    { domain: ".google.com", name: "SID", value: "g", path: "/", secure: true },
+    { domain: ".youtube.com", name: "PART", value: "x", path: "/", secure: true, partitionKey: { topLevelSite: "https://example.org" } },
+  ];
+  async function attach({ pref = true, granted = true, incognito = false }, message) {
+    const chrome = {
+      extension: { inIncognitoContext: incognito },
+      runtime: { getManifest: () => manifest },
+      storage: { local: { async get() { return { youtubeSession: pref }; } } },
+      permissions: { async contains(grant) {
+        assert.deepEqual(JSON.parse(JSON.stringify(grant)),
+          { permissions: ["cookies"], origins: ["https://www.youtube.com/*", "https://youtube.com/*"] });
+        return granted;
+      } },
+      cookies: { async getAll(filter) {
+        assert.deepEqual(JSON.parse(JSON.stringify(filter)), { url: "https://www.youtube.com/" });
+        return jar;
+      } },
+    };
+    const context = vm.createContext({ chrome, URL });
+    vm.runInContext(read("routes.js") + "\nglobalThis.session = RillSession;", context);
+    return JSON.parse(JSON.stringify(await context.session.attach(message)));
+  }
+  // The one-click button saves the preference only together with Chrome's own answer.
+  for (const answer of [true, false, "reject"]) {
+    const saved = [];
+    const chrome = {
+      extension: { inIncognitoContext: false },
+      storage: { local: { async set(value) { saved.push(value.youtubeSession); } } },
+      permissions: { async request(grant) {
+        assert.deepEqual(JSON.parse(JSON.stringify(grant.permissions)), ["cookies"]);
+        if (answer === "reject") throw new Error("no gesture");
+        return answer;
+      } },
+    };
+    const context = vm.createContext({ chrome, URL });
+    vm.runInContext(read("routes.js") + "\nglobalThis.session = RillSession;", context);
+    assert.equal(await context.session.turnOn(), answer === true);
+    assert.deepEqual(saved, answer === true ? [true] : [true, false]);
+  }
+  const video = { action: "media", url: "https://www.youtube.com/watch?v=abCD12_34-x", quality: "best" };
+  assert.deepEqual(await attach({}, video), { ...video, session: [
+    { domain: ".youtube.com", name: "SID", value: "s", path: "/", secure: true, http_only: true, host_only: false, expires: 4102444800 },
+    { domain: "www.youtube.com", name: "PREF", value: "p", path: "/", secure: false, http_only: false, host_only: true, expires: 0 },
+  ] });
+  for (const state of [{ pref: false }, { pref: "true" }, { pref: null }, { granted: false }, { incognito: true }, { incognito: null }])
+    assert.deepEqual(await attach(state, video), video);
+  for (const other of [
+    { action: "media", url: "https://x.com/example/status/123", quality: "best" },
+    { action: "inspect", url: "https://www.youtube.com.example.org/watch?v=abCD12_34-x" },
+    { action: "inspect", url: "http://www.youtube.com/watch?v=abCD12_34-x" },
+    { action: "add", url: video.url },
+    { action: "capture", url: video.url },
+  ]) assert.deepEqual(await attach({}, other), other);
 });

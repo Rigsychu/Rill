@@ -3,10 +3,14 @@
 // The overlay and the private popup share a fixed vocabulary. Never use
 // helper output, account details or a file path as an on-page error.
 function RillMediaFailure(code) {
+  // Only the bundled extension offers the opt-in sign-in (see routes.js).
+  const session = typeof RillSession !== "undefined" && RillSession?.available ? RillSession.hint : "";
   switch (code) {
     case "media-tools": return "Install Rill’s optional media tools to save videos from posts.";
-    case "media-verification": return "The site requested a bot check. Rill doesn’t use your browser sign-in. Try later or use the site’s download option if available.";
-    case "media-signin": return "The site requires sign-in or verification. Rill doesn’t use your browser sign-in.";
+    case "media-verification": return session ? "The site requested a bot check." + session
+      : "The site requested a bot check. Rill doesn’t use your browser sign-in. Try later or use the site’s download option if available.";
+    case "media-signin": return session ? "The site requires sign-in or verification." + session
+      : "The site requires sign-in or verification. Rill doesn’t use your browser sign-in.";
     case "media-refused": return "The site refused the media request. Try again later.";
     case "media-unavailable": return "This video is unavailable or the post has no accessible video.";
     case "media-format": return "That format is unavailable. Check qualities or try Best video.";

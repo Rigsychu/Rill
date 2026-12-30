@@ -231,6 +231,7 @@ async function sendPageMedia(message, origin) {
   const accessError = { ok: false, error: "Open the Rill extension and enable Download buttons for this site." };
   if (!(await allowed())) return accessError;
   const inspect = message.action === "inspect";
+  if (typeof RILL_STORE_BUILD === "undefined") message = await RillSession.attach(message);
   const result = inspect
     ? await chrome.runtime.sendNativeMessage("com.rill.downloads", message)
     : await deliverToRill(message, allowed);
@@ -275,6 +276,20 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       return;
     }
     changePages(enabled, scope).then(reply);
+    return true;
+  }
+  // The YouTube button asks to turn on the opt-in sign-in. Only open the
+  // extension's own consent window. The grant itself needs a click there.
+  if (typeof RILL_STORE_BUILD === "undefined" && message?.type === "rill-session") {
+    const origin = checkedPageSender(sender);
+    if (!origin || !/^https:\/\/(?:www\.|m\.)?youtube\.com$/.test(origin) || !RillSession.available) {
+      reply({ ok: false });
+      return;
+    }
+    RillSession.enabled().then(async (enabled) => {
+      if (!enabled) await showHandoff({ notice: "session" }, false);
+      reply({ ok: true, enabled });
+    }, () => reply({ ok: false }));
     return true;
   }
   if (message?.type !== "rill-media" && message?.type !== "rill-file") return;

@@ -5,7 +5,8 @@
 - This experimental build adds Rill Labs, Download Doctor and deadlines. The optional network experiments start off.
 - Fusion verifies blocks from a local copy, direct links and compatible torrents. Rill LAN shares a selected file with a paired device on a private network.
 - Download recipes save reusable file lists. Instant Play can start supported videos while they download.
-- The extension distinguishes queue acceptance from a finished download and explains sign-in, verification and other media failures. Rill continues to use separate requests without your browser sign-in.
+- The extension distinguishes queue acceptance from a finished download and explains sign-in, verification and other media failures.
+- The bundled extension adds **Use my YouTube sign-in**, off by default. When enabled, it passes this browser's YouTube cookies to Rill on this computer so YouTube downloads run as your account. Rill stores them protected and uses them only for YouTube. The Chrome Web Store edition has no cookie access.
 
 ## [0.7.0](docs/GUIDE.md#installation)
 

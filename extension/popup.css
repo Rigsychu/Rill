@@ -367,6 +367,8 @@ small { display: block; margin-top: 1px; }
 .page-options button:focus-visible { outline-offset: 0; }
 .page-options button:disabled { opacity: .65; }
 #pages-hint { margin: 0; }
+#session-hint { display: block; margin: 0; line-height: 1.3; }
+#session-hint[hidden] { display: none; }
 footer select {
   display: block;
   width: auto;

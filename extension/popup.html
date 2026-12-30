@@ -126,6 +126,7 @@
         </section>
 
         <p id="feedback" role="status"></p>
+        <button id="enable-session" class="link" type="button" hidden></button>
         <button id="copy-media" class="link" type="button" hidden>Copy link</button>
         <button id="submit" type="submit" disabled>
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -170,6 +171,15 @@
         <button type="button" id="scope-sites" aria-pressed="true" disabled>YouTube and X</button>
         <button type="button" id="scope-all" aria-pressed="false" disabled>All websites</button>
       </div>
+      <!-- bundled-only -->
+      <label class="setting" id="session-row" hidden
+             title="Off by default. Lets Rill download YouTube videos as you, which also passes YouTube’s bot check.">
+        <span>Use my YouTube sign-in</span>
+        <input id="youtubeSession" type="checkbox" role="switch" aria-label="Use my YouTube sign-in"
+               aria-describedby="session-hint" disabled>
+      </label>
+      <small id="session-hint" hidden>Sends this browser’s YouTube cookies to Rill on this computer when you download a YouTube video. Kept encrypted, never uploaded.</small>
+      <!-- /bundled-only -->
       <p id="setting-error" role="alert"></p>
     </footer>
   </body>

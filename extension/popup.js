@@ -23,6 +23,7 @@ let hasSourcePages = false;
 let viewingQueue = false;
 let inspection = null;
 let blockedReason = "";
+let sessionOffer = false;
 let sending = false;
 let sent = false;
 
@@ -116,6 +117,8 @@ function render() {
   const blocked = !!blockedReason && !sent && !copy;
   byId("inspect-label").textContent = inspection ? "Checking…" : blocked ? "Retry check" : "Check qualities";
   byId("copy-media").hidden = !blocked || sending || !!inspection;
+  byId("enable-session").hidden = typeof RILL_STORE_BUILD !== "undefined" ||
+    !(blocked && sessionOffer && site === "YouTube") || sending || !!inspection;
   quality.disabled = sending;
 
   const action = sent ? "done" : copy ? "copy" : site ? "download" : "open";
@@ -469,7 +472,7 @@ async function inspect() {
   inspection = request;
   feedback();
   render();
-  const reply = await native(request, 60000);
+  const reply = await native(typeof RILL_STORE_BUILD === "undefined" ? await RillSession.attach(request) : request, 60000);
   // The user can edit the link or start a download while this is in flight.
   if (inspection !== request) return;
   inspection = null;
@@ -543,8 +546,9 @@ async function send(event) {
   if (copyOnly()) {
     await copyLink(url);
   } else {
+    const media = { action: "media", url, quality: quality.value };
     const reply = site
-      ? await deliverToRill({ action: "media", url, quality: quality.value })
+      ? await deliverToRill(typeof RILL_STORE_BUILD === "undefined" ? await RillSession.attach(media) : media)
       : await native({ action: "add", url });
     if (reply?.ok === true) {
       sent = true;
@@ -674,6 +678,70 @@ byId("copy-media").addEventListener("click", event => {
   if (event.isTrusted && !byId("copy-media").hidden && source?.site) void copyLink(source.url);
 });
 byId("download").addEventListener("submit", send);
+
+// Reading YouTube cookies needs its own switch and its own Chrome prompt.
+// The stored preference alone grants nothing without the browser permission.
+if (typeof RILL_STORE_BUILD === "undefined" && RillSession.available && byId("youtubeSession")) {
+const sessionToggle = byId("youtubeSession");
+async function loadSession() {
+  byId("session-row").hidden = byId("session-hint").hidden = false;
+  byId("media-note").textContent = "Public media. Rill uses your browser sign-in only for YouTube, and only if you turn it on below.";
+  sessionToggle.checked = await RillSession.enabled();
+  sessionToggle.disabled = false;
+}
+sessionToggle.addEventListener("change", async (event) => {
+  const on = sessionToggle.checked;
+  if (!event.isTrusted || sessionToggle.disabled || !RillSession.available) {
+    sessionToggle.checked = !on;
+    return;
+  }
+  sessionToggle.disabled = true;
+  byId("setting-error").textContent = "";
+  try {
+    if (on) {
+      if (!(await RillSession.turnOn()))
+        byId("setting-error").textContent = "Chrome didn’t grant access to your YouTube sign-in. Nothing was changed.";
+    } else {
+      await chrome.storage.local.set({ youtubeSession: false });
+      await chrome.permissions.remove({ permissions: ["cookies"] }).catch(() => {});
+      // Also delete the copy Rill saved on this computer.
+      const reply = await native({ action: "forget" }, 7000);
+      if (reply?.ok !== true)
+        byId("setting-error").textContent = "Turned off. Rill couldn’t confirm it deleted its saved copy. Open Rill and try again.";
+    }
+  } catch {
+    byId("setting-error").textContent = "Couldn’t save your preference. Try again.";
+  } finally {
+    sessionToggle.checked = await RillSession.enabled();
+    sessionOffer = !sessionToggle.checked;
+    sessionToggle.disabled = false;
+    render();
+  }
+});
+// One click from a blocked check: Chrome's prompt, then the check again.
+const offer = byId("enable-session");
+offer.textContent = RillSession.label;
+offer.addEventListener("click", async (event) => {
+  if (!event.isTrusted || offer.hidden || offer.disabled || sessionToggle.disabled) return;
+  offer.disabled = sessionToggle.disabled = true;
+  const on = await RillSession.turnOn().catch(() => false);
+  sessionToggle.checked = on;
+  sessionOffer = !on;
+  offer.disabled = sessionToggle.disabled = false;
+  if (on) {
+    blockedReason = "";
+    render();
+    void inspect();
+  } else {
+    feedback("Chrome didn’t grant access to your YouTube sign-in. Nothing was changed.");
+    render();
+  }
+});
+void loadSession().then(() => {
+  sessionOffer = !sessionToggle.checked;
+  render();
+});
+}
 
 void loadCapture();
 // The toolbar holds a fixed message only. Never store the file or its link.

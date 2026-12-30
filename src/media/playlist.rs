@@ -35,6 +35,7 @@ impl Tools {
     async fn discover(&self, url: &str) -> Result<Playlist> {
         self.verify().await?;
         let mut cmd = self.base_extractor();
+        let _jar = Self::sign_in(&mut cmd, url);
         cmd.args([
             "--yes-playlist",
             "--flat-playlist",

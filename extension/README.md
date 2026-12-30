@@ -77,7 +77,7 @@ Rill allows six seconds to check the file with the server. If that check times o
 
 Magnet links may include private tracker credentials. The right-click command sends the complete link to the local native host. The extension keeps the link and tracker details out of the fallback window, browser history and `rill://` requests.
 
-URLs can contain private query parameters. Rill receives no browser cookies or authorization headers. Links that need a signed-in browser session may fail. The extension uses `contextMenus` for right-click commands, `activeTab` for the toolbar, `nativeMessaging` for Rill, and `downloads` and `storage` for capture and its preferences. The optional page buttons use `scripting` to find supported posts, images and videos. They send a URL only when you choose an action. Turn off **Download buttons** to revoke that optional access.
+URLs can contain private query parameters. Rill receives no authorization headers. It receives browser cookies only after you turn on **Use my YouTube sign-in**, which requests the optional `cookies` permission for youtube.com and sends only YouTube cookies with YouTube videos you send to Rill. Turning it off removes the permission and deletes Rill's saved copy. Other links that need a signed-in browser session may fail. The extension uses `contextMenus` for right-click commands, `activeTab` for the toolbar, `nativeMessaging` for Rill, and `downloads` and `storage` for capture and its preferences. The optional page buttons use `scripting` to find supported posts, images and videos. They send a URL only when you choose an action. Turn off **Download buttons** to revoke that optional access.
 
 ## Manual checks
 

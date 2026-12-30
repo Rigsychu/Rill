@@ -137,8 +137,8 @@ Open **Settings → Appearance**. New installations start with Obsidian and **Ou
 
 ## Privacy and limits
 
-- The extension talks to the local Rill app through native messaging. It sends the addresses needed for a handoff. It does not import browser cookies or authorization headers. Links that rely on a signed-in session can fail.
-- Media tools support public videos, YouTube playlists and X posts. Available resolutions depend on the source. Protected media, live broadcasts and sign-in-only content are unsupported. Only download and share material you have permission to use.
+- The extension talks to the local Rill app through native messaging. It sends the addresses needed for a handoff. It does not import authorization headers. It reads browser cookies only if you turn on **Use my YouTube sign-in** in the bundled extension, and then only YouTube cookies for YouTube videos you send to Rill. Other links that rely on a signed-in session can fail.
+- Media tools support public videos, YouTube playlists and X posts. Available resolutions depend on the source. Protected media and live broadcasts are unsupported. Sign-in-only content is unsupported except for YouTube with the optional sign-in. Only download and share material you have permission to use.
 - A site may ask Rill for verification even when the same video plays in your signed-in browser. Rill makes its own request without your browser session.
 - Torrent peers and trackers can see your IP address even with uploads disabled. Rill supports BitTorrent v1 and hybrid magnets with a v1 hash.
 - Queue history and settings stay in your local profile. The screenshots above use sample files. Read the [extension privacy details](docs/PRIVACY.md) and the [desktop guide](docs/GUIDE.md#data-and-removal).
