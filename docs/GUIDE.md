@@ -134,6 +134,16 @@ Open **Details** to see how many mirrors matched. Rill measures incoming bytes a
 
 When one range slows down and no speed cap is active, a free connection can take over part of the remaining work. Saved bytes stay in place. Actual speed depends on the server, network and storage.
 
+## How Rill compares
+
+Choosing a download manager often comes down to what happens when a transfer slows down or a file needs repair. These examples compare documented features with workflows you can try in Rill's experimental 0.7.1 build. They aren't speed rankings or claims of exclusivity.
+
+| Familiar feature | What you can do in Rill |
+| --- | --- |
+| [IDM dynamically divides work between connections](https://www.internetdownloadmanager.com/support/segmentation.html) | See how a transfer is using its connections. **Download Doctor** reports splits and endgame races. On eligible transfers, **Shadow scheduler** shows an estimate based on different connection counts and **Adaptive memory** can reuse the result on your next download. |
+| [Free Download Manager offers scheduling, traffic controls and previews](https://www.freedownloadmanager.org/features.htm) | Set a **finish time** and see the average speed still needed. If you start a game, **Gaming mode** can ease off as HTTP delays rise. When you seek ahead in an eligible video, **Instant Play** prioritizes that part of the file. |
+| [aria2 combines sources and verifies chunks with Metalink](https://aria2.github.io/manual/en/html/README.html) | Give **Fusion** a trusted block map and a damaged or older copy. It can reuse matching blocks even when they've changed position, fill gaps from a direct link, mirrors or compatible peers, and save a separate verified copy. |
+
 ## Rill Labs
 
 The features in this section are available in the development build after 0.7.0. Open **… → Rill Labs** to change the optional experiments. All start off. Compare the result on your own transfers with **right-click → Download Doctor**. A server can impose a fixed speed limit regardless of connection count.
@@ -151,6 +161,14 @@ The features in this section are available in the development build after 0.7.0.
 
 The last route, gaming cap and HTTP delay in Download Doctor describe app-wide activity. For a direct download, open **New download → Mirrors & SHA-256 · Finish by** and enter a local time. You can also right-click a row to set, change or clear its deadline. Earlier deadlines take priority for free slots. Once the size is known, Rill paces the remaining bytes with 15% headroom and releases the pacing target in the last 30 seconds. Existing speed limits remain in effect. A deadline can't guarantee completion.
 
+### Read a live transfer
+
+Right-click an unfinished download and choose **Download Doctor**.
+
+- **Can it finish on time?** With 3.6 GB left and one hour to go, you need an average of 1 MB/s. Check **Average needed** against your current speed and file limit. If your limit is 500 KB/s, move the deadline or raise the limit. Rill won't override it.
+- **Would more connections help?** Enable **Shadow scheduler** before a large, uncapped direct download. Rill needs enough ranges and time to compare two connection counts. **Shadow estimate** uses those measurements without downloading a second copy. A short transfer may finish before a comparison is possible.
+- **Why did speed fall during a game?** Check **Added HTTP delay** and **Gaming cap**. A slow server can trigger the same response as a busy connection. Set the delay target to zero to turn off Gaming mode. Any speed limits you set separately still apply.
+
 ### Repair or update a file
 
 1. Obtain a trusted block map from the publisher, or use **… → Fusion & file repair → Create a block map** on a known-good copy. Rill writes a `.rillmap` next to the selected file. A map of an already damaged file would describe the damaged bytes.
@@ -163,6 +181,20 @@ The last route, gaming cap and HTTP delay in Download Doctor describe app-wide a
 - **Instant Play** appears on eligible in-progress MP4, M4V and WebM files from resumable HTTP or a single-file torrent. Use the row menu or Details. Seeking waits for written ranges or verified pieces. Whole-file checksum jobs wait until verification finishes. Playback depends on system codecs.
 - **… → Download recipes** stores reusable groups of up to 100 public HTTP(S) links with optional checksums and relative subfolders. Use stable links without credentials or temporary tokens. Rill accepts the query options `download=1` and `raw=1`. Optional ZIP extraction requires a matching SHA-256. It supports Stored and Deflate entries with limits of 10,000 entries, 4 GiB expanded and 200× expansion. Existing files are preserved. Deleting a recipe leaves its queued downloads in place.
 - **… → Rill LAN** sends a single selected file to another running instance on the same private IPv4 subnet. Choose the address, start sharing and send the 30-minute invitation privately. The first device to pair has exclusive access. The recipient reviews the name, size and checksum before choosing a folder. This encrypted transfer is separate from the queue. Keep both apps open for pause and resume. Stop sharing to revoke access.
+
+### Test the experiments locally
+
+After the [build setup](#build-and-test), run these commands from the project root. Use `python3` if that's your Python launcher.
+
+```sh
+cargo build --locked --example driver
+python -B tests/labs_soak.py
+python -B tests/adaptive_benchmark.py --compare-labs --cases uniform tail slowdown primary mirror --repeats 4
+```
+
+The [combined tests](../tests/labs_soak.py) delay server responses, change speed limits, restart transfers and check the resulting bytes. The [benchmark](../tests/adaptive_benchmark.py) alternates default runs with predictive splitting, endgame racing, disk-aware buffering and protocol selection enabled. Each run starts with a fresh queue. It uses a synthetic 64 MiB file on local servers. These timings can't predict your internet speed or establish a win over another app.
+
+For a smaller example, [the Fusion repair test](../tests/fusion_transfer.py) damages one 64 KiB block in a file of 448 KiB plus 23 bytes. It checks that the server receives just one request for that block, that the original remains unchanged and that the repaired file matches its SHA-256.
 
 ## Transfer settings and recovery
 
@@ -305,6 +337,8 @@ python -B tests/file_limits.py
 python -B tests/host_budget.py
 python -B tests/test_recovery.py
 python -B tests/adaptive_transfers.py
+python -B tests/http_labs.py
+python -B tests/fusion_transfer.py
 python -B tests/mirrors_recovery.py
 python -B tests/zip_selection.py
 python -B tests/torrent_fixture.py --self-test

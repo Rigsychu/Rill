@@ -17,6 +17,8 @@
   <strong><a href="https://github.com/Rigsychu/Rill/releases/latest/download/Rill-macOS-arm64.dmg">Mac (Apple silicon)</a></strong>
   &nbsp; · &nbsp;
   <strong><a href="https://github.com/Rigsychu/Rill/releases/latest/download/Rill-macOS-x64.dmg">Mac (Intel)</a></strong><br>
+  <a href="#what-sets-rill-apart">What sets Rill apart</a>
+  &nbsp; · &nbsp;
   <a href="#get-started">Portable builds</a>
   &nbsp; · &nbsp;
   <a href="#connect-your-browser">Browser setup</a>
@@ -30,9 +32,24 @@
 
 Already using Rill on Windows? In 0.6.1 or later, choose **Check for updates** in the left sidebar. Pause or finish active and queued downloads, then choose **Update and restart**. Read earlier changes offline in **More actions → Changelog**.
 
-Highlight links in Chrome, review them in Rill and [start five together](docs/GUIDE.md#start-five-downloads-together). Click a file to compare its speed with the total and see each connection. New installations use Obsidian and Outline icons.
+## What sets Rill apart
 
-Rill shares connections across files from the same server, waits out network outages and helps [refresh expired links](docs/GUIDE.md#transfer-settings-and-recovery). You can set a speed limit per file and get one completion summary for a batch. [See what changed](CHANGELOG.md).
+[![Rill Labs. Fusion reuses intact blocks and downloads only the gaps. Finish by shows the speed you need. Instant Play lets you seek ahead while downloading.](docs/images/rill-labs.png)](docs/GUIDE.md#how-rill-compares)
+
+**In our [repair test](tests/fusion_transfer.py), Rill downloaded just one 64 KiB block** to fix a damaged file. It reused all seven intact blocks, verified the new copy and left the original untouched.
+
+The features pictured above and listed below are in the **experimental 0.7.1 build**. Network experiments are off by default. If you're using **0.7.0**, you can already [refresh an expired link](docs/GUIDE.md#transfer-settings-and-recovery) without losing compatible partial data and [start five downloads together](docs/GUIDE.md#start-five-downloads-together) with a shared connection budget per server.
+
+| When you want to… | Try this in Rill |
+| --- | --- |
+| **Repair a damaged copy** | [Fusion](docs/GUIDE.md#repair-or-update-a-file) finds reusable blocks in an older file, even if they've moved. Supply a trusted `.rillmap` and a direct link. Rill can combine local blocks, mirrors and a matching torrent, then verify a new copy while keeping the original. |
+| **Have a file ready by morning** | Set **Finish by**. Rill adjusts the pace as bytes arrive. [Download Doctor](docs/GUIDE.md#read-a-live-transfer) shows the average speed you still need and warns when you're falling behind. Your speed limits stay in force. |
+| **See whether more connections help** | [Shadow scheduler](docs/GUIDE.md#read-a-live-transfer) compares measurements from the transfer already in progress. **Adaptive memory** can remember the useful count for that site for up to a week. |
+| **Keep a game responsive** | [Gaming mode](docs/GUIDE.md#rill-labs) backs off when HTTP responses slow down. You can watch the observed delay and resulting speed cap in Download Doctor. |
+| **Use a second network sparingly** | [Choose two connections](docs/GUIDE.md#rill-labs) and budget how many MiB Rill can explicitly request on the second one per session. This allowance doesn't cover all traffic on the device. |
+| **Jump ahead while a video downloads** | [Instant Play](docs/GUIDE.md#play-repeat-or-share) prioritizes the bytes at your new playback position on eligible HTTP videos and single-file torrents. Playback resumes when those bytes arrive. |
+
+[See how Rill compares with IDM, Free Download Manager and aria2](docs/GUIDE.md#how-rill-compares) · [Try the transfer tests](docs/GUIDE.md#test-the-experiments-locally)
 
 ## Get started
 
@@ -108,14 +125,7 @@ Every package includes the full extension. Load it once in Chrome, Edge or Heliu
 
 Rill starts with eight parallel range requests shared by files on the same site and three simultaneous files. Parallel transfers and resume depend on the server’s range support and file version. The queue waits through network outages detected by your system and resumes when connectivity returns. Each batch has one completion summary.
 
-## Transfer experiments in the source build
-
-Open the **…** menu to try [Rill Labs](docs/GUIDE.md#rill-labs), **Fusion & file repair**, **Download recipes** or **Rill LAN**. These features are in the development build. They aren't part of the 0.7.0 release.
-
-- **Right-click an unfinished file** for Download Doctor. See the measured connection count, disk writes, active limits and estimated speed needed to meet a deadline.
-- **Save bandwidth** by reusing verified blocks from an older copy. Fusion can combine a direct link, mirrors and an optional matching public torrent. It requires a trusted `.rillmap`.
-- **Watch while downloading** with Instant Play for eligible direct videos and single-file torrents. Seeking prioritizes the requested part.
-- **Tune a connection** with optional range splitting, mirror racing, protocol selection, secondary network budgets and latency-aware pacing. The experiments start off. Speed gains depend on your network, disk and sources.
+In experimental 0.7.1, open **… → [Download recipes](docs/GUIDE.md#play-repeat-or-share)** to save a recurring list with checksums, folders and optional verified ZIP extraction. To send a file directly to a nearby computer, choose **… → [Rill LAN](docs/GUIDE.md#play-repeat-or-share)** and share a private, 30-minute invitation.
 
 ## Videos and playlists
 

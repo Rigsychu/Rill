@@ -3,6 +3,7 @@
     python -B tests/adaptive_benchmark.py --driver .qa/baseline042/driver.exe
     python -B tests/adaptive_benchmark.py --requests --repeats 1
     python -B tests/adaptive_benchmark.py --cases primary mirror
+    python -B tests/adaptive_benchmark.py --compare-labs --cases uniform tail slowdown mirror
 
 Four connections normally drain two waves of four 8 MiB requests. In 'tail'
 only the original final range is slow. In 'slowdown' the first range becomes
@@ -150,7 +151,7 @@ def check_requests(q, origins, case, start, verbose):
     return detail
 
 
-def measure(driver, case, data, digest, verbose):
+def measure(driver, case, data, digest, verbose, labs=False):
     # Each sample gets new sockets, queue state, host limits and output. The
     # existing test harness disables proxies and bounds driver lifetime.
     with tempfile.TemporaryDirectory(prefix="rill-adaptive-run-") as temp, ExitStack() as stack:
@@ -173,7 +174,10 @@ def measure(driver, case, data, digest, verbose):
 
         q.start()
         try:
-            q.configure(connections=4, limit=0)
+            settings = {}
+            if labs:
+                settings["labs"] = dict(predictive=True, endgame=True, disk=True, protocols=True)
+            q.configure(connections=4, limit=0, **settings)
             start = perf_counter()
             job_id, = q.add(PATH, **options)
             job = q.wait_job(job_id, "completed")
@@ -197,6 +201,9 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=(*DEFAULT_CASES, "primary", "mirror"),
                         default=DEFAULT_CASES)
     parser.add_argument("--requests", action="store_true", help="print each origin's request log")
+    parser.add_argument("--compare-labs", action="store_true",
+                        help="Alternate default runs with predictive splitting, endgame racing, "
+                             "disk-aware buffering and protocol selection enabled")
     args = parser.parse_args()
     if args.repeats < 1 or not args.driver.is_file():
         parser.error("Supply an existing --driver and at least one repeat")
@@ -206,20 +213,24 @@ def main():
     print(f"Loopback only, {SIZE // MIB} MiB, four connections, 20 ms status polling. "
           f"Per response: fast {FAST // MIB}, slow {SLOW // MIB}, "
           f"mirror test primary {PRIMARY // MIB} MiB/s.\nPayload SHA-256 {digest}")
-    samples = {case: [] for case in args.cases}
+    modes = [False, True] if args.compare_labs else [False]
+    labels = {False: "default " if args.compare_labs else "", True: "Labs "}
+    samples = {(case, labs): [] for case in args.cases for labs in modes}
     with tempfile.TemporaryDirectory(prefix="rill-adaptive-") as temp:
         driver = shutil.copy(args.driver, Path(temp) / args.driver.name)
         print(f"Driver {args.driver} SHA-256 {hashlib.sha256(driver.read_bytes()).hexdigest()}", flush=True)
-        cases = list(samples)
+        cases = list(dict.fromkeys(args.cases))
         for run in range(1, args.repeats + 1):
             for case in cases:
-                elapsed, detail = measure(driver, case, data, digest, args.requests)
-                samples[case].append(elapsed)
-                print(f"Run {run} {case:8} {elapsed:.3f} s, {detail}, bytes OK", flush=True)
+                for labs in modes:
+                    elapsed, detail = measure(driver, case, data, digest, args.requests, labs)
+                    samples[case, labs].append(elapsed)
+                    print(f"Run {run} {case:8} {labels[labs]}{elapsed:.3f} s, {detail}, bytes OK", flush=True)
+            modes.reverse()
             cases = cases[1:] + cases[:1]
-    for case, times in samples.items():
+    for (case, labs), times in samples.items():
         mid = median(times)
-        print(f"{case:8} median {mid:.3f} s ({SIZE / MIB / mid:.2f} MiB/s), "
+        print(f"{case:8} {labels[labs]}median {mid:.3f} s ({SIZE / MIB / mid:.2f} MiB/s), "
               f"min {min(times):.3f}, max {max(times):.3f}, n={len(times)}")
 
 
