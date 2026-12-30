@@ -94,6 +94,20 @@ test("ignore foreign messages, invalid palettes, duplicate values and private wi
   assert.deepEqual(Object.keys(fixture({ incognito:true }).events), []);
 });
 
+test("startup and focus check the installed version using the existing theme ping", async () => {
+  const { context, chrome, events } = fixture();
+  const versions = [];
+  context.scheduleLocalUpdate = version => versions.push(version);
+  chrome.runtime.sendNativeMessage = async () => ({ ok: true, version: "1.2.3" });
+  events.startup();
+  events.timer();
+  await tick();
+  events.focus(10);
+  events.timer();
+  await tick();
+  assert.deepEqual(versions, ["1.2.3", "1.2.3"]);
+});
+
 test("focus refresh sends just a ping and a late reply cannot overwrite a popup change", async () => {
   const { events, requests, storage, chrome, sync } = fixture();
   events.focus(-1);

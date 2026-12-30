@@ -67,7 +67,7 @@ function worker(native = () => ({ ok: true })) {
     return result;
   }
   return {
-    chrome, menus, sent, windows, timers, logs, request, click: chrome.contextMenus.onClicked.emit,
+    ctx, chrome, menus, sent, windows, timers, logs, request, click: chrome.contextMenus.onClicked.emit,
     read(index = 0) {
       const { url } = windows[index];
       return request({ ticket: new URL(url).hash.slice(1) }, { id, url });
@@ -80,6 +80,55 @@ function worker(native = () => ({ ok: true })) {
     },
   };
 }
+
+test("a pending menu handoff delays a local extension reload until the reply arrives", async () => {
+  let finish, reloads = 0;
+  const w = worker(() => new Promise(resolve => { finish = resolve; }));
+  const next = { ...w.chrome.runtime.getManifest(), version: "12.0.1" };
+  w.ctx.fetch = async () => ({ ok: true, json: async () => next });
+  w.ctx.self = { clients: { matchAll: async () => [] } };
+  w.chrome.runtime.reload = () => reloads++;
+  const handoff = w.click(link(magnet), regular);
+  const msg = { type: "rill-local-update", desktop: next.version };
+  await w.request(msg, { id, url: "https://example.org/" });
+  assert.equal([...w.timers].some(t => t.ms === 1000), false);
+  await w.request(msg, { id, url: base + "popup.html" });
+  w.expire(1000);
+  await new Promise(setImmediate);
+  assert.equal(reloads, 0);
+  finish({ ok: true });
+  await handoff;
+  w.expire(2000);
+  await new Promise(setImmediate);
+  assert.equal(reloads, 1);
+});
+
+test("only newer, matching local packages qualify for automatic reload", async () => {
+  const w = worker();
+  const original = { ...w.chrome.runtime.getManifest(), version: "1.9.2" };
+  const installed = { ...original, version: "1.10.0" };
+  w.chrome.runtime.getManifest = () => original;
+  w.ctx.fetch = async (url, opts) => {
+    assert.equal(url, base + "manifest.json");
+    assert.equal(opts.cache, "no-store");
+    return { ok: true, json: async () => installed };
+  };
+  assert.equal(await w.ctx.hasLocalUpdate("1.10.0"), true);
+  assert.equal(await w.ctx.hasLocalUpdate("1.10.1"), false);
+  for (const version of ["1.9.2", "1.9.1", "1.9", "1.65536.0", "1.10.x", "1.10.0.1.2"]) {
+    installed.version = version;
+    assert.equal(await w.ctx.hasLocalUpdate(version), false);
+  }
+  installed.version = "1.10.0";
+  installed.key = "different";
+  assert.equal(await w.ctx.hasLocalUpdate(installed.version), false);
+  installed.key = original.key;
+  w.chrome.extension.inIncognitoContext = true;
+  assert.equal(await w.ctx.hasLocalUpdate(installed.version), false);
+  w.chrome.extension.inIncognitoContext = false;
+  original.update_url = "https://example.org/updates";
+  assert.equal(await w.ctx.hasLocalUpdate(installed.version), false);
+});
 
 async function handoff(data) {
   const elements = {}, opened = [], copied = [];

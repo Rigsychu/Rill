@@ -7,7 +7,7 @@ import tempfile
 from desktop_driver import ROOT, sync_playwright
 
 
-def run():
+def run(*, focus=False):
     version = json.loads((ROOT/"extension/manifest.json").read_text("utf-8"))["version"]
     with tempfile.TemporaryDirectory(prefix="rill-update-", ignore_cleanup_errors=True) as tmp, sync_playwright() as pw:
         base = Path(tmp)
@@ -38,20 +38,36 @@ def run():
             if dev_mode.get_attribute("aria-checked") != "true":
                 dev_mode.click()
             manager.locator('#devMode[aria-checked="true"]').wait_for(timeout=5000)
-            old = ctx.new_page()
-            old.set_default_timeout(6000)
-            old.goto(url)
-            old.locator("#connection[data-state=online]").wait_for()
-            assert old.locator("#update").is_hidden()
-            assert old.evaluate("chrome.runtime.getManifest().version") == "0.3.1"
+            if not focus:
+                old = ctx.new_page()
+                old.set_default_timeout(6000)
+                old.goto(url)
+                old.locator("#connection[data-state=online]").wait_for()
+                assert old.locator("#update").is_hidden()
+                assert old.evaluate("chrome.runtime.getManifest().version") == "0.3.1"
             worker.evaluate("chrome.storage.local.set({capture:false,captureMinMB:5})")
             manifest["version"] = version
             file.write_text(json.dumps(manifest),encoding="utf-8")
-            old.reload()
-            old.locator("#apply-update").wait_for()
-            old.locator("#apply-update").evaluate("e=>e.click()")
-            assert old.evaluate("chrome.runtime.getManifest().version") == "0.3.1"
-            old.locator("#apply-update").click(no_wait_after=True)
+            if focus:
+                # A real window focus event should suffice without opening the toolbar.
+                worker.evaluate("""async version => {
+                    chrome.runtime.sendNativeMessage = async () => ({ok:true, version});
+                    await chrome.windows.create({url:'about:blank', focused:true});
+                }""", version)
+            else:
+                old.reload()
+                old.locator("#connection[data-state=online]").wait_for()
+                old.wait_for_timeout(1600)
+                assert old.locator("#update").is_hidden()
+                assert worker.evaluate("updateTarget") == version
+                assert old.evaluate("chrome.runtime.getManifest().version") == "0.3.1"
+                # Closing the popup must not discard a one-shot download exception.
+                worker.evaluate("chrome.storage.session.set({keepNext:true})")
+                old.close()
+                manager.wait_for_timeout(2500)
+                assert worker.evaluate("chrome.runtime.getManifest().version") == "0.3.1"
+                assert worker.evaluate("chrome.storage.session.get('keepNext')") == {"keepNext":True}
+                worker.evaluate("chrome.storage.session.remove('keepNext')")
             # Chrome can restart the existing worker target in place. A fresh
             # popup at the original ID must report the new runtime version.
             manager.locator("extensions-item").filter(has_text=version).wait_for(timeout=8000)
@@ -62,10 +78,12 @@ def run():
             prefs = current.evaluate("chrome.storage.local.get(['capture','captureMinMB'])")
             assert prefs == {"capture":False, "captureMinMB":5}, prefs
             assert current.locator("#update").is_hidden()
-            print("One-click unpacked extension update passed. Browser ID and saved preferences preserved.")
+            trigger = "browser focus" if focus else "popup close and one-shot exception"
+            print(f"Automatic update passed on {trigger}. ID and preferences preserved.")
         finally:
             ctx.close()
 
 
 if __name__ == "__main__":
     run()
+    run(focus=True)

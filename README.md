@@ -87,7 +87,7 @@ Every package includes the full extension. Load it once in Chrome, Edge or Heliu
 
 **Why does Chrome show “Cancelled”?** Rill pauses an eligible browser transfer, checks the link and saves the job. Once Rill confirms, the extension cancels Chrome’s copy. If confirmation fails, it tries to resume in the browser. Check both queues before retrying.
 
-**Already connected?** After updating the files, choose **Apply update** in the extension popup or **Reload** on the extensions page, then refresh open media tabs. See the [extension guide](extension/README.md) for permissions and troubleshooting.
+**Already connected?** The bundled extension picks up desktop updates when you return to the browser and the extension is idle. Older copies may need **Apply update** or **Reload** once. Refresh open media tabs to reconnect their buttons. See the [extension guide](extension/README.md) for details.
 
 ## Manage a busy queue
 

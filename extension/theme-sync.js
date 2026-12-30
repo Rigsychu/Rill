@@ -72,6 +72,7 @@
     const version = ++revision;
     try {
       const result = await chrome.runtime.sendNativeMessage("com.rill.downloads", { action: "ping" });
+      if (result?.ok && result.version) globalThis.scheduleLocalUpdate?.(result.version);
       if (result?.ok && result.appearance) return await save(result.appearance, version);
     } catch { /* The desktop can be installed later. Keep the last good theme. */ }
     const local = (await chrome.storage.local.get(key))[key];

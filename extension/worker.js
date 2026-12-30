@@ -16,6 +16,51 @@ const mediaPages = [
 ];
 const handoffPage = chrome.runtime.getURL("handoff.html");
 const pending = new Map();
+let menuRequests = 0;
+
+// Reuse the desktop ping on browser startup, focus and popup open. The
+// desktop updater installs the files. Chrome only needs to reload them.
+let updateTimer, updateTarget;
+function scheduleLocalUpdate(desktop) {
+  if (typeof RILL_STORE_BUILD !== "undefined" || chrome.extension?.inIncognitoContext) return;
+  clearTimeout(updateTimer);
+  updateTarget = desktop;
+  if (desktop === chrome.runtime.getManifest().version) return;
+  updateTimer = setTimeout(() => void reloadWhenIdle(desktop, 10), 1000);
+}
+
+async function reloadWhenIdle(desktop, attempts) {
+  if (desktop !== updateTarget || !(await hasLocalUpdate(desktop))) return;
+  try {
+    // A reload clears session storage and disconnects native messages.
+    // Check again after the last await, before yielding to another event.
+    const changes = pageChanges;
+    await changes;
+    const [{ keepNext, pageGrantUntil }, views] = await Promise.all([
+      chrome.storage.session.get(["keepNext", "pageGrantUntil"]),
+      self.clients.matchAll({ type: "window", includeUncontrolled: true }),
+    ]);
+    if (desktop !== updateTarget || keepNext) return;
+    if (pageGrantUntil > Date.now() || changes !== pageChanges || views.length || RillCapture.busy() ||
+        menuRequests || pageRequests || pending.size) {
+      // A long-lived view can outlast the worker. The next ping retries.
+      if (attempts > 0) {
+        clearTimeout(updateTimer);
+        updateTimer = setTimeout(() => void reloadWhenIdle(desktop, attempts - 1), 2000);
+      }
+      return;
+    }
+    updateTarget = undefined;
+    chrome.runtime.reload();
+  } catch { /* Keep the current worker until a later successful check. */ }
+}
+
+chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (message?.type !== "rill-local-update" || sender.id !== chrome.runtime.id ||
+      sender.url !== pagePopup || sender.tab?.incognito || typeof message.desktop !== "string") return;
+  scheduleLocalUpdate(message.desktop);
+  reply({ scheduled: true });
+});
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
@@ -70,6 +115,8 @@ async function syncException() {
 chrome.runtime.onStartup.addListener(() => void syncException());
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.capture) void syncException();
+  if (area === "session" && changes.keepNext?.oldValue && !changes.keepNext.newValue && updateTarget)
+    scheduleLocalUpdate(updateTarget);
 });
 
 function selectedAddress(info) {
@@ -296,6 +343,15 @@ async function sendForReview(message) {
 }
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  menuRequests++;
+  try {
+    await handleMenu(info, tab);
+  } finally {
+    menuRequests--;
+  }
+});
+
+async function handleMenu(info, tab) {
   if (info.menuItemId === "keep-next") {
     await RillCapture.oneShot(info.checked === true);
     return;
@@ -319,7 +375,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
   // Neither a magnet nor a host error that may echo private trackers goes to the popup.
   return showHandoff(web ? { url, error } : { notice: "magnet" }, tab?.incognito ?? false);
-});
+}
 
 async function showHandoff(data, incognito) {
   // Keep signed addresses out of the popup URL and browser history.

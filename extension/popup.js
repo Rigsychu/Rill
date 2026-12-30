@@ -175,23 +175,22 @@ async function connect() {
   if (reply?.running) void observeQueue();
 }
 
-// An unpacked extension can keep its old worker after Rill replaces the
-// bundled files. Offer Chrome's own Reload only if that exact new version is
-// already present locally. No download, extra permission or remote code.
+// The worker can wait for this popup and pending handoffs to finish. Keep
+// the original button for a browser still running a pre-auto-update worker.
 async function checkLocalUpdate(desktop) {
-  const current = chrome.runtime.getManifest();
-  if (current.version === desktop || chrome.extension?.inIncognitoContext || current.update_url) return;
+  if (!(await hasLocalUpdate(desktop))) return;
   try {
-    const file = await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" });
-    if (!file.ok) return;
-    const installed = await file.json();
-    const parts = /^\d+(?:\.\d+){1,3}$/;
-    if (!current.key || installed.key !== current.key || installed.version !== desktop ||
-        !parts.test(desktop) || !parts.test(current.version)) return;
-    const previous = current.version.split(".").map(Number);
-    const change = desktop.split(".").map((v, i) => Number(v) - (previous[i] || 0)).find(n => n);
-    if (change > 0) byId("update").hidden = false;
-  } catch { /* A matching or unavailable package needs no action. */ }
+    const request = { type: "rill-local-update", desktop };
+    const reply = await chrome.runtime.sendMessage(request);
+    if (reply?.scheduled) {
+      // The popup can stay open longer than the worker's idle lifetime.
+      window.addEventListener("pagehide", () => {
+        void chrome.runtime.sendMessage(request).catch(() => {});
+      }, { once: true });
+      return;
+    }
+  } catch { /* An older worker may have no listener. */ }
+  byId("update").hidden = false;
 }
 
 byId("apply-update").addEventListener("click", event => {

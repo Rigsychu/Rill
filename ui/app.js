@@ -2412,7 +2412,7 @@
         <div class="flex">
           <div class="grow"><strong class="subheading" id="bridge-heading">${links.connected ? "Extension detected" : "Connect your browser"}</strong>
             <p id="setup-status" role="status">${links.connected
-              ? "Updating? Open Rill in the toolbar and choose Apply update, or reload it on the extensions page. Refresh your tabs."
+              ? "The bundled extension updates automatically when idle. Older copies may need Reload once on the extensions page."
               : "For Chrome and Helium, setup enables the bridge, copies the extensions page address and shows the folder in " + manager + "."}</p>
           </div>
           <button class="${links.store ? "secondary" : "primary"}" id="setup-chrome">${label("chrome", links.connected ? "Set up again" : "Set up Chrome")}</button>

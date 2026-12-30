@@ -20,7 +20,11 @@ On macOS, the bundled folder is `Rill.app/Contents/Resources/extension`. In Find
 
 If you move Rill, run setup again and load the extension from the new location. Before removing Rill, disable the native bridge and optional link handler in the desktop app, then remove the extension in your browser. On macOS the system may still open the app for `rill://` links while it is installed. Rill declines those links while the handler is off.
 
-After a local update, open the toolbar popup and choose **Apply update**. If that button is missing, click **Reload** for Rill on the extensions page. Refresh affected tabs. The extension keeps its saved preferences.
+## Updates
+
+After Rill updates in place, return to your browser. The bundled extension checks the local files on browser startup, when you switch back to the browser and when you open the popup. It reloads automatically once the popup is closed and handoffs have finished. It keeps saved preferences and waits for **Keep next download in Chrome** to be used or cleared. Refresh already open media tabs if their buttons stop responding.
+
+When upgrading from an older copy, you may need **Apply update** in the toolbar popup or **Reload** on the extensions page once to activate automatic updates. The Chrome Web Store edition follows the browser’s own update schedule.
 
 ## Match the desktop theme
 

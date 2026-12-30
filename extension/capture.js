@@ -251,5 +251,5 @@ const RillCapture = (() => {
     }
   });
 
-  return { oneShot };
+  return { oneShot, busy: () => active.size > 0 };
 })();

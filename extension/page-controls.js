@@ -257,6 +257,7 @@ async function sendPageMedia(message, origin) {
   return { ok: true, title, heights };
 }
 
+let pageRequests = 0;
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender?.id !== chrome.runtime.id) return;
   if (message?.type === "rill-pages" && sender.url === pagePopup) {
@@ -278,8 +279,9 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     reply({ ok: false, error: "Choose a public image, video or post." });
     return;
   }
+  pageRequests++;
   sendPageMedia(request, origin).then(reply, () =>
     reply({ ok: false, error: "No confirmation from Rill. Check the app before trying again." }),
-  );
+  ).finally(() => { pageRequests--; });
   return true;
 });

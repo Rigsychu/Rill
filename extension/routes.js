@@ -1,5 +1,27 @@
 "use strict";
 const maxLinkLength = 16 * 1024;
+
+// Only the matching desktop package may supply a newer unpacked extension.
+// Never use an address or code supplied by the host or a web page.
+async function hasLocalUpdate(desktop) {
+  if (typeof RILL_STORE_BUILD !== "undefined" || chrome.extension?.inIncognitoContext) return false;
+  const current = chrome.runtime.getManifest();
+  if (!current.key || current.update_url || current.version === desktop) return false;
+  const valid = v => typeof v === "string" && /^(?:0|[1-9]\d{0,4})(?:\.(?:0|[1-9]\d{0,4})){1,3}$/.test(v) &&
+    v.split(".").every(n => Number(n) <= 65535);
+  if (!valid(desktop) || !valid(current.version)) return false;
+  const previous = current.version.split(".").map(Number);
+  const change = desktop.split(".").map((v, i) => Number(v) - (previous[i] || 0)).find(n => n);
+  if (!(change > 0)) return false;
+  try {
+    const file = await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" });
+    if (!file.ok) return false;
+    const installed = await file.json();
+    return installed.version === desktop && installed.key === current.key &&
+      installed.name === current.name && !installed.update_url && installed.manifest_version === 3;
+  } catch { return false; }
+}
+
 const slowCaptureNotice = "Rill couldn’t check a file in time. Chrome resumed the download.";
 // The Web Store build removes the bundled YouTube routes at build time. The
 // remaining exclusions also cover manually pasted links and CDN media.

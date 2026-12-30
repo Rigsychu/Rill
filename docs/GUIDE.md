@@ -43,7 +43,7 @@ Rill looks in `~/.local/bin`, `~/.deno/bin`, `/opt/homebrew/bin`, `/usr/local/bi
 
 1. Open Rill. The browser extension is optional.
 2. In **Browser extension**, click **Set up Chrome** (also for Helium) or **Set up Edge instead**. Rill registers the bridge for your account, copies the extensions page address, and shows the extension folder in your file manager. On macOS it lives in `Rill.app/Contents/Resources/extension`. Browsers installed in containers may lack access to the local host.
-3. Paste the address into the browser and press **Enter**. Turn on **Developer mode** and drag the selected folder onto the page. You can also click **Load unpacked** and select that folder. Chrome requires this step for the local build. If it’s already loaded from this folder, choose **Apply update** in Rill’s toolbar popup or **Reload** on its extensions-page card. Refresh your open tabs.
+3. Paste the address into the browser and press **Enter**. Turn on **Developer mode** and drag the selected folder onto the page. You can also click **Load unpacked** and select that folder. Chrome requires this step for the local build. An older installation may need **Apply update** in Rill’s toolbar popup or **Reload** on its extensions-page card once to enable automatic updates.
 4. Pin Rill and open its toolbar popup. **Connected** confirms the bridge works. If the extension is already installed, you can register the bridge manually under **Browser extension → Enable browser integration**. **Take over downloads** starts enabled. Turn on **Download buttons** if you want to save videos and pictures directly from a page.
 
 Press **Ctrl+N** for **New download**, **Ctrl+V** to paste from the clipboard, or **Ctrl+O** to import a UTF-8 text list. Use one HTTP or HTTPS link per line. Rill deduplicates links within a batch.
@@ -85,7 +85,9 @@ The desktop contacts [GitHub’s public release API](https://docs.github.com/en/
 
 **Manual updates for 0.6.0 and earlier**. Exit Rill with **Ctrl+Q** and wait for it to close. The installer leaves existing installations alone. To install again at the same location, keep a backup of your old program folder under a different name, then run setup and choose the same media option. Keep `%LOCALAPPDATA%\Rill` in place for your queue and settings. For a portable copy, extract the new ZIP to a clean folder.
 
-If the program moved, open the new Rill and enable browser integration again. For the unpacked extension in the same folder, choose **Apply update** in the toolbar popup or **Reload** on the browser’s extensions page, then refresh your tabs. If you moved to a new folder, remove the old unpacked extension and load the current one. Use desktop and extension versions 0.6.0 or later together for **Send selected links to Rill** and **Remember source pages**.
+The bundled extension checks for matching local updates when the browser starts, regains focus or opens the Rill popup. Close the popup and let pending handoffs finish so it can reload automatically. Refresh existing tabs if their download buttons need to reconnect. The Chrome Web Store edition updates through the browser.
+
+If the program moved, open the new Rill and enable browser integration again. If you moved to a new folder, remove the old unpacked extension and load the current one. Use desktop and extension versions 0.6.0 or later together for **Send selected links to Rill** and **Remember source pages**.
 
 ## Automatic folders
 
