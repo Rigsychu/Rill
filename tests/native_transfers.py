@@ -14,7 +14,7 @@ import torrent_fixture
 SUITES = (
     "test_queue", "connectivity", "file_limits", "host_budget", "test_recovery",
     "adaptive_transfers", "connection_tuning", "mirrors_recovery", "mirror_selection",
-    "zip_selection", "torrent_selection", "torrent_transfer",
+    "zip_selection", "torrent_selection", "torrent_transfer", "http_labs", "fusion_transfer",
 )
 
 

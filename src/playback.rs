@@ -1,8 +1,9 @@
-//! Stream a completed queue item to the desktop's own media element. The URL
+//! Stream a queue item to the desktop's own media element. The URL
 //! contains only a job ID, never a local path. No player process or HTTP port.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rill::{
     engine::{Command, Service},
+    http::instant::Reader,
     model::{Job, Status},
     shell,
 };
@@ -11,6 +12,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
     sync::Arc,
+    time::Duration,
 };
 use tokio::{runtime::Handle, sync::Semaphore};
 use uuid::Uuid;
@@ -26,6 +28,7 @@ pub struct Player {
     runtime: Handle,
     service: Service,
     reads: Arc<Semaphore>,
+    waits: Arc<Semaphore>,
 }
 
 impl Player {
@@ -34,6 +37,7 @@ impl Player {
             runtime,
             service,
             reads: Arc::new(Semaphore::new(2)),
+            waits: Arc::new(Semaphore::new(12)),
         }
     }
 
@@ -44,11 +48,35 @@ impl Player {
         };
         let service = self.service.clone();
         let reads = self.reads.clone();
+        let waits = self.waits.clone();
         self.runtime.spawn(async move {
             let result = async {
-                let _slot = reads.acquire().await?;
-                let job: Job = serde_json::from_value(service.call(Command::Target { id }).await?)?;
+                let _pending = waits.try_acquire()?;
+                let mut job: Job =
+                    serde_json::from_value(service.call(Command::Target { id }).await?)?;
+                if matches!(job.status, Status::Downloading | Status::Verifying) {
+                    if job.status == Status::Downloading
+                        && let Ok(response) = tokio::time::timeout(
+                            Duration::from_secs(45),
+                            serve_active(&job, &reads, &req),
+                        )
+                        .await?
+                    {
+                        return Ok(response);
+                    }
+                    // The writer can retire between a request and its read.
+                    // Allow the queue to publish the complete file, then use
+                    // the normal completed-file checks. Never guess its path.
+                    for _ in 0..10 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        job = serde_json::from_value(service.call(Command::Target { id }).await?)?;
+                        if !matches!(job.status, Status::Downloading | Status::Verifying) {
+                            break;
+                        }
+                    }
+                }
                 ensure!(job.status == Status::Completed, "Unfinished file");
+                let _slot = reads.acquire().await?;
                 tokio::task::spawn_blocking(move || {
                     let path = job.path();
                     let file = shell::local_file(&path)?;
@@ -64,6 +92,42 @@ impl Player {
             responder.respond(result.unwrap_or_else(|_| missing()));
         });
     }
+}
+
+// Waiting for a seek must not block a second seek, a metadata request, or
+// the final file's decoder. The caller bounds concurrent waits and duration.
+async fn serve_active(
+    job: &Job,
+    reads: &Semaphore,
+    req: &Request<Vec<u8>>,
+) -> Result<Response<Vec<u8>>> {
+    let len = job.total.filter(|n| *n > 0).context("Unknown length")?;
+    let kind = mime(&job.path()).context("Unsupported media type")?;
+    let interval = bounds(req, len);
+    let reader =
+        Reader::open(job, interval.map_or(0, |(start, _)| start)).context("Preview unavailable")?;
+    let Some((start, end)) = interval.filter(|_| req.method() != Method::HEAD) else {
+        return respond(kind, len, req, |_, _| anyhow::bail!("Unexpected read"));
+    };
+    let requested = end - start + 1;
+    if job.torrent.is_some() {
+        let data = reader
+            .torrent_bytes(start, requested.min(256 * 1024) as usize)
+            .await?;
+        return respond(kind, len, req, |_, _| Ok(data));
+    }
+    while reader.active() && reader.available(start) < requested.min(64 * 1024) {
+        tokio::time::sleep(Duration::from_millis(85)).await;
+    }
+    ensure!(reader.active(), "Preview stopped");
+    let _slot = reads.acquire().await?;
+    let request = req.clone();
+    tokio::task::spawn_blocking(move || {
+        respond(kind, len, &request, |start, count| {
+            reader.read(start, reader.available(start).min(count) as usize)
+        })
+    })
+    .await?
 }
 
 fn missing() -> Response<Vec<u8>> {
@@ -132,6 +196,27 @@ fn serve_file(path: &Path, expected: u64, req: &Request<Vec<u8>>) -> Result<Resp
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     ensure!(len > 0 && len == expected, "Media length changed");
+    respond(kind, len, req, |start, count| {
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = vec![0; count as usize];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+fn bounds(req: &Request<Vec<u8>>, len: u64) -> Option<(u64, u64)> {
+    match req.headers().get("range") {
+        Some(h) => h.to_str().ok().and_then(|r| range(r, len)),
+        None => Some((0, len.min(CHUNK) - 1)),
+    }
+}
+
+fn respond(
+    kind: &str,
+    len: u64,
+    req: &Request<Vec<u8>>,
+    read: impl FnOnce(u64, u64) -> Result<Vec<u8>>,
+) -> Result<Response<Vec<u8>>> {
     let mut reply = Response::builder()
         .header("Content-Type", kind)
         .header("Accept-Ranges", "bytes")
@@ -141,31 +226,47 @@ fn serve_file(path: &Path, expected: u64, req: &Request<Vec<u8>>) -> Result<Resp
     if req.method() == Method::HEAD {
         return Ok(reply.header("Content-Length", len).body(Vec::new())?);
     }
-    let header = req.headers().get("range");
-    let bounds = match header {
-        Some(h) => h.to_str().ok().and_then(|r| range(r, len)),
-        None => Some((0, len.min(CHUNK) - 1)),
-    };
-    let Some((start, end)) = bounds else {
+    let Some((start, end)) = bounds(req, len) else {
         return Ok(reply
             .status(StatusCode::RANGE_NOT_SATISFIABLE)
             .header("Content-Range", format!("bytes */{len}"))
             .body(Vec::new())?);
     };
-    if header.is_some() || end + 1 < len {
+    let bytes = read(start, end - start + 1)?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() as u64 <= end - start + 1,
+        "Invalid read"
+    );
+    let end = start + bytes.len() as u64 - 1;
+    if req.headers().contains_key("range") || end + 1 < len {
         reply = reply
             .status(StatusCode::PARTIAL_CONTENT)
             .header("Content-Range", format!("bytes {start}-{end}/{len}"));
     }
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = vec![0; (end - start + 1) as usize];
-    file.read_exact(&mut bytes)?;
     Ok(reply.header("Content-Length", bytes.len()).body(bytes)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_reply_exposes_only_the_available_prefix() -> Result<()> {
+        let request = Request::get("/").header("range", "bytes=5-").body(vec![])?;
+        let response = respond("video/mp4", 100, &request, |start, count| {
+            assert_eq!((start, count), (5, 95));
+            Ok(vec![4; 10])
+        })?;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()["content-range"], "bytes 5-14/100");
+        assert_eq!(response.headers()["content-length"], "10");
+        assert!(respond("video/mp4", 100, &request, |_, _| Ok(vec![0; 96])).is_err());
+        let head = Request::head("/").body(vec![])?;
+        let metadata = respond("video/mp4", 100, &head, |_, _| panic!())?;
+        assert_eq!(metadata.headers()["content-length"], "100");
+        assert!(metadata.body().is_empty());
+        Ok(())
+    }
 
     #[test]
     fn ranges_handle_seeks_suffixes_and_large_files() {

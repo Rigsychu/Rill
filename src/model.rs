@@ -82,9 +82,43 @@ pub enum FileIcons {
     Violet,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Labs {
+    pub memory: bool,
+    pub predictive: bool,
+    pub endgame: bool,
+    pub disk: bool,
+    pub shadow: bool,
+    pub protocols: bool,
+    pub interfaces: Vec<String>,
+    pub secondary_mib: u32,
+    /// Target additional round trip delay. Zero disables latency control.
+    pub gaming_ms: u32,
+}
+
+impl Labs {
+    fn valid(&self) -> bool {
+        (self.gaming_ms == 0 || (5..=250).contains(&self.gaming_ms))
+            && (self.interfaces.is_empty()
+                || (self.interfaces.len() == 2
+                    && self.secondary_mib > 0
+                    && self.interfaces[0] != self.interfaces[1]
+                    && self.interfaces.iter().all(|s| {
+                        s.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+                            !ip.is_unspecified()
+                                && !ip.is_loopback()
+                                && !ip.is_multicast()
+                                && ip.to_string() == *s
+                        })
+                    })))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    pub labs: Labs,
     pub folder: PathBuf,
     pub rules: Vec<crate::routing::Rule>,
     pub concurrent: usize,
@@ -108,6 +142,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             folder: destination::default_folder(),
+            labs: Labs::default(),
             rules: Vec::new(),
             concurrent: 3,
             connections: 8,
@@ -185,6 +220,11 @@ impl Settings {
             };
         }
         read!(folder);
+        read!(labs);
+        if !settings.labs.valid() {
+            settings.labs = Labs::default();
+            adjusted = true;
+        }
         if let Some(raw) = value.get("rules") {
             let (rules, repaired) = crate::routing::restore(raw);
             settings.rules = rules;
@@ -237,6 +277,10 @@ impl Settings {
         destination::validate(&self.folder)
     }
     pub fn validate_limits(&self) -> Result<()> {
+        ensure!(
+            self.labs.valid(),
+            "Check your latency target, network interfaces and data budget"
+        );
         crate::routing::check_syntax(&self.rules)?;
         ensure!(
             (1..=MAX_CONCURRENT).contains(&self.concurrent),
@@ -293,6 +337,8 @@ impl Status {
 #[derive(Default, Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Add {
+    pub fusion: Option<crate::fusion::Plan>,
+    pub deadline: Option<u64>,
     pub urls: String,
     pub batch_limit: Option<usize>,
     pub filenames: BTreeMap<String, String>,
@@ -344,6 +390,14 @@ pub struct Batch {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fusion: Option<crate::fusion::Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extract_zip: bool,
     pub id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<Batch>,
@@ -523,7 +577,7 @@ fn normalize_mirrors(url: &str, mirrors: &[String]) -> Result<Vec<String>> {
 }
 
 impl Add {
-    pub fn prepare(self, settings: &Settings) -> Result<Vec<Job>> {
+    pub fn prepare(mut self, settings: &Settings) -> Result<Vec<Job>> {
         let torrent = crate::torrent::draft(&self.urls, self.torrent_ticket, self.torrent_files)?;
         let urls = if let Some(item) = &torrent {
             ensure!(
@@ -584,7 +638,7 @@ impl Add {
                 "Choose a valid Windows file name without a path"
             );
         }
-        let expected = self
+        let mut expected = self
             .sha256
             .as_deref()
             .filter(|s| !s.trim().is_empty())
@@ -600,6 +654,31 @@ impl Add {
             && self.quality.is_none()
             && !quality::supported(&urls[0])
             && self.media.is_none();
+        let mut mapped_size = None;
+        if let Some(plan) = &mut self.fusion {
+            ensure!(
+                direct && self.zip.is_none() && self.capture.is_none(),
+                "Fusion needs a single direct file link"
+            );
+            let summary = plan.pin()?;
+            ensure!(
+                expected.as_ref().is_none_or(|h| h == &summary.sha256),
+                "The checksum doesn't match the block map"
+            );
+            expected = Some(summary.sha256);
+            mapped_size = Some(summary.size);
+        }
+        if let Some(deadline) = self.deadline {
+            ensure!(
+                deadline > self.scheduled.unwrap_or_default().max(now())
+                    && deadline <= 253_402_300_799_000,
+                "Choose a deadline after the start time"
+            );
+            ensure!(
+                direct && self.zip.is_none(),
+                "Choose a single direct download for deadline mode"
+            );
+        }
         ensure!(
             mirrors.is_empty() || direct,
             "Mirrors require one direct file link"
@@ -713,6 +792,10 @@ impl Add {
                     .map(|z| z.compressed)
                     .or_else(|| torrent.as_ref().and_then(|t| t.size));
                 Ok(Job {
+                    fusion: self.fusion.clone(),
+                    deadline: self.deadline,
+                    recipe_root: None,
+                    extract_zip: false,
                     id: Uuid::new_v4(),
                     batch,
                     speed_limit: self.speed_limit,
@@ -732,7 +815,7 @@ impl Add {
                     finished: None,
                     retry_at: None,
                     done: 0,
-                    total,
+                    total: mapped_size.or(total),
                     speed: 0,
                     eta: None,
                     error: None,

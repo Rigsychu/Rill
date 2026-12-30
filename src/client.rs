@@ -1,8 +1,8 @@
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
 use anyhow::Context;
 use reqwest::{
-    Client, Url,
+    Client, ClientBuilder, Url, Version,
     header::{ACCEPT_ENCODING, HeaderMap, HeaderValue},
     redirect::Policy,
 };
@@ -38,6 +38,12 @@ pub(crate) fn direct_client() -> Option<&'static Client> {
 }
 
 fn with_redirects(redirects: Policy) -> anyhow::Result<Client> {
+    builder(redirects)
+        .build()
+        .context("Could not initialize Rill's HTTP client")
+}
+
+fn builder(redirects: Policy) -> ClientBuilder {
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 
@@ -62,8 +68,54 @@ fn with_redirects(redirects: Policy) -> anyhow::Result<Client> {
         .tcp_keepalive(Duration::from_secs(30))
         .pool_idle_timeout(Duration::from_secs(60))
         .pool_max_idle_per_host(4)
-        .build()
-        .context("Could not initialize Rill's HTTP client")
+}
+
+/// Only for a final URL already approved for a range. No redirect or
+/// transparent request replay may spend a second allocation on this route.
+pub(crate) fn range_client(
+    local: IpAddr,
+    _device: Option<&str>,
+    version: Version,
+) -> Option<Client> {
+    let client = builder(Policy::none())
+        .local_address(local)
+        .retry(reqwest::retry::never());
+    // A source IP alone may still follow the default route on a weak host.
+    // Where supported, also constrain the TCP socket to the chosen device.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let client = match _device {
+        Some(name) => client.interface(name),
+        None => client,
+    };
+    match version {
+        Version::HTTP_11 => client.http1_only(),
+        Version::HTTP_2 => client.use_rustls_tls().http2_prior_knowledge(),
+        #[cfg(feature = "http3")]
+        Version::HTTP_3 => client
+            .use_rustls_tls()
+            .http3_prior_knowledge()
+            .dns_resolver(std::sync::Arc::new(Family(local))),
+        _ => return None,
+    }
+    .build()
+    .ok()
+}
+
+// Hyper filters TCP destinations by local address. QUIC has its own
+// resolver path and can otherwise try IPv4 on a dual-stack IPv6 socket.
+#[cfg(feature = "http3")]
+struct Family(IpAddr);
+
+#[cfg(feature = "http3")]
+impl reqwest::dns::Resolve for Family {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let v4 = self.0.is_ipv4();
+        Box::pin(async move {
+            let addresses = tokio::net::lookup_host(format!("{}:0", name.as_str())).await?;
+            let matches = addresses.filter(move |addr| addr.is_ipv4() == v4);
+            Ok(Box::new(matches) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 fn check_redirect(next: &Url, previous: &[Url]) -> Result<(), &'static str> {

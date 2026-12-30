@@ -14,7 +14,7 @@ const vm = require("node:vm");
 
 const root = path.join(__dirname, "..");
 const source = path.join(root, "ui");
-const scripts = ["app.js", "icons.js", "files.js", "filter.js", "format.js", "graph.js", "overview.js", "themes.js", "picker.js", "batch.js", "routing.js", "stats.js", "updates.js", "mini.js"];
+const scripts = ["app.js", "icons.js", "files.js", "filter.js", "format.js", "graph.js", "overview.js", "themes.js", "picker.js", "batch.js", "routing.js", "stats.js", "updates.js", "mini.js", "labs.js", "lan.js", "recipes.js"];
 
 // Terser's standard settings. The values that keep these classic scripts working
 // together in one page are stated, so a changed default cannot alter them.

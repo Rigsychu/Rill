@@ -32,9 +32,12 @@
   const resumable = (j) => ["paused", "pausing", "failed", "scheduled"].includes(j.status);
   const playable = (j) =>
     j.status === "completed" && !j.torrent?.multi && /\.(mp4|m4v|webm|m4a|mp3|wav|ogg|opus)$/i.test(j.name);
+  const instantPlayable = (j) => j.status === "downloading" && j.resumable && j.total > 0 &&
+    j.done > 0 && !j.torrent?.multi && !j.quality && !j.media && !j.zip && !j.expected &&
+    /\.(mp4|m4v|webm)$/i.test(j.name);
   // A finished download that is itself a .torrent file can be handed back to Rill.
   const torrentFile = (j) => j.status === "completed" && !j.torrent && /\.torrent$/i.test(j.name);
-  const canRenew = (j) => !j.torrent && !j.quality && !j.zip && j.done > 0
+  const canRenew = (j) => !j.torrent && !j.quality && !j.zip && !j.fusion && j.done > 0
     && j.total > j.done && ["paused", "failed"].includes(j.status);
   const renewTitle = (j) => j.source_page ? "Get a fresh link" : "Refresh download link";
   const canLimit = (j) => !["completed", "verifying"].includes(j.status);
@@ -192,6 +195,7 @@
       }
       data.free = state.free;
       data.channels = state.channels;
+      data.performance = state.performance;
       if (!document.hidden) graph.push(state.updates);
       if (mini.update()) return;
       if (rerender) render();
@@ -969,6 +973,10 @@
       );
     showMenu($("sort"), items);
   }
+  function experiments() {
+    return RillLabs({ $, rpc, modalBox, click, submit, buttons, doneButton, esc, toast, refresh,
+      go, saveSettings, localDate, state: () => data, watch: fn => { refreshDialog = fn; } });
+  }
   function options() {
     const links = linksOf(shown);
     showMenu($("options"), [
@@ -980,6 +988,10 @@
       }],
       null,
       ["magnet", "Open torrent file", openTorrent],
+      ["sparkle", "Fusion & file repair", () => experiments().fusion()],
+      ["queued", "Download recipes", () => RillRecipes({ $, rpc, modalBox, click, submit, dismiss, esc, toast, refresh, go, settings: () => data.settings }).open()],
+      ["link", "Rill LAN", () => RillLan({ $, rpc, modalBox }).open()],
+      ["settings", "Rill Labs", () => experiments().open()],
       ...(data.jobs.length ? [["import", "Import links from text file", loadList, false, "Ctrl O"]] : []),
       ...(links.length
         ? [["copy", "Copy visible links", () => copy(links.join("\n"))]]
@@ -1027,6 +1039,10 @@
     const items = group
       ? [jobs.length + " selected"]
       : [["info", "Details", () => details(j), false, "Enter"]];
+    if (!group && instantPlayable(j)) items.push(["play", "Instant Play", () => play(j)]);
+    if (!group && !done) items.push(["active", "Download Doctor", () => experiments().doctor(j)]);
+    if (!group && done && !j.torrent && !j.zip && !j.quality)
+      items.push(["sparkle", "Repair using a block map…", () => experiments().fusion(j)]);
     if (!group && done) {
       if (playable(j)) items.push(["play", "Play in Rill", () => play(j)]);
       if (torrentFile(j)) items.push(["magnet", "Add torrent", () => readTorrent(j)]);
@@ -1048,6 +1064,8 @@
       if (jobs.some(pausable)) items.push(["pause", "Pause", () => act("pause", ids)]);
       const editable = jobs.filter(canLimit);
       if (editable.length) items.push(["meter", "Speed limit…", () => fileLimit(editable)]);
+      if (!group && !j.torrent && !j.quality && !j.zip)
+        items.push(["clock", j.deadline ? "Change deadline…" : "Set deadline…", () => experiments().deadline(j)]);
       if (
         !group &&
         !["pausing", "verifying"].includes(j.status) &&
@@ -1320,18 +1338,41 @@
     player.load();
   }
   function play(j) {
+    j = one(j.id) || j;
+    const live = instantPlayable(j);
+    if (!live && !playable(j)) return toast("This preview is no longer available.");
     const video = /\.(mp4|m4v|webm)$/i.test(j.name);
     const tag = video ? "video" : "audio";
     modalBox(
       "player", j.name, "play",
       `<${tag} id="player" controls playsinline controlslist="nodownload" aria-label="${esc(j.name)}"></${tag}>
-       <p id="play-error" role="alert" hidden>Rill couldn’t play this file. It may have moved or use an unsupported codec. Choose another player with Open with…</p>`,
-      `<button class="soft" id="reveal">${label("folderopen","Show in folder")}</button><span class="grow"></span>
-       <button class="secondary" id="external-open">${label("external","Open with…")}</button>` + doneButton, true,
+       <p id="play-error" role="alert" hidden>${live
+         ? "The preview stopped. Check the download or try playing the finished file."
+         : "Rill couldn’t play this file. It may have moved or use an unsupported codec. Choose another player with Open with…"}</p>`,
+      (live
+        ? '<span id="play-state" role="status">Buffering video…</span><span class="grow"></span>'
+        : `<button class="soft" id="reveal">${label("folderopen","Show in folder")}</button><span class="grow"></span>
+           <button class="secondary" id="external-open">${label("external","Open with…")}</button>`) + doneButton, true,
     );
-    click("reveal", () => rpc("reveal", { job: j.id }));
-    click("external-open", () => confirmOpen(j, true));
     const player = $("player");
+    if (live) {
+      const state = $("play-state");
+      const refresh = () => {
+        const job = one(j.id);
+        if (player.error) return text(state, "Preview unavailable");
+        if (job?.status === "completed") return text(state, "Download complete");
+        if (!job || !active(job)) return text(state, "Download stopped");
+        const mode = player.seeking || player.readyState < 2 ? "Buffering" : "Instant Play";
+        text(state, mode + " · " + fmt.percent(job.done, job.total) + " downloaded");
+      };
+      refreshDialog = refresh;
+      for (const event of ["waiting", "playing", "seeking", "seeked", "error"])
+        player.addEventListener(event, refresh);
+      refresh();
+    } else {
+      click("reveal", () => rpc("reveal", { job: j.id }));
+      click("external-open", () => confirmOpen(j, true));
+    }
     player.onerror = () => {
       player.hidden = true;
       visible("play-error", true);
@@ -1660,13 +1701,16 @@
         <input type="datetime-local" id="scheduled" value="${localDate(new Date(Date.now() + 3600000))}"></div></div>
       <p id="batch-info" class="hint" role="status" hidden></p>
       <div id="new-rate" hidden>${rateField(0)}</div>
-      <div id="hash-block"><button id="extra" aria-expanded="false" aria-controls="advanced">${ico("chevron", 15)}Mirrors &amp; SHA-256<span id="extra-summary"></span></button>
+      <div id="hash-block"><button id="extra" aria-expanded="false" aria-controls="advanced">${ico("chevron", 15)}Mirrors &amp; SHA-256 · Finish by<span id="extra-summary"></span></button>
         <div id="advanced" hidden>
           <div><label class="lbl" for="mirrors">Alternate links <span>Up to 4</span></label>
             <textarea id="mirrors" rows="2" aria-describedby="mirror-hint" placeholder="One mirror URL per line" spellcheck="false" autocomplete="off"></textarea>
             <p id="mirror-hint" class="hint">Use identical copies. Add the publisher’s SHA-256 to verify the whole file.</p></div>
           <div><label class="lbl" for="checksum">Verify with SHA-256</label>
             <input id="checksum" type="text" aria-label="Expected SHA-256" placeholder="Expected 64-digit SHA-256 hash" spellcheck="false"></div>
+          <div><label class="lbl" for="finish-by">Finish by <span>Optional · local time</span></label>
+            <input type="datetime-local" id="finish-by">
+            <p class="hint">Pace this download toward a target time. Speed limits still apply.</p></div>
         </div></div>`,
       buttons("Download", "download", "primary",
         `<button class="textlink" id="choose-rate" aria-expanded="false" aria-controls="new-rate">${label("meter", "Speed limit")}</button><span class="grow"></span>`),
@@ -1707,7 +1751,7 @@
     const summarize = () => {
       const count = mirrors.value.split(/\r?\n/).filter((line) => line.trim()).length;
       const trim = start.value.trim() || end.value.trim();
-      text($("extra-summary"), [count && plural(count, "mirror"), checksum.value.trim() && "Hash set"].filter(Boolean).join(" · "));
+      text($("extra-summary"), [count && plural(count, "mirror"), checksum.value.trim() && "Hash set", $("finish-by").value && "Deadline set"].filter(Boolean).join(" · "));
       text($("video-summary"), [trim && "Trim set", track()?.code].filter(Boolean).join(" · "));
     };
     function setSubtitles(options, selected) {
@@ -1999,7 +2043,7 @@
         }
       });
     }
-    for (const control of [mirrors, checksum, start, end, tracks]) control.oninput = summarize;
+    for (const control of [mirrors, checksum, start, end, tracks, $("finish-by")]) control.oninput = summarize;
     // The dialog normally accepts Enter in a one-line textarea.
     mirrors.onkeydown = (e) => {
       if (e.key === "Enter" && !e.ctrlKey && !e.metaKey) e.stopPropagation();
@@ -2053,7 +2097,7 @@
         if (picker && !selected.length) throw new Error("Select at least one item to download.");
         const zip = picker?.kind === "zip", videos = picker?.kind === "playlist";
         if (playlist && !videos && !site) throw new Error("Choose videos from this playlist first.");
-        const media = videos || site || videoBatch, direct = single && !media && !zip;
+        const media = videos || site || videoBatch, direct = single && !file && !magnet && !media && !zip;
         if (!file && links.media === false && media)
           throw new Error("This link needs the full Rill package with media tools.");
         if (media && !formats.value) throw new Error("Choose an available quality to continue.");
@@ -2091,6 +2135,8 @@
           }).join("\n");
         } else if (site) input.media = mediaInput();
         if (direct && mirrors.value.trim()) input.mirrors = readMirrors(url);
+        if (direct && !$("finish-by").checkValidity()) throw Error("Choose a valid deadline.");
+        if (direct && $("finish-by").value) input.deadline = new Date($("finish-by").value).getTime();
         const ids = await rpc("add", { input });
         if (file && !file.magnet && field.value.trim()) pending.unshift(field.value);
         go();
@@ -2528,6 +2574,8 @@
         <dt>Save folder</dt><dd>${esc(j.folder)}</dd>
         <dt>Added</dt><dd>${esc(fmt.date(j.created))}</dd>
         <dt>Transfer</dt><dd id="detail-mode"></dd>
+        ${j.deadline ? `<dt>Finish by</dt><dd>${esc(fmt.date(j.deadline))}</dd>` : ""}
+        ${j.fusion ? '<dt>Fusion</dt><dd id="detail-fusion"></dd>' : ""}
         <dt id="detail-rate-label" hidden>File limit</dt><dd id="detail-rate-value" hidden><button class="textlink" id="detail-rate"></button></dd>
         ${torrent ? '<dt>Uploaded</dt><dd id="detail-upload"></dd>' : ""}
         <dt id="detail-time-kind"></dt><dd id="detail-time"></dd>
@@ -2535,6 +2583,7 @@
         <dt>SHA-256</dt><dd><span id="sha" class="code"></span><button class="textlink" id="verify">${label("shield", "Calculate checksum")}</button></dd>
       </dl>`,
       `<button class="soft" id="reveal">${label("folderopen", "Show in folder")}</button><span class="grow"></span>
+        <button class="secondary" id="instant-play" hidden>${label("play", "Instant Play")}</button>
         <button class="secondary" id="cancel">Close</button>
         <button class="primary" id="detail-main">${label(done ? "external" : "pause", done ? "Open file" : "Pause")}</button>`,
       true,
@@ -2556,6 +2605,7 @@
       updateBadge(badge, j);
       text($("detail-status"), t[j.status] + (j.status === "downloading" ? " · " + fmt.speed(j.speed) : ""));
       text($("detail-progress"), done ? "100%" : fmt.percent(j.done, j.total));
+      if (j.fusion && $("detail-fusion")) text($("detail-fusion"), fmt.bytes(j.fusion.reused) + " local · " + fmt.bytes(j.fusion.peers) + " from peers");
       let ratios = j.parts.length ? j.parts : [done ? 1 : j.total ? j.done / j.total : 0];
       if (ratios.length > 48) {
         const group = Math.ceil(ratios.length / 48);
@@ -2631,6 +2681,7 @@
       const folder = !!j.torrent?.multi;
       $("sha").parentElement.hidden = $("sha").parentElement.previousElementSibling.hidden = folder;
       visible("reveal", !(done && folder));
+      visible("instant-play", instantPlayable(j));
       visible("verify", done && !hash && !j.sha256);
       $("verify").disabled = checking;
       const b = $("detail-main");
@@ -2661,6 +2712,10 @@
     click("renew-link", () => {
       const job = one(id);
       if (job && canRenew(job)) renewLink(job);
+    });
+    click("instant-play", () => {
+      const job = one(id);
+      if (job) play(job);
     });
     click("detail-main", async () => {
       const job = one(id);

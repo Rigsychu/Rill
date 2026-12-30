@@ -245,6 +245,20 @@ async fn session(root: &Path, policy: Policy, allow_dht: bool) -> Result<Arc<Ses
         .map_err(|_| NetworkFailure::Start.into())
 }
 
+/// Fusion only consumes pieces. Never advertise a listener or enable uploads.
+pub(crate) async fn fusion_session(root: &Path) -> Result<Arc<Session>> {
+    session(
+        root,
+        Policy {
+            upload: false,
+            cap: None,
+            down: None,
+        },
+        true,
+    )
+    .await
+}
+
 fn peer_connection_error(error: &anyhow::Error) -> bool {
     use librqbit::Error as PeerError;
     matches!(
@@ -571,6 +585,7 @@ async fn pump(
         .map_err(|error| transfer_error(&error))?
         .into_handle()
         .context("Missing torrent handle")?;
+    let _preview = crate::http::instant::register_torrent(&job, &handle);
     let base = job.torrent.map_or(0, |t| t.uploaded);
     let stall_timeout = network_timeout("RILL_TEST_TORRENT_STALL_MS", Duration::from_secs(300));
     let mut last_data = None;

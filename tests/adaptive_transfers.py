@@ -237,7 +237,14 @@ class AdaptiveTransfers(unittest.TestCase):
         path = self.q.staging(job) / "ranges.json"
         deadline = time.monotonic() + 7
         while True:
-            plan = json.loads(path.read_text("utf-8"))
+            try:
+                plan = json.loads(path.read_text("utf-8"))
+            except PermissionError:
+                # Windows can deny a reader during atomic checkpoint replacement.
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.04)
+                continue
             if len(plan["spans"]) == 3 and all(plan["saved"]):
                 break
             self.assertLess(time.monotonic(), deadline, plan)

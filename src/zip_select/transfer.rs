@@ -124,7 +124,26 @@ fn invalid(message: &'static str) -> io::Error {
 
 fn verify(part: &mut Partial, entry: &Entry, cancel: &CancellationToken) -> Result<PathBuf> {
     part.data.rewind()?;
-    let mut reader = BufReader::with_capacity(BLOCK, &part.data);
+    if entry.method == 0 {
+        decode(&part.data, entry, io::sink(), cancel)?;
+        return Ok(part.path.clone());
+    }
+    let mut file = tempfile::Builder::new()
+        .prefix("unpacked-")
+        .suffix(".part")
+        .tempfile_in(part.path.parent().context("Missing staging directory")?)?;
+    decode(&part.data, entry, &mut file, cancel)?;
+    file.as_file().sync_data()?;
+    Ok(file.keep()?.1)
+}
+
+pub(super) fn decode(
+    source: impl Read,
+    entry: &Entry,
+    mut output: impl Write,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let mut reader = BufReader::with_capacity(BLOCK, source);
     let mut crc = crc32fast::Hasher::new();
     let mut written = 0u64;
     let mut record = |data: &[u8]| -> Result<()> {
@@ -134,9 +153,10 @@ fn verify(part: &mut Partial, entry: &Entry, cancel: &CancellationToken) -> Resu
             invalid("ZIP entry exceeds its declared size")
         );
         crc.update(data);
+        output.write_all(data)?;
         Ok(())
     };
-    let output = if entry.method == 0 {
+    if entry.method == 0 {
         loop {
             ensure!(!cancel.is_cancelled(), "Paused");
             let data = reader.fill_buf()?;
@@ -147,12 +167,7 @@ fn verify(part: &mut Partial, entry: &Entry, cancel: &CancellationToken) -> Resu
             let n = data.len();
             reader.consume(n);
         }
-        None
     } else {
-        let mut file = tempfile::Builder::new()
-            .prefix("unpacked-")
-            .suffix(".part")
-            .tempfile_in(part.path.parent().context("Missing staging directory")?)?;
         let mut inflater = Decompress::new(false);
         let mut out = vec![0; BLOCK];
         loop {
@@ -168,7 +183,6 @@ fn verify(part: &mut Partial, entry: &Entry, cancel: &CancellationToken) -> Resu
             // Check the output budget before each write, even when a small
             // compressed chunk expands across many output buffers.
             record(&out[..produced])?;
-            file.write_all(&out[..produced])?;
             if status == Inflate::StreamEnd {
                 ensure!(
                     inflater.total_in() == entry.compressed,
@@ -181,8 +195,7 @@ fn verify(part: &mut Partial, entry: &Entry, cancel: &CancellationToken) -> Resu
                 invalid("Truncated DEFLATE stream in ZIP")
             );
         }
-        Some(file)
-    };
+    }
     ensure!(
         written == entry.size,
         invalid("The ZIP entry size is incorrect")
@@ -192,12 +205,7 @@ fn verify(part: &mut Partial, entry: &Entry, cancel: &CancellationToken) -> Resu
         invalid("ZIP entry CRC-32 mismatch")
     );
     ensure!(!cancel.is_cancelled(), "Paused");
-    if let Some(file) = output {
-        file.as_file().sync_data()?;
-        Ok(file.keep()?.1)
-    } else {
-        Ok(part.path.clone())
-    }
+    Ok(())
 }
 
 pub(crate) async fn download(

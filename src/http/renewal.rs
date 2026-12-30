@@ -36,6 +36,7 @@ pub(crate) fn eligible(job: &Job) -> bool {
     ) && job.quality.is_none()
         && job.torrent.is_none()
         && job.zip.is_none()
+        && job.fusion.is_none()
         && job.done > 0
         && job.total.is_some_and(|n| job.done < n)
 }

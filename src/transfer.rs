@@ -55,6 +55,7 @@ pub(crate) async fn run(
     if control.cancel.is_cancelled() {
         return Ok(Outcome::Paused);
     }
+    crate::recipes::check_folder(job)?;
     work::prepare(job)?;
     if let Some(record) = work::receipt(job) {
         return Ok(Outcome::Finished(record));
@@ -168,7 +169,9 @@ async fn file_transfer(
             j.connections = 0;
             j.note = None;
         });
-        let result = if job.zip.is_some() {
+        let result = if job.fusion.is_some() {
+            crate::fusion::download(pool, job, live, cancel).await
+        } else if job.zip.is_some() {
             crate::zip_select::download(pool, job, live, cancel).await
         } else if job.quality.is_some() {
             let tools = media::Tools::required()?;
@@ -317,8 +320,29 @@ async fn file_transfer(
         job.quality.is_none() || size > 0,
         "Media download was empty"
     );
+    if job.extract_zip {
+        live.update(|j| j.note = Some("Extracting verified ZIP".into()));
+    }
     let job = job.clone();
-    tokio::task::spawn_blocking(move || work::publish_file(&job, &file, &name, hash, verified))
-        .await?
-        .map(Outcome::Finished)
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::recipes::check_folder(&job)?;
+        let folder = if job.extract_zip {
+            match crate::recipes::extract(&job, &file, &name, verified.as_ref(), &cancel) {
+                Ok(folder) => Some(folder),
+                Err(_) if cancel.is_cancelled() => return Ok(Outcome::Paused),
+                Err(e) => return Err(e.context("Could not extract the verified ZIP")),
+            }
+        } else {
+            None
+        };
+        let mut saved = work::publish_file(&job, &file, &name, hash, verified)?;
+        if let Some(folder) = folder {
+            saved
+                .warning
+                .get_or_insert_with(|| format!("Extracted to {folder}"));
+        }
+        Ok(Outcome::Finished(saved))
+    })
+    .await?
 }

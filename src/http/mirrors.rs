@@ -179,6 +179,12 @@ impl Sources {
         self.items.iter().flatten().count()
     }
 
+    /// Retired mirrors still contributed to earlier throughput samples.
+    /// Only an unassisted primary can teach us this origin's useful limits.
+    pub fn unassisted(&self) -> bool {
+        self.items.len() == 1 && !self.automatic_pending
+    }
+
     /// Prefer the highest useful rate per additional lane, but never wait
     /// for one site when another can start. Admission is always through the
     /// shared origin budget, including two URLs on the same server.
@@ -298,6 +304,31 @@ impl Sources {
             .iter()
             .flatten()
             .any(|s| turn.has_spare(&s.source.origin))
+    }
+
+    /// Only a verified copy on another origin may race the final bytes.
+    /// Do not disturb mirror scoring or wait behind normal traffic.
+    pub fn race<'a>(
+        &self,
+        turn: &mut Turn<'a>,
+        active: usize,
+    ) -> Option<(Arc<Source>, Permit<'a>)> {
+        let origin = &self.items.get(active)?.as_ref()?.source.origin;
+        let now = Instant::now();
+        let mirror = self
+            .items
+            .iter()
+            .flatten()
+            .filter(|m| {
+                m.source.origin != *origin
+                    && turn.has_spare(&m.source.origin)
+                    && m.cooldown.is_none_or(|until| until <= now)
+            })
+            .max_by_key(|m| m.rate.unwrap_or_default() as u64)?;
+        Some((
+            mirror.source.clone(),
+            turn.try_enter(&mirror.source.origin)?,
+        ))
     }
 
     pub fn prefer(&mut self, index: usize) {
@@ -590,7 +621,9 @@ mod tests {
         let mut turn = Turn::new(&pool);
         let a = range(0);
         let (_, _, _slot_a) = sources.admit(&mut turn, &a).unwrap();
+        assert!(!sources.unassisted());
         sources.extend(Vec::new());
+        assert!(sources.unassisted());
         assert!(!sources.automatic_pending);
         assert_eq!(Arc::strong_count(&a), 1);
         sources.finish(&a, true, true);
@@ -616,6 +649,7 @@ mod tests {
         assert_eq!(index, 1);
         assert_eq!(src.url, COPY);
         assert_eq!(sources.len(), 1);
+        assert!(!sources.unassisted());
     }
 
     #[test]

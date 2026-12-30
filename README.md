@@ -108,6 +108,15 @@ Every package includes the full extension. Load it once in Chrome, Edge or Heliu
 
 Rill starts with eight parallel range requests shared by files on the same site and three simultaneous files. Parallel transfers and resume depend on the server’s range support and file version. The queue waits through network outages detected by your system and resumes when connectivity returns. Each batch has one completion summary.
 
+## Transfer experiments in the source build
+
+Open the **…** menu to try [Rill Labs](docs/GUIDE.md#rill-labs), **Fusion & file repair**, **Download recipes** or **Rill LAN**. These features are in the development build. They aren't part of the 0.7.0 release.
+
+- **Right-click an unfinished file** for Download Doctor. See the measured connection count, disk writes, active limits and estimated speed needed to meet a deadline.
+- **Save bandwidth** by reusing verified blocks from an older copy. Fusion can combine a direct link, mirrors and an optional matching public torrent. It requires a trusted `.rillmap`.
+- **Watch while downloading** with Instant Play for eligible direct videos and single-file torrents. Seeking prioritizes the requested part.
+- **Tune a connection** with optional range splitting, mirror racing, protocol selection, secondary network budgets and latency-aware pacing. The experiments start off. Speed gains depend on your network, disk and sources.
+
 ## Videos and playlists
 
 With the optional media tools, paste a public YouTube playlist in **New download** and select **Choose videos**. Rill checks up to 500 entries. Each selected video gets its own place in the queue.
@@ -130,6 +139,7 @@ Open **Settings → Appearance**. New installations start with Obsidian and **Ou
 
 - The extension talks to the local Rill app through native messaging. It sends the addresses needed for a handoff. It does not import browser cookies or authorization headers. Links that rely on a signed-in session can fail.
 - Media tools support public videos, YouTube playlists and X posts. Available resolutions depend on the source. Protected media, live broadcasts and sign-in-only content are unsupported. Only download and share material you have permission to use.
+- A site may ask Rill for verification even when the same video plays in your signed-in browser. Rill makes its own request without your browser session.
 - Torrent peers and trackers can see your IP address even with uploads disabled. Rill supports BitTorrent v1 and hybrid magnets with a v1 hash.
 - Queue history and settings stay in your local profile. The screenshots above use sample files. Read the [extension privacy details](docs/PRIVACY.md) and the [desktop guide](docs/GUIDE.md#data-and-removal).
 

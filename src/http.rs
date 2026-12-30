@@ -1,8 +1,10 @@
 //! HTTP transfers use one random-access file. Confirmed offsets are committed
 //! only after flushing file data. One task owns a job and drives all of its
 //! range futures concurrently, so a pause can never leave detached writers.
+mod acceleration;
 mod adaptive;
 mod budget;
+pub mod instant;
 mod mirrors;
 pub mod renewal;
 #[cfg(unix)]
@@ -50,6 +52,9 @@ fn open_regular(path: &Path) -> io::Result<File> {
 
 #[derive(Clone)]
 pub struct Pool {
+    pub(crate) transport: crate::transport::Transport,
+    pub(crate) gaming: Arc<crate::pacing::Gaming>,
+    acceleration: Arc<acceleration::Features>,
     pub client: Client,
     pub limiter: Arc<Limiter>,
     pub(crate) auto_mirrors: bool,
@@ -68,6 +73,9 @@ struct HostLimit {
 impl Pool {
     pub(crate) fn new(client: Client, limit: u64, connections: usize) -> Self {
         Self {
+            acceleration: Default::default(),
+            transport: Default::default(),
+            gaming: Arc::default(),
             client,
             limiter: Arc::new(Limiter::new(limit)),
             auto_mirrors: true,
@@ -76,6 +84,14 @@ impl Pool {
             hosts: Default::default(),
             connections: watch::channel(connections).0,
         }
+    }
+
+    pub(crate) fn configure_acceleration(&self, data_dir: &Path, labs: &crate::model::Labs) {
+        self.acceleration.configure(data_dir, labs);
+    }
+
+    pub(crate) async fn fusion_permit(&self, origin: &url::Origin) -> impl Send + '_ {
+        Turn::new(self).enter(origin).await
     }
 
     /// The shared bucket and origin budgets stay global when a file is capped.
@@ -87,7 +103,7 @@ impl Pool {
     }
 
     pub(crate) fn effective_rate(&self) -> u64 {
-        let global = self.limiter.rate();
+        let global = crate::limiter::effective(self.limiter.rate(), self.gaming.limiter.rate());
         let file = self.file_limiter.as_ref().map_or(0, |bucket| bucket.rate());
         crate::limiter::effective(global, file)
     }
@@ -97,6 +113,7 @@ impl Pool {
         if let Some(bucket) = &self.file_limiter {
             bucket.acquire(bytes).await;
         }
+        self.gaming.limiter.acquire(bytes).await;
         self.limiter.acquire(bytes).await;
     }
 
@@ -143,6 +160,7 @@ impl Pool {
             preference,
             initial,
             single: false,
+            raced: false,
         }
     }
 }
@@ -153,6 +171,7 @@ pub(crate) struct Streams {
     preference: watch::Receiver<usize>,
     pub initial: usize,
     pub single: bool,
+    raced: bool,
 }
 
 impl Streams {
@@ -308,7 +327,9 @@ impl Target<'_> {
         permit: Option<&budget::Permit<'_>>,
     ) -> Result<StreamEnd> {
         let mut received = 0u64;
-        let mut buf = Vec::with_capacity(128 * 1024);
+        let mut buffer = acceleration::Buffer::default();
+        let mut buf = Vec::with_capacity(buffer.bytes);
+        let large = self.expected.is_none_or(|n| n >= 1024 * 1024);
         let mut last = Instant::now();
         let mut last_share_check = last;
         while let Some(data) = resp.chunk().await.map_err(|e| {
@@ -334,9 +355,17 @@ impl Target<'_> {
             for chunk in data.chunks(quantum) {
                 self.pool.acquire(chunk.len()).await;
                 buf.extend_from_slice(chunk);
-                if buf.len() >= 128 * 1024 || last.elapsed() >= Duration::from_millis(85) {
+                if buf.len() >= buffer.bytes || last.elapsed() >= Duration::from_millis(85) {
+                    let len = buf.len();
+                    let before = Instant::now();
                     self.flush(&mut buf)?;
                     last = Instant::now();
+                    buffer.wrote(
+                        len,
+                        last.duration_since(before),
+                        large && self.pool.acceleration.disk.load(Relaxed),
+                        &self.progress.connections.1,
+                    );
                     if let Some((block, end)) = self.part {
                         if block.remaining() == 0 && block.span().end < end {
                             return Ok(StreamEnd::Complete);
@@ -411,17 +440,15 @@ impl SegmentSession<'_> {
         request_size: Option<u64>,
     ) -> Result<StreamEnd> {
         let counter = &block.written;
-        let Some(rest) = block.request(request_size) else {
+        let Some(rest) = block.request(self.pool.transport.request_size(request_size)) else {
             return Ok(StreamEnd::Complete);
         };
         let request = || {
-            source
-                .client
-                .get(&source.url)
-                .header(RANGE, format!("bytes={}-{}", rest.start, rest.end))
-                .header(IF_RANGE, &source.tag)
-                .send()
+            self.pool
+                .transport
+                .request(&source.client, &source.url, &source.tag, rest, self.total)
         };
+        let sent = Instant::now();
         let mut resp = request()
             .await
             .map_err(reqwest::Error::without_url)
@@ -445,6 +472,7 @@ impl SegmentSession<'_> {
             return Err(anyhow!(RangeLost));
         }
         probe::check_range(&resp, rest.start, rest.end, self.total, Some(&source.tag))?;
+        self.pool.gaming.observe(resp.url(), sent.elapsed());
         ensure!(
             resp.url().as_str() == source.url,
             "A segment redirected to a different file"
@@ -467,6 +495,84 @@ impl SegmentSession<'_> {
         }
         .write_stream(resp, Some(permit))
         .await
+    }
+
+    /// Receive speculative bytes in isolation. Never let the second request
+    /// write to the file or report progress before it has won the race.
+    async fn race_tail(&self, source: &Source, span: Span) -> Result<Vec<u8>> {
+        let mut response = source
+            .client
+            .get(&source.url)
+            .header(RANGE, format!("bytes={}-{}", span.start, span.end))
+            .header(IF_RANGE, &source.tag)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        probe::check_range(
+            &response,
+            span.start,
+            span.end,
+            self.total,
+            Some(&source.tag),
+        )?;
+        ensure!(
+            response.url().as_str() == source.url,
+            "Mirror changed during a race"
+        );
+        if let Some(guard) = self.capture {
+            guard.check(probe::media_type(response.headers())?, Some(self.total))?;
+        }
+        let mut data = Vec::with_capacity(span.length() as usize);
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
+            ensure!(
+                self.pool.effective_rate() == 0,
+                "A new rate cap ended the race"
+            );
+            ensure!(
+                data.len() + chunk.len() <= span.length() as usize,
+                "Oversized mirror response"
+            );
+            data.extend_from_slice(&chunk);
+        }
+        ensure!(data.len() as u64 == span.length(), "Short mirror response");
+        Ok(data)
+    }
+
+    fn save_tail(
+        &self,
+        partial: &File,
+        block: &Block,
+        span: Span,
+        mut data: Vec<u8>,
+    ) -> Result<()> {
+        let left = block.request(None).context("No bytes remaining")?;
+        ensure!(
+            left.end == span.end && left.start >= span.start,
+            "Final range changed"
+        );
+        // The original may have made progress before the alternate finished.
+        data.drain(..(left.start - span.start) as usize);
+        #[cfg(windows)]
+        let mut file = {
+            let _ = partial;
+            OpenOptions::new().write(true).open(self.path)?
+        };
+        #[cfg(unix)]
+        let mut file = unix_fs::reopen_partial(self.path, partial)?;
+        file.seek(SeekFrom::Start(left.start))?;
+        Target {
+            file,
+            progress: self.live,
+            counter: &block.written,
+            expected: Some(left.length()),
+            pool: self.pool,
+            part: Some((block, left.end)),
+        }
+        .flush(&mut data)
     }
 
     async fn download(
@@ -534,6 +640,7 @@ impl SegmentSession<'_> {
             .enumerate()
             .map(|(i, (&span, &saved))| Block::new(i, span, saved))
             .collect::<Vec<_>>();
+        let preview = instant::register(&self.live.get(), self.path, &file, self.total, &blocks);
         let mut pending = blocks
             .iter()
             .enumerate()
@@ -559,6 +666,14 @@ impl SegmentSession<'_> {
         });
         let mut balancer = Balancer::default();
         let mut tasks = FuturesUnordered::new();
+        struct Winner {
+            index: usize,
+            span: Span,
+            data: Vec<u8>,
+        }
+        let mut race = FuturesUnordered::new();
+        let features = &self.pool.acceleration;
+        let metrics = &self.live.connections.1;
         let mut retry = None;
         let mut checkpoint: Option<Checkpoint> = None;
         // A retry already has a conservative starting point and its own
@@ -568,7 +683,17 @@ impl SegmentSession<'_> {
         } else {
             None
         };
+        let mut remembered = 0;
+        if let Some(t) = &mut tuner
+            && sources.unassisted()
+            && let Some(count) = features.recall(&self.origin, ceiling)
+        {
+            remembered = count;
+            t.seed(count);
+        }
+        let mut learned = None;
         let mut lanes = tuner.as_ref().map_or(max, |t| t.lanes);
+        metrics.start(lanes, ceiling, remembered);
         let checks = Sources::discover_automatic(self, lanes);
         tokio::pin!(checks);
         let mut successes = 0;
@@ -590,6 +715,16 @@ impl SegmentSession<'_> {
             } else {
                 lanes
             };
+            let streaming = preview.as_ref().is_some_and(|preview| preview.streaming());
+            if streaming || self.pool.effective_rate() != 0 {
+                race.clear();
+                learned = None;
+            } else if !features.endgame.load(Relaxed) {
+                race.clear();
+            }
+            if let Some(preview) = &preview {
+                preview.prioritize(&mut blocks, &mut pending);
+            }
             while tasks.len() < target && retry.is_none() {
                 let Some(&index) = pending.front() else {
                     break;
@@ -599,8 +734,26 @@ impl SegmentSession<'_> {
                 };
                 pending.pop_front();
                 let block = blocks[index].clone();
-                let stop = balancer.start(index, &block);
-                let size = tuner.as_mut().and_then(|t| t.request_size(tasks.len()));
+                if features.predictive.load(Relaxed)
+                    && !streaming
+                    && sources.len() > 1
+                    && !checking
+                    && pending.len() < 2 * target
+                    && blocks.len() < adaptive::MAX_BLOCKS
+                    && self.pool.effective_rate() == 0
+                    && !turn.contended()
+                    && let Some(suffix) = balancer.predict(&block, origin)
+                {
+                    pending.push_back(blocks.len());
+                    blocks.push(suffix);
+                    metrics.update(|s| s.splits += 1);
+                }
+                let stop = balancer.start(index, &block, origin);
+                let size = if streaming {
+                    Some(balancer.preview_size(origin))
+                } else {
+                    tuner.as_mut().and_then(|t| t.request_size(tasks.len()))
+                };
                 let partial = &file;
                 tasks.push(async move {
                     let _connection = self.live.connections.track(index, &block);
@@ -621,9 +774,17 @@ impl SegmentSession<'_> {
             if !queued {
                 turn.withdraw();
             }
+            metrics.update(|s| {
+                s.lanes = lanes;
+                s.ceiling = ceiling;
+                if !features.shadow.load(Relaxed) {
+                    s.shadow_lanes = 0;
+                    s.shadow_bps = 0;
+                }
+            });
             self.live.update(|j| {
                 const WAITING: &str = "Waiting for a connection to this site";
-                j.connections = tasks.len();
+                j.connections = tasks.len() + race.len();
                 if queued && tasks.is_empty() && j.note.is_none() {
                     j.note = Some(WAITING.into());
                 } else if !tasks.is_empty() && j.note.as_deref() == Some(WAITING) {
@@ -640,6 +801,8 @@ impl SegmentSession<'_> {
                     (lanes, ceiling) = streams.limits(self.pool, &self.origin);
                     // Respect an explicit live choice for this transfer.
                     tuner = None;
+                    race.clear();
+                    learned = None;
                     turn.retune();
                     successes = 0;
                 }
@@ -653,9 +816,36 @@ impl SegmentSession<'_> {
                     }
                 }
                 _ = turn.wait(), if queued => {}
-                _ = balance.tick(), if retry.is_none() && !tasks.is_empty() && tasks.len() < target
+                item = race.next(), if !race.is_empty() => {
+                    if let Some(Some(Winner { index, span, data })) = item
+                        && features.endgame.load(Relaxed)
+                        && self.pool.effective_rate() == 0 && !cancel.is_cancelled()
+                        && tasks.len() == 1 && pending.is_empty() && blocks[index].remaining() > 0
+                    {
+                        // Drop the only other writer before committing any data.
+                        tasks.clear();
+                        let result = self.save_tail(&file, blocks[index].as_ref(), span, data);
+                        if result.is_ok() { metrics.update(|s| s.wins += 1); }
+                        break result;
+                    }
+                }
+                _ = balance.tick(), if retry.is_none() && !tasks.is_empty() && tasks.len() < target && race.is_empty()
                     && pending.is_empty() && self.pool.effective_rate() == 0 => {
-                    if sources.has_spare(turn)
+                    if features.endgame.load(Relaxed) && !streams.raced && !streaming && !checking
+                        && sources.len() > 1 && !turn.contended()
+                        && let Some((index, origin, span)) = balancer.delayed(&blocks, self.total, Instant::now())
+                        && let Some((source, permit)) = sources.race(turn, origin)
+                    {
+                        streams.raced = true;
+                        metrics.update(|s| s.races += 1);
+                        race.push(async move {
+                            let _permit = permit;
+                            let outcome = tokio::time::timeout(
+                                Duration::from_secs(3), self.race_tail(&source, span)
+                            ).await;
+                            outcome.ok()?.ok().map(|data| Winner { index, span, data })
+                        });
+                    } else if sources.has_spare(turn)
                         && let Some(suffix) = balancer.assist(&blocks, Instant::now())
                     {
                         if let Some(source) = balancer.preferred { sources.prefer(source); }
@@ -667,10 +857,18 @@ impl SegmentSession<'_> {
                 _ = tick.tick() => {
                     if let Some(t) = &mut tuner
                         && !checking && retry.is_none() && !pending.is_empty() {
-                        let comparable = self.pool.effective_rate() == 0 && !turn.contended();
+                        let comparable = self.pool.effective_rate() == 0 && !turn.contended() && !streaming;
                         let done = blocks.iter().map(|block| block.done()).sum();
                         t.observe(Instant::now(), done, tasks.len(), comparable);
                         lanes = t.lanes;
+                        if let Some(samples) = t.trial_result.take() {
+                            if features.shadow.load(Relaxed) { metrics.update(|s| s.simulate(samples)); }
+                            if sources.unassisted() {
+                                learned = Some(lanes);
+                            }
+                        } else if !comparable {
+                            learned = None;
+                        }
                     }
                     if checkpoint.as_ref().is_some_and(|h|!h.is_finished()){continue;}
                     if let Some(h) = checkpoint.take() {
@@ -682,6 +880,7 @@ impl SegmentSession<'_> {
                     checkpoint=plan.checkpoint(&file,&side,&blocks)?;
                 },
                 item = tasks.next(), if !queued || !tasks.is_empty() => {
+                    race.clear();
                     let Some((index, source, result)) = item else {
                         break retry.map_or(Ok(()),Err);
                     };
@@ -731,6 +930,7 @@ impl SegmentSession<'_> {
         };
         turn.withdraw();
         drop(tasks);
+        drop(race);
         // A mix of successful and refused lanes is evidence of a request
         // limit. A dead network or an outright denial must not train this.
         if finished > 0 && refused > 0 && lanes > 1 && !cancel.is_cancelled() {
@@ -760,6 +960,13 @@ impl SegmentSession<'_> {
             cancel.is_cancelled() || complete,
             "Incomplete segment coverage"
         );
+        if let Some(count) = learned
+            && complete
+            && !cancel.is_cancelled()
+            && !streams.preference.has_changed().unwrap_or(true)
+        {
+            features.remember(&self.origin, ceiling, count);
+        }
         #[cfg(unix)]
         unix_fs::check_path(self.path, &file)?;
         Ok(())
@@ -973,6 +1180,7 @@ pub(crate) async fn download(
     // A full GET never appends to an old partial. Discard the old checkpoint
     // before truncating, even if the new response has exactly the same length.
     let single = async {
+        live.connections.1.start(1, 1, 0);
         let side = job.temp().join("ranges.json");
         let (response, length) = match response {
             Some(r) => (Some(r), meta.total),

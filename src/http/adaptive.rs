@@ -2,7 +2,9 @@
 //! is allowed to take only the unwritten suffix of a slow range.
 //! The coordinator and all writes run in the same task, so changing a boundary
 //! cannot interleave with a synchronous write and counter update.
-use super::{Arc, AtomicU64, CancellationToken, Duration, Instant, Relaxed, Span};
+use super::{
+    Arc, AtomicU64, CancellationToken, Duration, Instant, Relaxed, Span, acceleration::Metrics,
+};
 use crate::speed::Speed;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -20,6 +22,8 @@ pub(super) struct Tuner {
     ceiling: usize,
     start: Option<(Instant, u64)>,
     phase: Phase,
+    pub trial_result: Option<[(usize, u64); 2]>,
+    compare_down: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -46,7 +50,14 @@ impl Tuner {
             ceiling,
             start: None,
             phase: Phase::Baseline,
+            trial_result: None,
+            compare_down: false,
         })
+    }
+
+    pub fn seed(&mut self, count: usize) {
+        self.lanes = count.clamp(2, self.ceiling);
+        self.compare_down = self.lanes == self.ceiling;
     }
 
     /// On long segments the additional lanes could take minutes to drain
@@ -74,6 +85,7 @@ impl Tuner {
             self.start = None;
             self.phase = Phase::Baseline;
             self.lanes = self.ceiling;
+            self.compare_down = false;
             return;
         }
         if active != self.lanes {
@@ -102,12 +114,17 @@ impl Tuner {
         let rate = bytes as f64 / elapsed.as_secs_f64();
         match self.phase {
             Phase::Baseline if self.lanes < self.ceiling => self.trial(self.ceiling, rate),
+            Phase::Baseline if self.compare_down => {
+                self.compare_down = false;
+                self.trial(self.ceiling.div_ceil(2), rate);
+            }
             Phase::Baseline => self.stable(rate),
             Phase::Trial {
                 previous,
                 rate: reference,
                 ..
             } => {
+                self.trial_result = Some([(previous, reference as u64), (self.lanes, rate as u64)]);
                 // More requests must give a meaningful gain. Give a smaller
                 // count the benefit of the doubt on a near tie.
                 let threshold = if self.lanes > previous { 1.08 } else { 0.97 };
@@ -170,7 +187,7 @@ impl Tuner {
 /// the unwritten tail of a larger range. Sampling reads the existing atomic
 /// counters. No extra synchronization is needed on the write path.
 #[derive(Clone, Default)]
-pub(crate) struct Connections(Arc<Mutex<BTreeMap<usize, Reading>>>);
+pub(crate) struct Connections(Arc<Mutex<BTreeMap<usize, Reading>>>, pub(super) Metrics);
 
 struct Reading {
     block: Arc<Block>,
@@ -202,6 +219,9 @@ impl Drop for Observed<'_> {
 }
 
 impl Connections {
+    pub(crate) fn diagnostics(&self) -> Option<impl serde::Serialize> {
+        self.1.snapshot()
+    }
     pub(super) fn track(&self, index: usize, block: &Arc<Block>) -> Observed<'_> {
         let mut meter = Speed::default();
         meter.sample(Instant::now(), block.done());
@@ -282,7 +302,7 @@ impl Block {
         let count = self.group.written.fetch_add(bytes, Relaxed) + bytes;
         (self.group.index, count as f32 / self.group.length as f32)
     }
-    fn split(&self, keep: u64) -> Arc<Self> {
+    pub(super) fn split(&self, keep: u64) -> Arc<Self> {
         let next = self.done() + keep;
         let old = self.length.swap(next, Relaxed);
         debug_assert!(keep >= MIN_TAIL && old - next >= MIN_TAIL);
@@ -296,6 +316,7 @@ impl Block {
 }
 
 struct Flight {
+    source: usize,
     start: Instant,
     initial: u64,
     last: Instant,
@@ -311,14 +332,17 @@ pub(super) struct Balancer {
     pub preferred: Option<usize>,
     pub assists: usize,
     stalls: usize,
+    rates: HashMap<usize, f64>,
+    predictions: usize,
 }
 impl Balancer {
-    pub fn start(&mut self, index: usize, block: &Block) -> CancellationToken {
+    pub fn start(&mut self, index: usize, block: &Block, source: usize) -> CancellationToken {
         let stop = CancellationToken::new();
         let now = Instant::now();
         self.active.insert(
             index,
             Flight {
+                source,
                 start: now,
                 initial: block.done(),
                 last: now,
@@ -337,12 +361,65 @@ impl Balancer {
         let bytes = block.done() - flight.initial;
         if success && bytes >= MIN_TAIL {
             let rate = bytes as f64 / flight.start.elapsed().as_secs_f64().max(0.01);
+            self.rates
+                .entry(source)
+                .and_modify(|r| *r = 0.4 * *r + 0.6 * rate)
+                .or_insert(rate);
             self.best *= 0.94;
             if rate > self.best {
                 self.best = rate;
                 self.preferred = Some(source);
             }
         }
+    }
+
+    /// Before issuing the final batches of requests, aim for a common
+    /// finish time. Give a slower source only what it has demonstrated it
+    /// can fetch in one fast lane's time. A split consumes no duplicate data.
+    pub fn predict(&mut self, block: &Block, source: usize) -> Option<Arc<Block>> {
+        let left = block.remaining();
+        if left < 8 * MIN_TAIL
+            || self.predictions >= 32
+            || block.group.length != block.span().length()
+        {
+            return None;
+        }
+        let rate = *self.rates.get(&source)?;
+        let fastest = self.rates.values().copied().fold(0., f64::max);
+        if rate * 1.25 >= fastest || left as f64 / rate - left as f64 / fastest < 0.35 {
+            return None;
+        }
+        let keep = ((left as f64 / fastest * rate) as u64).clamp(2 * MIN_TAIL, left - 2 * MIN_TAIL);
+        self.predictions += 1;
+        Some(block.split(keep))
+    }
+
+    pub fn preview_size(&self, source: usize) -> u64 {
+        let rate = self.rates.get(&source).copied().unwrap_or(MIN_TAIL as f64);
+        ((2. * rate) as u64).clamp(2 * MIN_TAIL, 32 * MIN_TAIL)
+    }
+
+    /// The only eligible race is a final stalled request. Bound the extra
+    /// traffic to 1% of the file and at most 512 KiB, once per transfer.
+    pub fn delayed(
+        &self,
+        blocks: &[Arc<Block>],
+        total: u64,
+        now: Instant,
+    ) -> Option<(usize, usize, Span)> {
+        if self.active.len() != 1 || total < 8 * 1024 * 1024 {
+            return None;
+        }
+        let (&index, f) = self.active.iter().next()?;
+        let block = &blocks[index];
+        if f.stop.is_cancelled()
+            || block.done() != f.observed
+            || now.saturating_duration_since(f.last) < Duration::from_secs(1)
+            || block.remaining() > (total / 100).min(2 * MIN_TAIL)
+        {
+            return None;
+        }
+        Some((index, f.source, block.request(None)?))
     }
 
     // Observe all lanes, but spend a spare connection only when another
@@ -410,6 +487,79 @@ impl Balancer {
 mod tests {
     use super::*;
     const M: u64 = 1024 * 1024;
+
+    #[test]
+    fn remembered_ceiling_is_rechecked_and_a_near_tie_keeps_fewer_lanes() {
+        let mut t = Tuner::new(8, 1024).unwrap();
+        t.seed(8);
+        let start = Instant::now();
+        assert_eq!(t.lanes, 8);
+        t.observe(start, 0, 8, true);
+        t.observe(start + Duration::from_secs(4), 40 * M, 8, true);
+        assert_eq!(t.lanes, 4);
+        t.observe(start + Duration::from_secs(16), 160 * M, 4, true);
+        assert_eq!(t.trial_result, Some([(8, 10 * M), (4, 10 * M)]));
+        assert_eq!(t.lanes, 4);
+    }
+
+    #[test]
+    fn equal_time_partition_preserves_the_written_prefix_and_all_coverage() {
+        let mut b = Balancer::default();
+        b.rates.insert(0, M as f64);
+        b.rates.insert(1, 3. * M as f64);
+        let block = Block::new(
+            0,
+            Span {
+                start: 0,
+                end: 8 * M - 1,
+            },
+            2 * M,
+        );
+        assert!(b.predict(&block, 1).is_none());
+        let suffix = b.predict(&block, 0).unwrap();
+        assert_eq!(block.remaining(), 2 * M);
+        assert_eq!(suffix.remaining(), 4 * M);
+        assert!(crate::ranges::validate(
+            8 * M,
+            &[block.span(), suffix.span()]
+        ));
+        assert_eq!(block.request(None).unwrap().start, 2 * M);
+        assert!(b.predict(&suffix, 0).is_none());
+    }
+
+    #[test]
+    fn a_race_requires_a_stalled_final_lane_and_a_bounded_budget() {
+        let blocks = vec![
+            Block::new(
+                0,
+                Span {
+                    start: 0,
+                    end: 8 * M - 1,
+                },
+                8 * M - 128 * 1024,
+            ),
+            Block::new(
+                1,
+                Span {
+                    start: 8 * M,
+                    end: 16 * M - 1,
+                },
+                0,
+            ),
+        ];
+        let mut b = Balancer::default();
+        b.start(0, &blocks[0], 3);
+        let at = Instant::now() + Duration::from_secs(2);
+        assert!(b.delayed(&blocks, 16 * M, Instant::now()).is_none());
+        assert!(b.delayed(&blocks, 8 * M, at).is_none());
+        let (index, source, span) = b.delayed(&blocks, 16 * M, at).unwrap();
+        assert_eq!((index, source, span.length()), (0, 3, 128 * 1024));
+        b.start(1, &blocks[1], 0);
+        assert!(b.delayed(&blocks, 16 * M, at).is_none());
+        b.finish(1, &blocks[1], false, 0);
+        blocks[0].written.fetch_add(1, Relaxed);
+        assert!(b.delayed(&blocks, 16 * M, at).is_none());
+    }
 
     #[test]
     fn tuning_requires_multiple_full_batches_and_never_exceeds_the_setting() {
@@ -592,8 +742,8 @@ mod tests {
             0,
         );
         let blocks = [slow.clone(), fast.clone()];
-        b.start(0, &slow);
-        b.start(1, &fast);
+        b.start(0, &slow, 0);
+        b.start(1, &fast, 0);
         slow.written.store(2 * M, Relaxed);
         assert_eq!(slow.record(M), (0, 0.25));
         fast.written.store(7 * M, Relaxed);
@@ -623,7 +773,7 @@ mod tests {
             },
             0,
         )];
-        let stop = b.start(0, &blocks[0]);
+        let stop = b.start(0, &blocks[0], 0);
         let now = Instant::now();
         assert!(b.assist(&blocks, now + Duration::from_secs(5)).is_none());
         assert!(!stop.is_cancelled());

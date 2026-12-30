@@ -4,7 +4,12 @@
 use super::{Entry, MAX_DIRECTORY, MAX_RECORDS, remote::Remote, safe_leaf};
 use crate::http::Pool;
 use anyhow::{Context, Result, ensure};
-use std::ops::Range;
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    ops::Range,
+};
+use tokio_util::sync::CancellationToken;
 
 const MULTI: &str = "Split ZIP archives are not supported";
 const INVALID: &str = "Invalid ZIP directory";
@@ -202,6 +207,20 @@ fn parse(
         let attrs = u32le(header, 38);
         let kind = attrs >> 28;
         if path.ends_with(b"/") || path.ends_with(b"\\") || attrs & 0x10 != 0 || kind == 4 {
+            // Empty directories are implicit. Count unsafe entries as skipped
+            // even if a link or non-empty file also claims to be a directory.
+            if !matches!(kind, 0 | 4)
+                || attrs & 0x448 != 0
+                || size != 0
+                || u16le(header, 8) & !0x080e != 0
+                || !matches!(u16le(header, 10), 0 | 8)
+                || std::str::from_utf8(path)
+                    .ok()
+                    .and_then(|p| safe_leaf(p.strip_suffix(['/', '\\']).unwrap_or(p)))
+                    .is_none()
+            {
+                skipped += 1;
+            }
             continue;
         }
         // Neither symlinks, special Unix files, nor Windows reparse points
@@ -326,6 +345,55 @@ fn check_member(header: &[u8], extra: &[u8], entry: &Entry) -> Result<()> {
     Ok(())
 }
 
+/// A recipe accepts only ordinary single-volume archives. Inspect a bounded
+/// tail and directory before allocating output or starting decompression.
+pub(crate) fn local_entries(mut file: &File, digest: &str) -> Result<Vec<Entry>> {
+    let size = file.metadata()?.len();
+    let start = size.saturating_sub(22 + u16::MAX as u64);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = vec![0; (size - start) as usize];
+    file.read_exact(&mut tail)?;
+    let end = find_end(&tail).context(INVALID)?;
+    let record = &tail[end..];
+    let index = Index {
+        offset: u32le(record, 16).into(),
+        size: u32le(record, 12).into(),
+        records: u16le(record, 10).into(),
+    };
+    ensure!(
+        u32le(record, 4) == 0 && u16le(record, 8) as u64 == index.records,
+        MULTI
+    );
+    index.validate(start + end as u64)?;
+    file.seek(SeekFrom::Start(index.offset))?;
+    let mut directory = vec![0; index.size as usize];
+    file.read_exact(&mut directory)?;
+    let (entries, skipped) = parse(&directory, &index, size, digest)?;
+    ensure!(
+        skipped == 0 && !entries.is_empty(),
+        "ZIP extraction requires safe, unencrypted regular files using Stored or Deflate"
+    );
+    Ok(entries)
+}
+
+pub(crate) fn unpack_local(
+    mut file: &File,
+    entry: &Entry,
+    output: &mut File,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    entry.validate()?;
+    file.seek(SeekFrom::Start(entry.offset))?;
+    let mut header = vec![0; 30 + entry.path.len()];
+    file.read_exact(&mut header)?;
+    let name_end = entry.offset + header.len() as u64;
+    let span = member_span(&header, entry, name_end)?;
+    let mut extra = vec![0; (span.start - name_end) as usize];
+    file.read_exact(&mut extra)?;
+    check_member(&header, &extra, entry)?;
+    super::transfer::decode(file.take(entry.compressed), entry, output, cancel)
+}
+
 /// Core packages use ordinary single-volume ZIPs. Reuse the same bounds,
 /// path checks and local-header validation as the remote ZIP picker. Never
 /// extract a path here. The installer decides which files may be written.
@@ -336,7 +404,6 @@ pub(crate) fn package(
     mut remaining: u64,
     mut visit: impl FnMut(&str, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    use std::io::Read;
     let end = data.len().checked_sub(22).context(INVALID)?;
     let tail = &data[end..];
     ensure!(find_end(tail) == Some(0) && u32le(tail, 4) == 0, INVALID);

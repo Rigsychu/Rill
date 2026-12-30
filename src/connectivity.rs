@@ -135,7 +135,7 @@ fn should_wait(url: &str) -> bool {
     matches!(url.scheme(), "http" | "https") && internet_host(&url)
 }
 
-fn internet_host(url: &Url) -> bool {
+pub(crate) fn internet_host(url: &Url) -> bool {
     // For non-special schemes like udp:, url::Url can return an IPv4
     // literal as a domain. Run it through the same host parser as HTTP.
     match url.host_str().and_then(|name| Host::parse(name).ok()) {

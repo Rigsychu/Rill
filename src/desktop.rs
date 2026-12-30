@@ -54,6 +54,19 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
         "/routing.css" => ("text/css", include_bytes!("../ui/routing.css")),
         "/stats.css" => ("text/css", include_bytes!("../ui/stats.css")),
         "/mini.css" => ("text/css", include_bytes!("../ui/mini.css")),
+        "/labs.css" => ("text/css", include_bytes!("../ui/labs.css")),
+        "/labs.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/labs.js")),
+        ),
+        "/lan.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/lan.js")),
+        ),
+        "/recipes.js" => (
+            "text/javascript",
+            include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/recipes.js")),
+        ),
         "/icons.js" => (
             "text/javascript",
             include_bytes!(concat!(env!("RILL_DESKTOP_UI"), "/icons.js")),
@@ -192,7 +205,32 @@ async fn handle(service: Service, arg: Value, owner: isize) -> Result<Value> {
     match string(&arg, "cmd")? {
         "check_updates" => return rill::update::check().await,
         "changelog" => return Ok(json!(rill::update::CHANGELOG)),
-        "snapshot" | "settings" | "action" | "add" | "temporary_limit" | "file_limit" => {
+        "lan" => return rill::lan::command(arg).await,
+        "network_interfaces" => {
+            return tokio::task::spawn_blocking(|| {
+                Ok(json!({"addresses":rill::transport::interfaces(), "h3":cfg!(feature="http3")}))
+            })
+            .await?;
+        }
+        "recipes" | "save_recipe" | "delete_recipe" => {
+            return tokio::task::spawn_blocking(move || {
+                let dir = rill::app_dir()?;
+                let recipes = match string(&arg, "cmd")? {
+                    "save_recipe" => {
+                        rill::recipes::save(&dir, serde_json::from_value(arg["recipe"].clone())?)?
+                    }
+                    "delete_recipe" => rill::recipes::delete(
+                        &dir,
+                        serde_json::from_value(arg["recipe_id"].clone())?,
+                    )?,
+                    _ => rill::recipes::list(&dir)?,
+                };
+                Ok(json!(recipes))
+            })
+            .await?;
+        }
+        "snapshot" | "settings" | "action" | "add" | "temporary_limit" | "file_limit"
+        | "deadline" | "run_recipe" => {
             return service.call(serde_json::from_value(arg)?).await;
         }
         "check_files" => {
@@ -998,8 +1036,13 @@ pub fn run(
                             let _ = cb.send_event(Ui::Reply(id, result));
                         });
                     }
-                    Some(cmd @ ("choose_folder" | "pick_torrent" | "import")) => {
+                    Some(cmd @ ("choose_folder" | "pick_torrent" | "import" | "pick_lan" | "pick_map" | "pick_original" | "pick_peer" | "create_map")) => {
                         let picker = match cmd {
+                            "pick_lan" => dialogs::Pick::Lan,
+                            "pick_map" => dialogs::Pick::Map,
+                            "pick_original" => dialogs::Pick::Original,
+                            "pick_peer" => dialogs::Pick::PeerMetadata,
+                            "create_map" => dialogs::Pick::CreateMap,
                             "choose_folder" => dialogs::Pick::Folder,
                             "pick_torrent" => dialogs::Pick::Torrent,
                             _ => dialogs::Pick::Links,

@@ -98,6 +98,13 @@ pub enum Command {
         ids: Vec<Uuid>,
         limit: u64,
     },
+    Deadline {
+        job: Uuid,
+        deadline: Option<u64>,
+    },
+    RunRecipe {
+        recipe_id: Uuid,
+    },
     Target {
         id: Uuid,
     },
@@ -307,11 +314,14 @@ impl Manager {
         if recovery.legacy {
             notices.push("Upgraded an older queue. Review paused links before resuming.".into());
         }
-        let pool = Pool::new(
+        let mut pool = Pool::new(
             client::build()?,
             queue.settings.limit,
             queue.settings.connections,
         );
+        pool.configure_acceleration(&dir, &queue.settings.labs);
+        pool.transport = crate::transport::Transport::new(&queue.settings.labs);
+        pool.gaming.configure(queue.settings.labs.gaming_ms);
         let mut recovered = false;
         let mut forget_source = false;
         let mut ids = HashSet::new();
@@ -498,6 +508,15 @@ impl Manager {
                         (!ranges.is_empty()).then_some((id, ranges))
                     })
                     .collect::<HashMap<_, _>>();
+                let diagnostics = self
+                    .active
+                    .iter()
+                    .filter_map(|(id, task)| {
+                        task.live.connections.diagnostics().map(|stats| (id, stats))
+                    })
+                    .collect::<HashMap<_, _>>();
+                let performance = json!({"jobs":diagnostics, "transport":self.pool.transport.diagnostics(),
+                    "delay":self.pool.gaming.delay(), "gaming_limit":self.pool.gaming.limiter.rate()});
                 if let Command::Poll { revision } = cmd
                     && revision == self.revision
                 {
@@ -511,11 +530,11 @@ impl Manager {
                         .filter(|job| self.active.contains_key(&job.id))
                         .collect();
                     return Ok(
-                        json!({"updates":changes,"channels":channels,"revision":self.revision,"free":self.space.0}),
+                        json!({"updates":changes,"channels":channels,"performance":performance,"revision":self.revision,"free":self.space.0}),
                     );
                 }
                 Ok(
-                    json!({"jobs":self.queue.jobs,"channels":channels,"settings":self.queue.settings,"free":self.space.0,
+                    json!({"jobs":self.queue.jobs,"channels":channels,"performance":performance,"settings":self.queue.settings,"free":self.space.0,
                     "focus":self.focus,"revision":self.revision,"warning":self.warning.as_ref().or(self.cleanup_warning.as_ref()).or(self.recovery.as_ref()),"version":env!("CARGO_PKG_VERSION"),
                     "limit_until":self.limit_until,"effective_limit":self.pool.limiter.rate()}),
                 )
@@ -681,6 +700,59 @@ impl Manager {
                 }
                 Ok(json!(ids))
             }
+            Command::RunRecipe { recipe_id } => {
+                let jobs = crate::recipes::prepare(
+                    self.path.parent().unwrap(),
+                    recipe_id,
+                    &self.queue.settings,
+                )?;
+                let ids: Vec<_> = jobs.iter().map(|j| j.id).collect();
+                let old_len = self.queue.jobs.len();
+                self.queue.jobs.extend(jobs);
+                if let Err(e) = self.save() {
+                    self.queue.jobs.truncate(old_len);
+                    return Err(e);
+                }
+                Ok(json!(ids))
+            }
+            Command::Deadline { job: id, deadline } => {
+                let index = self
+                    .queue
+                    .jobs
+                    .iter()
+                    .position(|j| j.id == id)
+                    .context("Download removed")?;
+                let job = &mut self.queue.jobs[index];
+                ensure!(
+                    job.status != Status::Completed
+                        && job.torrent.is_none()
+                        && job.quality.is_none()
+                        && job.zip.is_none(),
+                    "Choose an unfinished direct download"
+                );
+                ensure!(
+                    deadline.is_none_or(|t| t > now().max(job.scheduled.unwrap_or_default())
+                        && t <= 253_402_300_799_000),
+                    "Choose a deadline after the start time"
+                );
+                let old = std::mem::replace(&mut job.deadline, deadline);
+                if let Err(e) = self.save() {
+                    self.queue.jobs[index].deadline = old;
+                    return Err(e);
+                }
+                if let Some(active) = self.active.get(&id) {
+                    active.live.update(|j| j.deadline = deadline);
+                    let j = &self.queue.jobs[index];
+                    active.limit.set_limit(crate::pacing::deadline_rate(
+                        deadline,
+                        j.total,
+                        j.done,
+                        now(),
+                        j.speed_limit,
+                    ));
+                }
+                Ok(Value::Null)
+            }
             Command::Settings { settings } => {
                 if settings.folder == self.queue.settings.folder
                     && settings.rules == self.queue.settings.rules
@@ -696,6 +768,13 @@ impl Manager {
                 }
                 if old.connections != self.queue.settings.connections {
                     self.pool.set_connections(self.queue.settings.connections);
+                }
+                if old.labs != self.queue.settings.labs {
+                    let labs = &self.queue.settings.labs;
+                    self.pool
+                        .configure_acceleration(self.path.parent().unwrap(), labs);
+                    self.pool.transport.reconfigure(labs);
+                    self.pool.gaming.configure(labs.gaming_ms);
                 }
                 if old.theme != self.queue.settings.theme
                     || old.palette != self.queue.settings.palette
@@ -757,10 +836,17 @@ impl Manager {
             }
             return Err(error);
         }
-        for id in &selected {
-            if let Some(active) = self.active.get(id) {
+        for &(index, _) in &previous {
+            let j = &self.queue.jobs[index];
+            if let Some(active) = self.active.get(&j.id) {
                 active.live.update(|j| j.speed_limit = limit);
-                active.limit.set_limit(limit);
+                active.limit.set_limit(crate::pacing::deadline_rate(
+                    j.deadline,
+                    j.total,
+                    j.done,
+                    now(),
+                    limit,
+                ));
             }
         }
         self.update_torrents();
@@ -1023,6 +1109,8 @@ impl Manager {
             return;
         }
         let t = Instant::now();
+        let wall = now();
+        let mut measured = 0_u64;
         for job in &mut self.queue.jobs {
             if let Some(a) = self.active.get_mut(&job.id) {
                 if job.status == Status::Pausing || self.held.contains(&job.id) {
@@ -1030,9 +1118,28 @@ impl Manager {
                 }
                 let mut latest = a.live.get();
                 update_meter(&mut latest, &mut a.meter, t);
+                if latest.deadline.is_some() {
+                    let target = crate::pacing::deadline_rate(
+                        latest.deadline,
+                        latest.total,
+                        latest.done,
+                        wall,
+                        latest.speed_limit,
+                    );
+                    let current = a.limit.rate();
+                    if current.abs_diff(target) > target / 50
+                        || current > latest.speed_limit && latest.speed_limit > 0
+                    {
+                        a.limit.set_limit(target);
+                    }
+                }
+                if latest.quality.is_none() && latest.torrent.is_none() {
+                    measured = measured.saturating_add(latest.speed);
+                }
                 *job = latest;
             }
         }
+        self.pool.gaming.tick(measured, t);
     }
 
     fn schedule(&mut self, network: &watch::Receiver<bool>) {
@@ -1041,7 +1148,16 @@ impl Manager {
         let focus = self.yield_others(offline, now);
         let settings = &self.queue.settings;
         self.next_due = None;
-        for job in &mut self.queue.jobs {
+        let mut queue: Vec<_> = self
+            .queue
+            .jobs
+            .iter_mut()
+            .filter(|job| matches!(job.status, Status::Queued | Status::Scheduled))
+            .collect();
+        if queue.iter().any(|j| j.deadline.is_some()) {
+            queue.sort_by_key(|j| j.deadline.unwrap_or(u64::MAX));
+        }
+        for job in queue {
             if job.status == Status::Scheduled && job.scheduled.is_none_or(|t| t <= now) {
                 job.status = Status::Queued;
                 job.scheduled = None;
@@ -1101,7 +1217,13 @@ impl Manager {
             job.resumable = false;
             let cancel = CancellationToken::new();
             let live = Live::new(job.clone());
-            let limit = Arc::new(Limiter::new(job.speed_limit));
+            let limit = Arc::new(Limiter::new(crate::pacing::deadline_rate(
+                job.deadline,
+                job.total,
+                job.done,
+                now,
+                job.speed_limit,
+            )));
             let pool = self.pool.for_file(limit.clone());
             let torrents = job.torrent.as_ref().map(|_| {
                 let ctl = crate::torrent::Control::new(settings);
@@ -1161,6 +1283,9 @@ impl Manager {
         let Some(a) = self.active.remove(&id) else {
             return;
         };
+        if self.active.is_empty() {
+            self.pool.gaming.reset();
+        }
         let mut job = a.live.get();
         let Some(index) = self.queue.jobs.iter().position(|j| j.id == id) else {
             return;

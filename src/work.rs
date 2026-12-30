@@ -137,7 +137,6 @@ pub(crate) fn file_id(path: &Path) -> Result<FileId> {
     Ok(info(path)?.id)
 }
 
-#[cfg(unix)]
 pub(crate) fn opened_file_id(file: &fs::File) -> Result<FileId> {
     Ok(handle_info(file)?.id)
 }

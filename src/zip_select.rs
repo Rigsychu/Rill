@@ -4,7 +4,7 @@ mod directory;
 mod remote;
 mod transfer;
 
-pub(crate) use directory::package;
+pub(crate) use directory::{local_entries, package, unpack_local};
 
 use crate::{http::Pool, links, names};
 use anyhow::{Context, Result, ensure};

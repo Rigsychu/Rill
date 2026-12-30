@@ -1,0 +1,75 @@
+"""Real WebView and queue checks with no external transfers or adapter changes."""
+import json
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from desktop_driver import ROOT, app
+from playwright.sync_api import expect
+
+
+def run():
+    with tempfile.TemporaryDirectory(dir=ROOT / ".qa", ignore_cleanup_errors=True) as tmp:
+        state = Path(tmp)
+        settings = {"folder": str(state / "files"), "tray": False}
+        (state / "queue.json").write_text(json.dumps({"settings": settings, "jobs": []}), "utf-8")
+        deadline = (datetime.now() + timedelta(days=1)).isoformat(timespec="minutes")
+        with app(state) as (page, errors):
+            loc = page.locator
+            menu = lambda name: page.get_by_role("menuitem", name=name).click()
+            loc("#options").click()
+            menu("Rill Labs")
+            expect(loc("#lab-network")).to_contain_text("HTTP/2")
+            expect(loc("#lab-predictive")).not_to_be_checked()
+            loc("#lab-predictive").check()
+            loc("#lab-shadow").check()
+            loc("#lab-gaming").fill("3")
+            loc("#accept").click()
+            expect(loc("#dialog-error")).to_contain_text("250")
+            loc("#lab-gaming").fill("25")
+            loc("#accept").click()
+            expect(loc("#dialog")).not_to_be_visible()
+            loc("#options").click()
+            menu("Fusion & file repair")
+            loc("#accept").click()
+            expect(loc("#dialog-error")).to_contain_text(".rillmap")
+            loc("#cancel").click()
+            loc("#new").click()
+            loc("#urls").fill("https://files.example.invalid/download.bin")
+            loc("#start").select_option("paused")
+            loc("#extra").click()
+            loc("#finish-by").fill(deadline)
+            loc("#accept").click()
+            expect(loc(".item")).to_have_count(1)
+            loc(".item").click(button="right")
+            menu("Download Doctor")
+            expect(loc("#lab-doctor")).to_contain_text("Finish by")
+            expect(loc("#lab-doctor")).to_contain_text("paused")
+            loc("#cancel").click()
+            assert not errors, errors
+
+        with app(state) as (page, errors):
+            loc = page.locator
+            loc("#options").click()
+            menu("Rill Labs")
+            expect(loc("#lab-predictive")).to_be_checked()
+            expect(loc("#lab-shadow")).to_be_checked()
+            expect(loc("#lab-gaming")).to_have_value("25")
+            loc("#cancel").click()
+            loc(".item").click(button="right")
+            menu("Change deadline")
+            expect(loc("#lab-time")).to_have_value(deadline)
+            loc("#lab-clear").click()
+            loc("#accept").click()
+            loc(".item").click(button="right")
+            menu("Set deadline")
+            expect(loc("#lab-time")).to_have_value("")
+            loc("#lab-time").fill("2020-01-01T01:00")
+            loc("#accept").click()
+            expect(loc("#dialog-error")).to_contain_text("deadline")
+            assert not errors, errors
+    print("Labs, Fusion validation, Doctor and deadlines passed")
+
+
+if __name__ == "__main__":
+    run()

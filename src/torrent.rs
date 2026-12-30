@@ -2,11 +2,12 @@
 //! picker retains the source bytes until confirmation. The WebView receives
 //! only a short-lived ticket and validated relative names, never a local file-read
 //! primitive. File selections refer to that ticket's non-padding entries.
-mod metadata;
+pub(crate) mod metadata;
 mod runner;
 mod selection;
 #[cfg(unix)]
 mod unix;
+pub(crate) use runner::fusion_session;
 pub(crate) use runner::{Control, download, retryable};
 pub use runner::{cancel_magnet_preview, preview_magnet};
 

@@ -134,6 +134,36 @@ Open **Details** to see how many mirrors matched. Rill measures incoming bytes a
 
 When one range slows down and no speed cap is active, a free connection can take over part of the remaining work. Saved bytes stay in place. Actual speed depends on the server, network and storage.
 
+## Rill Labs
+
+The features in this section are available in the development build after 0.7.0. Open **… → Rill Labs** to change the optional experiments. All start off. Compare the result on your own transfers with **right-click → Download Doctor**. A server can impose a fixed speed limit regardless of connection count.
+
+| Control | What changes |
+| --- | --- |
+| Adaptive memory | Rill learns connection counts from previous transfers. It stores up to 128 hashed origins, timestamps and connection counts in `connection-memory.json`. Entries are used for up to seven days. Turning memory off clears the cache. |
+| Predictive splitting | A free worker can take part of a slow range to shorten a long tail. |
+| Endgame racing | A second verified mirror can race a small remaining range. Both requests may use data. |
+| Disk-aware buffering | Rill adjusts the write buffer in response to observed disk write times. |
+| Shadow scheduler | Download Doctor estimates an alternative connection count from measured samples. The estimate doesn't start another transfer. |
+| Protocol racing | Rill compares response times on different scheduled ranges. Standard builds include HTTP/1.1 and HTTP/2. For an experimental HTTP/3 build, set `RUSTFLAGS="--cfg reqwest_unstable"` and add `--features http3` to the Cargo build command. |
+| Gaming mode | Enter an extra delay target of 5–250 ms. Sustained increases in HTTP response time reduce direct download throughput. Server delays also affect the estimate. Rill doesn't measure your game ping. Set 0 to disable. |
+| Primary and secondary network | Select addresses on two different connections. Only eligible ranges use the second address. The allowance is in MiB per running app session and includes canceled or failed requests. Restarting resets the allowance. It excludes protocol overhead, probes, full streams and traffic routed by the OS. Either connection may incur charges. |
+
+The last route, gaming cap and HTTP delay in Download Doctor describe app-wide activity. For a direct download, open **New download → Mirrors & SHA-256 · Finish by** and enter a local time. You can also right-click a row to set, change or clear its deadline. Earlier deadlines take priority for free slots. Once the size is known, Rill paces the remaining bytes with 15% headroom and releases the pacing target in the last 30 seconds. Existing speed limits remain in effect. A deadline can't guarantee completion.
+
+### Repair or update a file
+
+1. Obtain a trusted block map from the publisher, or use **… → Fusion & file repair → Create a block map** on a known-good copy. Rill writes a `.rillmap` next to the selected file. A map of an already damaged file would describe the damaged bytes.
+2. Enter a direct link for the desired version and choose its map. Optionally select the old or damaged file for local reuse. Rill can recognize matching blocks at block boundaries even when reordered. The original stays intact.
+3. Optionally add mirrors and a known SHA-256, or select matching public single-file v1 torrent metadata. Peers and trackers can see your IP. Fusion disables uploads and uses HTTP alone when capped.
+4. Start the transfer. Rill verifies blocks and checks the final SHA-256 before publishing the new file. Download details show local and peer contributions.
+
+### Play, repeat or share
+
+- **Instant Play** appears on eligible in-progress MP4, M4V and WebM files from resumable HTTP or a single-file torrent. Use the row menu or Details. Seeking waits for written ranges or verified pieces. Whole-file checksum jobs wait until verification finishes. Playback depends on system codecs.
+- **… → Download recipes** stores reusable groups of up to 100 public HTTP(S) links with optional checksums and relative subfolders. Use stable links without credentials or temporary tokens. Rill accepts the query options `download=1` and `raw=1`. Optional ZIP extraction requires a matching SHA-256. It supports Stored and Deflate entries with limits of 10,000 entries, 4 GiB expanded and 200× expansion. Existing files are preserved. Deleting a recipe leaves its queued downloads in place.
+- **… → Rill LAN** sends a single selected file to another running instance on the same private IPv4 subnet. Choose the address, start sharing and send the 30-minute invitation privately. The first device to pair has exclusive access. The recipient reviews the name, size and checksum before choosing a folder. This encrypted transfer is separate from the queue. Keep both apps open for pause and resume. Stop sharing to revoke access.
+
 ## Transfer settings and recovery
 
 - Servers with range support and a stable file version allow parallel requests and resume after a restart. A single stream may need to start over after a pause. During a temporary outage Rill waits and retries. If a signed redirect expires, Rill rechecks the original link. Reusing saved bytes requires the same source, destination origin and path, strong ETag and size.
@@ -181,6 +211,8 @@ In the popup, choose **All file sizes** or a minimum from 1 MB to 1 GB under **T
 Right-click the Rill toolbar icon and check **Keep next download in Chrome** to make a one-file exception for the next eligible download. Uncheck it to cancel. Switch off **Take over downloads** to leave all downloads in Chrome. Right-click individual links, images or videos to send them to Rill. Very short downloads, private windows, other extensions’ downloads and non-web addresses such as `blob:` normally stay in the browser. Links that depend on a sign-in, form submission, browser cookies, headers or a one-use token can fail. Use the original site in Chrome with takeover off for those.
 
 ## Video, playlists, audio and GIFs
+
+If **Check qualities** reports a sign-in or bot check, the site requested verification from Rill's media tool. Your browser can still be signed in. Rill does not copy browser cookies. Retry later or use the site's own download option where available.
 
 With **Download buttons** enabled, hover over a video or photo on X, or a YouTube video. Click **Download** to send it straight to the queue. For YouTube or X videos, the main button selects the best available quality. Click the arrow next to it for resolutions, GIF or audio. You can choose **All websites** to include direct public images and videos on other HTTP and HTTPS pages. Chrome asks before granting that wider access. Refresh tabs after enabling. Buttons skip small icons and embedded frames. Generic pages need a direct file address, so a player using a `blob:` stream may have no button.
 
@@ -336,6 +368,10 @@ The end-to-end tests use Python Playwright and Chromium for Testing. They requir
 python -m pip install playwright
 python -m playwright install chromium
 python -B tests/desktop_flows.py
+python -B tests/desktop_labs.py
+python -B tests/desktop_instant.py
+python -B tests/desktop_recipes.py
+python -B tests/desktop_lan.py
 python -B tests/desktop_overview.py
 python -B tests/desktop_updates.py
 python -B tests/desktop_add.py
