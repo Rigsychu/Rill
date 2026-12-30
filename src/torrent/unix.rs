@@ -359,6 +359,7 @@ mod tests {
 
     fn bundle(count: usize) -> Manifest {
         Manifest {
+            trackers: vec![],
             name: "Results".into(),
             private: true,
             multi: true,

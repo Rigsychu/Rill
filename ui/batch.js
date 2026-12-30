@@ -7,11 +7,36 @@
   const lines = (raw) => raw.split(/\r\n?|\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith("#"));
   const address = /^https?:\/\//i;
 
+  function readMagnet(raw) {
+    try {
+      const params = [...new URL(raw).searchParams];
+      return {
+        name: params.find(([key]) => key === "dn")?.[1].trim() || "",
+        v1: params.some(([key, value]) =>
+          /^xt(\.\d+)?$/i.test(key) && /^urn:btih:([a-f\d]{40}|[a-z2-7]{32})$/i.test(value)),
+      };
+    } catch { return { name: "", v1: false }; }
+  }
+
+  // Some copy buttons put a Base64 envelope on the clipboard. Only unwrap
+  // an entire magnet, never look inside URLs or decode arbitrary payloads.
+  function unpackMagnet(raw) {
+    if (raw.length < 60 || raw.length > 24 * 1024) return raw;
+    const value = raw.trim();
+    if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(value)) return raw;
+    try {
+      const bytes = atob(value.replace(/-/g, "+").replace(/_/g, "/"));
+      if (bytes.length > 16384 || !/^magnet:\?/i.test(bytes) || /[\x00-\x1f\x7f#]/.test(bytes)) return raw;
+      const link = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(bytes, c => c.charCodeAt(0)));
+      return readMagnet(link).v1 ? link : raw;
+    } catch { return raw; }
+  }
+
   // Split pasted sequences only before a new absolute URL. Leave literal
   // spaces in paths and nested URLs in redirects or archive links intact.
   function normalize(raw) {
     return raw.split(/\r\n?|\n/).map((s) =>
-      address.test(s.trimStart()) ? s.replace(/[ \t]+(?=https?:\/\/)/gi, "\n") : s,
+      address.test(s.trimStart()) ? s.replace(/[ \t]+(?=https?:\/\/)/gi, "\n") : unpackMagnet(s),
     ).join("\n");
   }
 
@@ -464,6 +489,14 @@
       if (!raw) return;
       const input = e.currentTarget;
       const whole = !input.value || (input.selectionStart === 0 && input.selectionEnd === input.value.length);
+      const link = whole && unpackMagnet(raw);
+      if (link && link !== raw) {
+        e.preventDefault();
+        input.value = link;
+        if (index == null) changed();
+        else sync();
+        return;
+      }
       if (index == null && plain) return;
       const normalized = normalize(raw);
       const entries = lines(normalized);
@@ -593,5 +626,5 @@
       get inRows() { return !!rows.length; },
     };
   }
-  window.RillBatch = { open, lines, normalize, batchURL };
+  window.RillBatch = { open, lines, normalize, batchURL, readMagnet };
 })();

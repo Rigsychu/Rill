@@ -1,4 +1,5 @@
 """Offline New download tests. Exercise the shipped page against a recording IPC bridge."""
+import base64
 import re
 
 from desktop_driver import ROOT, sync_playwright
@@ -327,6 +328,46 @@ def paste_into(field, text):
     }""", text)
 
 
+def encoded_magnets(page):
+    loc = page.locator
+    link = MAGNET + "&dn=Test 🎥&tr=http%3A%2F%2Fbt.example.org%3A6969%2Fannounce&ws="
+    encoded = base64.b64encode(link.encode()).decode()
+    unpadded = base64.urlsafe_b64encode(link.encode()).decode().rstrip("=")
+    before = len(calls(page, "preview_magnet"))
+    loc("#new").click()
+    paste_into(loc("#urls"), encoded)
+    expect(loc("#urls")).to_have_value(link)
+    expect(loc("#torrent-options")).to_be_visible()
+    expect(loc("#choose-files")).to_be_visible()
+    expect(loc("#hash-block")).to_be_hidden()
+    assert len(calls(page, "preview_magnet")) == before
+    assert accept(page)["urls"] == link
+
+    loc("#new").click()
+    loc("#paste").click()
+    reply(page, "paste", unpadded)
+    expect(loc("#urls")).to_have_value(link)
+    loc("#cancel").click()
+
+    page.keyboard.press("Control+v")
+    reply(page, "paste", encoded)
+    expect(loc("#urls")).to_have_value(link)
+    loc("#cancel").click()
+
+    loc("#new").click()
+    loc("#row-mode").click()
+    paste_into(loc("#link-0"), unpadded)
+    expect(loc("#link-0")).to_have_value(link)
+    assert accept(page)["urls"] == link
+    assert len(calls(page, "preview_magnet")) == before
+
+    for raw in ("https://example.test/file?token=" + encoded, encoded + "!!",
+                base64.b64encode((link + "\nhttps://example.test").encode()).decode(),
+                base64.b64encode(("magnet:?dn=" + "z" * 80).encode()).decode(),
+                base64.b64encode((link + "z" * 16384).encode()).decode()):
+        assert page.evaluate("s => RillBatch.normalize(s)", raw) == raw
+
+
 def batches(page):
     loc = page.locator
     links = [f"https://example.test/file-{i}.bin?x=a%2Bb&k=1&k=2" for i in range(6)]
@@ -503,6 +544,7 @@ def run():
         page.on("pageerror", lambda error: errors.append(str(error)))
         load(page)
         torrents(page)
+        encoded_magnets(page)
         archives(page)
         playlist(page)
         page.evaluate("state.settings.theme = 'light'; rill.state({...state, revision: ++state.revision})")

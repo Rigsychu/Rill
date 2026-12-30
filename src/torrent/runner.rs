@@ -200,6 +200,7 @@ fn describe(live: &Live, source: &Source) {
             t.available = source.available;
             t.multi = meta.multi;
             t.private = meta.private;
+            t.public_search = false;
         }
         j.set_name(meta.name.clone());
         j.total = Some(source.size);
@@ -329,11 +330,61 @@ fn transfer_error(error: &anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!(message)
 }
 
-async fn lookup(session: &Arc<Session>, link: &str, payload: &Path) -> Result<ListOnlyResponse> {
-    ensure!(
-        session.get_dht().is_some() || !allow_dht(None, link),
-        "This magnet has no trackers and DHT is disabled. Choose a magnet with a tracker."
-    );
+// Fixed public announce endpoints from ngosang/trackerslist. Only exact
+// matches count, never a hostname suffix, custom path or passkey query.
+const PUBLIC_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "https://tracker.aburaya.live/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://open.tracker.cl:1337/announce",
+    "udp://exodus.desync.com:6969/announce",
+];
+
+fn backup_link(link: &str, approved: bool, public: &[&str]) -> Option<String> {
+    let magnet = librqbit::Magnet::parse(link).ok()?;
+    let existing = &magnet.trackers;
+    if !approved && !existing.iter().all(|url| public.contains(&url.as_str())) {
+        return None;
+    }
+    // Construct a separate request with just the hash and new endpoints.
+    // Do not forward the name, original URLs or any other magnet fields.
+    let hash = magnet.as_id20()?.as_string();
+    let mut out = url::Url::parse(&format!("magnet:?xt=urn:btih:{hash}")).ok()?;
+    let mut extra = public
+        .iter()
+        .filter(|&&url| !existing.iter().any(|s| s == url))
+        .take(3)
+        .peekable();
+    extra.peek()?;
+    for url in extra {
+        out.query_pairs_mut().append_pair("tr", url);
+    }
+    Some(out.into())
+}
+
+fn backups(link: &str, approved: bool) -> Option<String> {
+    if std::env::var_os("RILL_TORRENT_NO_DHT").is_none() {
+        return backup_link(link, approved, PUBLIC_TRACKERS);
+    }
+    #[cfg(debug_assertions)]
+    if let Ok(local) = std::env::var("RILL_TEST_PUBLIC_TRACKERS") {
+        let endpoints: Vec<_> = local
+            .split(',')
+            .filter(|s| {
+                s.strip_prefix("http://127.0.0.1:")
+                    .and_then(|s| s.strip_suffix("/announce"))
+                    .and_then(|s| s.parse::<std::num::NonZeroU16>().ok())
+                    .is_some()
+            })
+            .collect();
+        return backup_link(link, approved, &endpoints);
+    }
+    None
+}
+
+async fn query(session: &Arc<Session>, link: &str, payload: &Path) -> Result<ListOnlyResponse> {
     let options = AddTorrentOptions {
         list_only: true,
         output_folder: Some(
@@ -344,17 +395,90 @@ async fn lookup(session: &Arc<Session>, link: &str, payload: &Path) -> Result<Li
         ),
         ..Default::default()
     };
-    let answer = time::timeout(
-        network_timeout("RILL_TEST_MAGNET_TIMEOUT_MS", Duration::from_secs(150)),
-        session.add_torrent(AddTorrent::from_url(link.to_owned()), Some(options)),
-    )
-    .await
-    .map_err(|_| NetworkFailure::MetadataTimeout)?
-    .map_err(lookup_error)?;
+    let answer = session
+        .add_torrent(AddTorrent::from_url(link.to_owned()), Some(options))
+        .await
+        .map_err(lookup_error)?;
     let AddTorrentResponse::ListOnly(list) = answer else {
         bail!("Missing torrent metadata")
     };
     Ok(list)
+}
+
+async fn lookup(
+    session: &Arc<Session>,
+    link: &str,
+    payload: &Path,
+    job: Option<(&Info, &Live)>,
+) -> Result<ListOnlyResponse> {
+    ensure!(
+        session.get_dht().is_some() || !allow_dht(None, link),
+        "This magnet has no trackers and DHT is disabled. Choose a magnet with a tracker."
+    );
+    // One deadline and cancellation scope for both queries. A slow original
+    // peer can still win after we start asking the additional trackers.
+    time::timeout(
+        network_timeout("RILL_TEST_MAGNET_TIMEOUT_MS", Duration::from_secs(150)),
+        async {
+            let original = query(session, link, payload);
+            tokio::pin!(original);
+            let approved = job.is_some_and(|(t, _)| t.public_search);
+            if job.is_some_and(|(t, _)| t.private || t.from_file || t.files != 0) {
+                return original.await;
+            }
+            let Some(extra) = backups(link, approved) else {
+                return original.await;
+            };
+            let grace = if approved {
+                Duration::ZERO
+            } else {
+                network_timeout("RILL_TEST_TRACKER_GRACE_MS", Duration::from_secs(15))
+            };
+            let pending = tokio::select! {
+                biased;
+                result = &mut original => match result {
+                    Err(e) if retryable(&e) => false,
+                    other => return other,
+                },
+                _ = time::sleep(grace) => true,
+            };
+            if let Some((_, live)) = job {
+                live.update(|j| j.note = Some("Trying public trackers".into()));
+            }
+            let backup = async {
+                let list = query(session, &extra, payload).await?;
+                if list.info.info().private {
+                    if let Some((_, live)) = job {
+                        live.update(|j| {
+                            if let Some(t) = &mut j.torrent {
+                                t.private = true;
+                                t.public_search = false;
+                            }
+                        });
+                    }
+                    bail!("This torrent is private. Use its original tracker or .torrent file.");
+                }
+                Ok(list)
+            };
+            tokio::pin!(backup);
+            if !pending {
+                return backup.await;
+            }
+            tokio::select! {
+                biased;
+                result = &mut original => match result {
+                    Err(e) if retryable(&e) => backup.await,
+                    other => other,
+                },
+                result = &mut backup => match result {
+                    Err(e) if retryable(&e) => original.await,
+                    other => other,
+                },
+            }
+        },
+    )
+    .await
+    .map_err(|_| NetworkFailure::MetadataTimeout)?
 }
 
 static PREVIEW: Mutex<Option<CancellationToken>> = Mutex::new(None);
@@ -390,7 +514,7 @@ pub async fn preview_magnet(raw: &str) -> Result<serde_json::Value> {
     let result = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(anyhow::anyhow!("Torrent preview cancelled")),
-        result = lookup(&session, &link, root.path()) => result,
+        result = lookup(&session, &link, root.path(), None) => result,
     };
     session.stop().await;
     let bytes = result?.torrent_bytes.to_vec();
@@ -399,9 +523,9 @@ pub async fn preview_magnet(raw: &str) -> Result<serde_json::Value> {
     Ok(super::remember(bytes, meta, Some(link)))
 }
 
-async fn resolve(session: &Arc<Session>, job: &Job, payload: &Path) -> Result<Source> {
-    let list = lookup(session, &job.url, payload).await?;
+async fn resolve(session: &Arc<Session>, job: &Job, payload: &Path, live: &Live) -> Result<Source> {
     let info = job.torrent.as_ref().context("Invalid torrent job")?;
+    let list = lookup(session, &job.url, payload, Some((info, live))).await?;
     let resolved = source(info, list.torrent_bytes.to_vec(), list.seen_peers)?;
     write_source(job, &resolved.bytes)?;
     Ok(resolved)
@@ -577,6 +701,15 @@ async fn pump(
                 .to_owned(),
         ),
         initial_peers: Some(source.peers.clone()),
+        // When a backup won, rqbit stored only those endpoints in the
+        // synthesized metadata. Retain the originals on transfer and resume.
+        trackers: if !source.meta.private && job.torrent.as_ref().is_some_and(|t| !t.from_file) {
+            let mut originals = librqbit::Magnet::parse(&job.url)?.trackers;
+            originals.retain(|s| !source.meta.trackers.contains(s));
+            Some(originals)
+        } else {
+            None
+        },
         ..Default::default()
     };
     let handle = session
@@ -772,7 +905,12 @@ pub(crate) async fn download(
         let session = session(
             &payload,
             policy,
-            allow_dht(src.as_ref().map(|s| s.meta.private), &job.url),
+            allow_dht(
+                src.as_ref()
+                    .map(|s| s.meta.private)
+                    .or(info.private.then_some(true)),
+                &job.url,
+            ),
         )
         .await?;
         let mut pins = None;
@@ -780,7 +918,7 @@ pub(crate) async fn download(
             if src.is_none() {
                 let obtained = tokio::select! {
                     _ = cancel.cancelled() => return Ok(Exit::Pause),
-                    result = resolve(&session, job, &payload) => result?,
+                    result = resolve(&session, job, &payload, live) => result?,
                 };
                 describe(live, &obtained);
                 let private = obtained.meta.private;
@@ -918,6 +1056,31 @@ mod tests {
         assert_eq!(peer_progress(&stats), (120, Some(0)));
         stats.live = None;
         assert_eq!(peer_progress(&stats), (0, None));
+    }
+
+    #[test]
+    fn backup_search_requires_exact_public_endpoints_or_consent() {
+        use super::{PUBLIC_TRACKERS, backup_link};
+        let plain = "magnet:?xt=urn:btih:0123456789012345678901234567890123456789";
+        let first = PUBLIC_TRACKERS[0];
+        let backup = |link: &str, approved| backup_link(link, approved, PUBLIC_TRACKERS);
+        let tracked = format!("{plain}&tr={first}&dn=sample");
+        let extra = backup(&tracked, false).unwrap();
+        let parsed = librqbit::Magnet::parse(&extra).unwrap();
+        assert_eq!(parsed.trackers, PUBLIC_TRACKERS[1..4]);
+        assert!(!extra.contains("sample"));
+        assert!(backup(plain, false).is_some());
+        for unknown in [
+            "https://unlisted.invalid/announce",
+            "udp://open.stealth.si:80/secret",
+            "https://tracker.aburaya.live/announce%3Fsecret",
+        ] {
+            let mixed = format!("{tracked}&tr={unknown}");
+            assert!(backup(&mixed, false).is_none());
+            let approved = backup(&mixed, true).unwrap();
+            assert_eq!(approved, extra);
+        }
+        assert!(backup_link(&tracked, true, &[first]).is_none());
     }
 
     #[test]

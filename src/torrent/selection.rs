@@ -287,6 +287,7 @@ mod tests {
         let piece = 1024 * 1024;
         let gap = 1024 * 1024 * 1024;
         let mut manifest = Manifest {
+            trackers: vec![],
             name: "set".into(),
             private: false,
             multi: true,

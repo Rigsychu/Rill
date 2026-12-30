@@ -1,4 +1,5 @@
 """Test .torrent confirmation, metadata tickets and magnet UI with only loopback peers."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import tempfile
 from unittest.mock import patch
 
 from desktop_driver import ROOT, app, screenshot
+from desktop_add import paste_into
 from package_smoke import request
 from torrent_fixture import torrent_fixture
 from playwright.sync_api import expect
@@ -116,7 +118,37 @@ def run():
             swarm.assert_files(dest)
             assert (dest / (swarm.name + ".torrent")).read_bytes() == swarm.torrent
             assert not errors, errors
-    print("Local .torrent, ticket, restart, folder output, cap validation, magnet, bridge confirmation and HTTP import passed.")
+    # An unfamiliar tracker gets no automatic public search. The user can
+    # opt into it for just this magnet, even after declining the first time.
+    with tempfile.TemporaryDirectory(dir=ROOT / ".qa", ignore_cleanup_errors=True) as tmp, \
+            torrent_fixture(size=12345, private=False) as empty, \
+            torrent_fixture(size=12345, private=False) as seed, \
+            patch.dict(os.environ, RILL_TORRENT_NO_DHT="1", NO_PROXY="*",
+                       RILL_TEST_PUBLIC_TRACKERS=seed.tracker, RILL_TEST_MAGNET_TIMEOUT_MS="1500"):
+        empty.peers = b""
+        root = Path(tmp)
+        dest = root / "Downloads"
+        with app(root / "state") as (page, errors):
+            loc = page.locator
+            loc("#new").click()
+            paste_into(loc("#urls"), base64.b64encode(empty.magnet.encode()).decode())
+            expect(loc("#urls")).to_have_value(empty.magnet)
+            expect(loc("#torrent-options")).to_be_visible()
+            assert not empty.announces and not seed.announces
+            loc("#save-to").fill(str(dest))
+            loc("#start").select_option("paused")
+            loc("#accept").click()
+            paused = loc(".item[data-status=paused]")
+            for button in ("cancel", "accept"):
+                paused.click(button="right")
+                page.get_by_text("Retry with public trackers…", exact=True).click()
+                expect(loc("#dialog")).to_contain_text("torrent ID")
+                assert not seed.announces
+                loc("#" + button).click()
+            expect(loc(".item")).to_have_attribute("data-status", "completed", timeout=12000)
+            seed.assert_files(dest)
+            assert not errors, errors
+    print("Local .torrent, ticket, restart, folder output, cap validation, magnet, bridge confirmation, HTTP import and tracker retry passed.")
 
 
 if __name__ == "__main__":

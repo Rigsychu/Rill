@@ -116,6 +116,7 @@ pub enum Command {
 pub enum Action {
     Pause,
     Resume,
+    RetryPublic,
     PauseAll,
     ResumeAll,
     Remove,
@@ -888,6 +889,9 @@ impl Manager {
             return self.prioritize(ids[0]);
         }
         let all = matches!(action, PauseAll | ResumeAll | ClearCompleted);
+        if action == RetryPublic {
+            ensure!(ids.len() == 1, "Choose one public magnet");
+        }
         let ids: HashSet<_> = ids.into_iter().collect();
         ensure!(all || !ids.is_empty(), "Select a download first");
         let old = self.queue.jobs.clone();
@@ -949,6 +953,19 @@ impl Manager {
                         } else {
                             j.stop(Status::Paused);
                         }
+                    }
+                    RetryPublic
+                        if matches!(j.status, Status::Paused | Status::Failed)
+                            && j.torrent
+                                .as_ref()
+                                .is_some_and(|t| !t.private && !t.from_file && t.files == 0) =>
+                    {
+                        if let Some(info) = &mut j.torrent {
+                            info.public_search = true;
+                        }
+                        j.stop(Status::Queued);
+                        j.error = None;
+                        j.scheduled = None;
                     }
                     Resume | ResumeAll
                         if j.status == Status::Paused

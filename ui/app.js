@@ -51,6 +51,7 @@
   const torrentPhases = new Map([
     ["Waiting for peers", "Finding peers"],
     ["Looking for torrent details", "Getting info"],
+    ["Trying public trackers", "More trackers"],
     ["Checking saved pieces", "Checking files"],
   ]);
   const t = {
@@ -1061,6 +1062,13 @@
               : "Resume",
           () => act("resume", ids),
         ]);
+      if (!group && j.torrent && !j.torrent.private && !j.torrent.from_file && !j.torrent.files &&
+          ["paused", "failed"].includes(j.status))
+        items.push(["magnet", "Retry with public trackers…", () => confirmBox(
+          "Search public trackers?",
+          "Only continue if this magnet is public. Extra trackers will see your IP address and torrent ID on this attempt and future retries of this download.",
+          "Retry", "magnet", () => act("retry_public", ids),
+        )]);
       if (jobs.some(pausable)) items.push(["pause", "Pause", () => act("pause", ids)]);
       const editable = jobs.filter(canLimit);
       if (editable.length) items.push(["meter", "Speed limit…", () => fileLimit(editable)]);
@@ -1530,6 +1538,7 @@
         raw = "";
       }
     }
+    raw = RillBatch.normalize(raw);
     if (!/^(https?:\/\/|magnet:)/im.test(raw.trim())) {
       if (dialog.open) return;
       add();
@@ -1545,21 +1554,7 @@
   function localDate(d) {
     return new Date(d.getTime() - 60000 * d.getTimezoneOffset()).toISOString().slice(0, 16);
   }
-  // BitTorrent v1 hashes are 40 hex digits or 32 Base32 characters.
-  function readMagnet(raw) {
-    try {
-      const params = [...new URL(raw).searchParams];
-      return {
-        name: params.find(([key]) => key === "dn")?.[1].trim() || "",
-        v1: params.some(
-          ([key, value]) =>
-            /^xt(\.\d+)?$/i.test(key) && /^urn:btih:([a-f\d]{40}|[a-z2-7]{32})$/i.test(value),
-        ),
-      };
-    } catch {
-      return { name: "", v1: false };
-    }
-  }
+  const { readMagnet } = RillBatch;
   const oneMagnet = "Add magnet links one at a time, without other links.";
   const v1Only = "This magnet link is incomplete or isn’t BitTorrent v1.";
   function uploadHint() {
@@ -1666,7 +1661,7 @@
       </div>
       <div id="torrent-options" hidden>
         ${toggle("torrent-share", "Allow uploads for all active torrents", uploadHint(), data.settings.torrent_upload)}
-        <p class="hint">Peers can see your IP address, even with uploading off.</p>
+        <p class="hint">Peers and trackers can see your IP address, even with uploading off. Rill may try extra trackers for public magnets.</p>
       </div>
       <div id="media-options" hidden>
         <div class="lbl"><label for="quality" id="media-title" dir="auto">Video quality</label>

@@ -3,6 +3,7 @@
 import os
 import time
 import unittest
+from urllib.parse import parse_qs, urlsplit
 
 if __package__:
     from . import test_queue as queue
@@ -13,7 +14,7 @@ else:
 
 
 class Connectivity(queue.QueueTests):
-    def start(self):
+    def start(self, trackers=""):
         self.network = self.state.parent / "network"
         if not self.network.exists():
             self.set_network("offline")
@@ -23,6 +24,8 @@ class Connectivity(queue.QueueTests):
             RILL_TEST_NETWORK_FILE=str(self.network),
             RILL_TORRENT_NO_DHT="1",
             RILL_TEST_MAGNET_TIMEOUT_MS="1650",
+            RILL_TEST_PUBLIC_TRACKERS=trackers,
+            RILL_TEST_TRACKER_GRACE_MS="200",
             HTTP_PROXY=self.origin.base_url,
             NO_PROXY="localhost,127.0.0.1",
         )
@@ -56,6 +59,49 @@ class Connectivity(queue.QueueTests):
         self.action("pause", remote)
         self.assertIsNone(self.call("snapshot")["focus"])
         self.assertFalse(self.origin.requests)
+
+    def test_public_magnet_finds_a_seed_on_a_backup_tracker(self):
+        self.stop()
+        with torrent_fixture(size=12345, private=False) as empty, torrent_fixture(size=12345, private=False) as seed:
+            empty.peers = b""
+            self.start(f"{empty.tracker},{seed.tracker}")
+            self.configure(retries=0)
+            job, = self.call("add", input={"urls": empty.magnet})
+            self.wait_job(job, "connecting")
+            self.assertFalse(seed.announces)
+            result = self.wait_job(job, "completed")
+            self.assertTrue(empty.announces and seed.announces)
+            self.assertEqual(parse_qs(urlsplit(result["url"]).query)["tr"], [empty.tracker])
+            seed.assert_files(self.folder)
+
+    def test_unknown_tracker_needs_approval_for_public_search(self):
+        self.stop()
+        with torrent_fixture(size=12345, private=False) as empty, torrent_fixture(size=12345, private=False) as seed:
+            empty.peers = b""
+            self.start(seed.tracker)
+            self.configure(retries=0)
+            job, = self.call("add", input={"urls": empty.magnet})
+            self.wait_job(job, "failed")
+            self.assertTrue(empty.announces)
+            self.assertFalse(seed.announces)
+            self.assertEqual(self.action("retry_public", job), 1)
+            self.wait_job(job, "completed")
+            seed.assert_files(self.folder)
+            self.assertEqual(self.action("retry_public", job), 0)
+
+    def test_private_metadata_from_backup_never_starts_a_transfer(self):
+        self.stop()
+        with torrent_fixture(size=12345) as empty, torrent_fixture(size=12345) as seed:
+            empty.peers = b""
+            self.start(f"{empty.tracker},{seed.tracker}")
+            self.configure(retries=0)
+            job, = self.call("add", input={"urls": empty.magnet})
+            result = self.wait_job(job, "failed")
+            self.assertIn("private", result["error"])
+            self.assertTrue(result["torrent"]["private"])
+            self.assertEqual(self.action("retry_public", job), 0)
+            self.assertTrue(seed.metadata_requests)
+            self.assertEqual(seed.sent, 0)
 
     def test_magnet_retries_are_bounded_and_release_the_queue_slot(self):
         self.configure(concurrent=1, retries=1)

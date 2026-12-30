@@ -42,6 +42,9 @@ pub struct Info {
     pub selected: Option<Vec<usize>>,
     pub multi: bool,
     pub private: bool,
+    /// Explicit permission to expand discovery for this unresolved magnet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub public_search: bool,
     pub uploaded: u64,
     pub up_speed: u64,
     pub from_file: bool,

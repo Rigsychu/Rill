@@ -28,6 +28,8 @@ The desktop app and its optional media tools contact the selected sites, redirec
 
 If you send a magnet link, Rill receives the complete link, including any private tracker parameters. The desktop app asks you to confirm before downloading files. **Choose files** can contact the network for torrent metadata before confirmation. Trackers, peers and distributed lookup participants may see your IP address and the torrent identifier. Uploading file pieces is off by default.
 
+If magnet lookup stalls, Rill can ask up to three additional public trackers for peers. This happens automatically only for trackerless magnets and magnets listing exclusively recognized public tracker addresses. **Retry with public trackers** also permits this for the selected magnet on future attempts. Additional trackers receive the torrent identifier and normal BitTorrent connection details. Rill does not forward the original tracker URLs or passkeys to them. A magnet’s private flag is unknown until a peer returns metadata. For private torrents, use the original `.torrent` file. Rill excludes known private torrents from public discovery.
+
 ## What the toolbar can see
 
 The toolbar checks the local connection and available features. The default queue summary reports only the active count, combined progress and speed across the desktop app.

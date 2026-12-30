@@ -31,6 +31,7 @@ pub(crate) struct Entry {
 #[derive(Debug, Clone)]
 pub(crate) struct Manifest {
     pub hash: String,
+    pub trackers: Vec<String>,
     pub name: String,
     pub private: bool,
     pub multi: bool,
@@ -139,13 +140,14 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Manifest> {
     // unknown fields. Re-serializing the parsed struct would change this ID.
     let meta = librqbit::torrent_from_bytes(bytes)
         .map_err(|_| anyhow::anyhow!("Expected a BitTorrent v1 file with piece hashes"))?;
-    let mut has_tracker = false;
+    let mut trackers = Vec::new();
     for (i, address) in meta.iter_announce().enumerate() {
         ensure!(i < MAX_TRACKERS, "Too many torrent trackers");
         // A trackerless magnet may be represented by an empty announce string.
         if !address.0.is_empty() {
-            tracker(str::from_utf8(address.0).context("Invalid torrent tracker")?)?;
-            has_tracker = true;
+            trackers.push(tracker(
+                str::from_utf8(address.0).context("Invalid torrent tracker")?,
+            )?);
         }
     }
     let hash = meta.info_hash.as_string();
@@ -178,7 +180,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Manifest> {
     );
     let multi = info.files.is_some();
     let private = info.private;
-    ensure!(!private || has_tracker, "A private torrent needs a tracker");
+    ensure!(
+        !private || !trackers.is_empty(),
+        "A private torrent needs a tracker"
+    );
     let validated = info.validate().context("Invalid torrent file layout")?;
     let name = validated
         .name()
@@ -244,6 +249,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Manifest> {
     }
     Ok(Manifest {
         hash,
+        trackers,
         name,
         private,
         multi,
