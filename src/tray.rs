@@ -13,8 +13,6 @@ mod mark;
 mod notice;
 #[cfg(unix)]
 mod unix;
-#[cfg(unix)]
-pub use unix::notify;
 use crate::model::ThemeColors;
 use anyhow::{Context, Result, ensure};
 pub use mark::icon_pixels;
@@ -22,6 +20,8 @@ use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent, TrayIconId,
     menu::{Menu, MenuEvent, MenuEventHandler, MenuItem, PredefinedMenuItem},
 };
+#[cfg(unix)]
+pub use unix::notify;
 use uuid::Uuid;
 
 // tray-icon accepts only the first event handler for the entire process.
@@ -276,9 +276,9 @@ impl Tray {
         let menu_handler: MenuEventHandler = Arc::new(move |event| {
             #[cfg(target_os = "linux")]
             if let Some(id) = event.id().as_ref().strip_prefix("rill-transfer-") {
-                let target = indicators.upgrade().and_then(|map| {
-                    map.lock().ok()?.get(&TrayIconId::new(id)).copied()
-                });
+                let target = indicators
+                    .upgrade()
+                    .and_then(|map| map.lock().ok()?.get(&TrayIconId::new(id)).copied());
                 if let Some(job) = target {
                     emit(Action::Show(job));
                 }

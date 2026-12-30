@@ -62,7 +62,7 @@ class AdaptiveTransfers(unittest.TestCase):
     def setUpClass(cls):
         root = tempfile.TemporaryDirectory(prefix="rill-adaptive-driver-")
         cls.addClassCleanup(root.cleanup)
-        cls.driver = shutil.copyfile(queue.DRIVER, Path(root.name) / "driver.exe")
+        cls.driver = shutil.copy(queue.DRIVER, Path(root.name) / queue.DRIVER.name)
         cls.body = payload(SIZE)
 
     def setUp(self):

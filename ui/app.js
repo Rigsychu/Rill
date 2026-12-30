@@ -2,13 +2,21 @@
   "use strict";
   const $ = (id) => document.getElementById(id);
   const $$ = (selector) => [...document.querySelectorAll(selector)];
+  const platform = window.rillPlatform || "windows";
+  const mac = platform === "macos", windows = platform === "windows";
+  const system = windows ? "Windows" : mac ? "macOS" : "Linux";
+  const manager = windows ? "Explorer" : mac ? "Finder" : "your file manager";
+  const shortcut = key => mac && key !== "Ctrl Space"
+    ? key.replace("Ctrl", "⌘").replace("Alt", "⌥").replace("Delete", "⌫")
+    : key;
+  let trayAvailable = true;
   const esc = (v) =>
     String(v ?? "").replace(
       /[&<>"']/g,
       (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
     );
   const label = (name, text, size = 16) => ico(name, size) + esc(text);
-  const hot = (name, key) => esc(name) + `<kbd>${esc(key)}</kbd>`;
+  const hot = (name, key) => esc(name) + `<kbd>${esc(shortcut(key))}</kbd>`;
   const visible = (id, on) => {
     $(id).hidden = !on;
   };
@@ -261,6 +269,9 @@
       else call.resolve(value);
     },
     state: receive,
+    tray(available) {
+      trayAvailable = available;
+    },
     updateProgress: updates.progress,
     updated(version) {
       toast("Updated to Rill " + version);
@@ -361,11 +372,16 @@
   }
 
   function initChrome() {
+    if (mac) {
+      $("new").title = "New download (⌘N)";
+      $$(".search kbd").forEach(el => text(el, shortcut("Ctrl F")));
+    }
     $$("[data-icon]").forEach((e) => (e.innerHTML = ico(e.dataset.icon, +e.dataset.size || 18)));
     $$("[data-window]").forEach(
       (btn) => (btn.onclick = () => send({ cmd: "window", action: btn.dataset.window })),
     );
-    for (const edge of ["n", "s", "e", "w", "ne", "nw", "se", "sw"]) {
+    // AppKit handles edge resizing itself, including borderless windows.
+    for (const edge of mac ? [] : ["n", "s", "e", "w", "ne", "nw", "se", "sw"]) {
       const el = document.createElement("div");
       el.className = "resize";
       el.style.cursor = edge + "-resize";
@@ -382,10 +398,11 @@
       document.body.append(el);
     }
     // Native app regions handle drag, snap and double-click on WebView2.
-    if (!CSS.supports("app-region", "drag"))
+    if (!windows || !CSS.supports("app-region", "drag"))
       $$(".drag").forEach((el) => {
         el.onmousedown = (e) => {
-          if (!e.button) send({ cmd: "window", action: e.detail === 2 ? "maximize" : "drag" });
+          if (e.button || e.target.closest("button,input,textarea,select,.search,.window-buttons")) return;
+          send({ cmd: "window", action: e.detail === 2 ? "maximize" : "drag" });
         };
       });
     for (const [key, name] of Object.entries(views)) {
@@ -483,17 +500,18 @@
   function choose(id, e, toggle = false) {
     inspected = id;
     pinned = true;
+    const additive = e.ctrlKey || e.metaKey;
     const range = e.shiftKey && anchor && shown.some((j) => j.id === anchor);
     if (range) {
       const bounds = [shown.findIndex((j) => j.id === anchor), shown.findIndex((j) => j.id === id)].sort(
         (a, b) => a - b,
       );
-      if (!e.ctrlKey) selected.clear();
+      if (!additive) selected.clear();
       shown.slice(bounds[0], bounds[1] + 1).forEach((j) => selected.add(j.id));
     } else {
       const was = selected.has(id);
-      if (!e.ctrlKey && !toggle) selected.clear();
-      if (was && (e.ctrlKey || toggle)) selected.delete(id);
+      if (!additive && !toggle) selected.clear();
+      if (was && (additive || toggle)) selected.delete(id);
       else selected.add(id);
       anchor = id;
     }
@@ -517,7 +535,7 @@
       if (!j) return;
       if (e.target.closest(".more")) return jobMenu(j, e.target.closest("button"));
       if (e.target.closest(".main-action")) return run(() => mainAction(j));
-      if (e.ctrlKey || e.shiftKey || e.target.closest(".checkcell")) return choose(id, e, true);
+      if (e.ctrlKey || e.metaKey || e.shiftKey || e.target.closest(".checkcell")) return choose(id, e, true);
       inspected = anchor = id;
       pinned = true;
       if (selected.size) selected.clear();
@@ -915,7 +933,7 @@
       const b = document.createElement("button");
       b.setAttribute("role", checked == null ? "menuitem" : "menuitemradio");
       if (checked != null) b.setAttribute("aria-checked", String(checked));
-      b.innerHTML = label(checked ? "check" : icon, name, 16) + (key ? `<kbd>${esc(key)}</kbd>` : "");
+      b.innerHTML = label(checked ? "check" : icon, name, 16) + (key ? `<kbd>${esc(shortcut(key))}</kbd>` : "");
       if (icon === "trash") b.className = "remove";
       b.disabled = disabled;
       b.onclick = () => {
@@ -1326,16 +1344,16 @@
   });
   const opening = new Map(), choosing = new Set();
   async function confirmOpen(j, choose = false, failed = false) {
-    if (choosing.has(j.id)) return toast("The Windows app chooser is already open.");
+    if (choosing.has(j.id)) return toast("The app chooser is already open.");
     const waiting = opening.get(j.id);
     choose ||= !!waiting;
     const warning = (j.note ? "\n\n" + j.note : "") + "\n\nOnly open files from sources you trust.";
     const prompt = choose
       ? `Choose an app for “${j.name}”?` +
-        (waiting ? "\n\nCheck for a security prompt first. Windows may still open the file in the original app." : "")
+        (waiting ? `\n\nCheck for a security prompt first. ${system} may still open the file in the original app.` : "")
       : `Checking which app opens “${j.name}”…`;
     modalBox(
-      "confirm", waiting ? "Waiting for Windows" : failed ? "Windows couldn’t open this file" : "Open downloaded file", "external",
+      "confirm", waiting ? "Waiting for " + system : failed ? system + " couldn’t open this file" : "Open downloaded file", "external",
       `<p class="confirm" id="open-prompt">${esc(prompt + warning)}</p>`,
       buttons(choose ? "Choose app" : "Open file", "external", "primary",
         choose ? "" : '<button class="soft" id="choose-app">Open with…</button><span class="grow"></span>'),
@@ -1356,7 +1374,7 @@
       } else {
         opening.set(j.id, attempt);
         attempt.timer = setTimeout(() => {
-          if (one(j.id)) toast("Waiting for Windows. Check for a security prompt or right-click the file and choose Open with…");
+          if (one(j.id)) toast(`Waiting for ${system}. Check for a security prompt or right-click the file and choose Open with…`);
         }, 4000);
       }
       dismiss();
@@ -1383,8 +1401,8 @@
     try {
       const app = await rpc("open_app", { job: j.id });
       if (!accept.isConnected) return;
-      mpcHc = app?.mpcHc === true;
-      const name = mpcHc ? "MPC-HC (Media Player Classic)" : "its default Windows app";
+      mpcHc = windows && app?.mpcHc === true;
+      const name = mpcHc ? "MPC-HC (Media Player Classic)" : windows ? "its default Windows app" : "its default app";
       text($("open-prompt"), `Open “${j.name}” with ${name}?` + warning);
       accept.disabled = false;
     } catch (err) {
@@ -1427,7 +1445,7 @@
       "shortcuts",
       "Keyboard shortcuts",
       "shortcuts",
-      `<div class="keys">${pairs.map(([s, key]) => `<span>${s}</span><kbd>${key}</kbd>`).join("")}</div>`,
+      `<div class="keys">${pairs.map(([s, key]) => `<span>${s}</span><kbd>${shortcut(key)}</kbd>`).join("")}</div>`,
       doneButton,
     );
   }
@@ -1463,11 +1481,14 @@
     );
     selectResolution(select, pick ?? "best", items);
   }
-  async function pasteLink() {
-    let raw = "";
-    try {
-      raw = await rpc("paste");
-    } catch {}
+  async function pasteLink(raw) {
+    if (raw == null) {
+      try {
+        raw = await rpc("paste");
+      } catch {
+        raw = "";
+      }
+    }
     if (!/^(https?:\/\/|magnet:)/im.test(raw.trim())) {
       if (dialog.open) return;
       add();
@@ -1672,7 +1693,7 @@
     const values = () => RillBatch.lines(field.value);
     const editor = RillBatch.open({
       field, jobs: data.jobs, concurrent: data.settings.concurrent, rpc,
-      freeBytes: () => folder.value.trim() === defaultFolder ? data.free : null,
+      freeBytes: () => RillRouting.folderValue(folder.value) === defaultFolder ? data.free : null,
       changed() { clearPicker(); update(); },
     });
     let revision = 0, source, subtitles = [], durationMs;
@@ -2040,7 +2061,7 @@
         const scheduled = schedule ? new Date($("scheduled").value).getTime() : null;
         if (schedule && (!scheduled || scheduled <= Date.now()))
           throw new Error("Choose a start time in the future.");
-        const path = folder.value.trim();
+        const path = RillRouting.folderValue(folder.value);
         const speed = readRate(file || magnet);
         const input = {
           ...(speed && { speed_limit: speed }),
@@ -2276,15 +2297,18 @@
       </div>
       <div class="division"></div>
       ${toggle("auto", "Resume unfinished downloads on startup", "Manually paused files stay paused.", s.auto_resume)}
-      ${toggle("tray-setting", "Use the system tray", "Start quietly for browser downloads and keep working when the window closes.", s.tray)}
+      ${toggle("tray-setting", mac ? "Use the menu bar" : "Use the system tray",
+        trayAvailable ? "Start quietly for browser downloads and keep working when the window closes."
+          : "No tray is available. Closing this window will quit Rill.", trayAvailable && s.tray)}
       ${toggle("notifications", "Download notifications", "Show one summary when a batch finishes, including any failures.", s.notifications !== false)}
-      ${toggle("keep-awake", "Keep the PC awake while downloading", "The display can still turn off. Paused or scheduled jobs allow sleep.", s.keep_awake)}
+      ${toggle("keep-awake", "Prevent sleep while downloading", "The display can still turn off. Paused or scheduled jobs allow sleep.", s.keep_awake)}
       </div>
       <div class="settings-panel" id="panel-routing" role="tabpanel" aria-labelledby="tab-routing" hidden></div>
       <div class="settings-panel" id="panel-appearance" role="tabpanel" aria-labelledby="tab-appearance" hidden>${look.html}</div>`,
       buttons("Save changes", "check", "primary", `<span class="grow code">Rill ${esc(data.version)}</span>`),
       true,
     );
+    $("tray-setting").disabled = !trayAvailable;
     const tabs = document.createElement("div");
     tabs.className = "tabs";
     tabs.setAttribute("role", "tablist");
@@ -2349,7 +2373,7 @@
         const theme = look.result(reject);
         await saveSettings({
           ...data.settings,
-          folder: $("save-to").value.trim(),
+          folder: RillRouting.folderValue($("save-to").value),
           rules: routing.result(),
           limit: Number($("cap").value) * 1024,
           concurrent: Number($("concurrent").value),
@@ -2357,7 +2381,7 @@
           auto_mirrors: $("auto-mirrors").checked,
           retries: Number($("retries").value),
           auto_resume: $("auto").checked,
-          tray: $("tray-setting").checked,
+          tray: trayAvailable ? $("tray-setting").checked : s.tray,
           notifications: $("notifications").checked,
           keep_awake: $("keep-awake").checked,
           ...theme,
@@ -2389,7 +2413,7 @@
           <div class="grow"><strong class="subheading" id="bridge-heading">${links.connected ? "Extension detected" : "Connect your browser"}</strong>
             <p id="setup-status" role="status">${links.connected
               ? "Updating? Open Rill in the toolbar and choose Apply update, or reload it on the extensions page. Refresh your tabs."
-              : "For Chrome and Helium, setup enables the bridge, copies the extensions page address and selects the folder in Explorer."}</p>
+              : "For Chrome and Helium, setup enables the bridge, copies the extensions page address and shows the folder in " + manager + "."}</p>
           </div>
           <button class="${links.store ? "secondary" : "primary"}" id="setup-chrome">${label("chrome", links.connected ? "Set up again" : "Set up Chrome")}</button>
         </div>
@@ -2398,14 +2422,14 @@
       <div id="browser-steps"${links.connected && links.extension ? " hidden" : ""}>
       <div class="step"><b>1</b><div class="grow">
         <strong>Paste the address into your browser</strong>
-        <p>Press <kbd>Ctrl L</kbd>, then <kbd>Ctrl V</kbd> and <kbd>Enter</kbd>. Turn on <bdi>Developer mode</bdi>.</p>
+        <p>Press <kbd>${shortcut("Ctrl L")}</kbd>, then <kbd>${shortcut("Ctrl V")}</kbd> and <kbd>Enter</kbd>. Turn on <bdi>Developer mode</bdi>.</p>
       </div></div>
       <div class="step"><b>2</b><div class="grow">
         <strong>Drag the selected folder onto the page</strong>
         <p>Open Rill in the toolbar and look for <bdi>Connected</bdi>. Download takeover starts enabled.</p>
         <details class="manual-setup"><summary>Use Load unpacked instead</summary>
           <p>Open <code>chrome://extensions</code> or <code>edge://extensions</code>. In Developer mode, choose <bdi>Load unpacked</bdi> and paste this path.</p>
-          <div class="flex"><code class="grow">${esc(links.extension || "Place the extension folder beside Rill.exe.")}</code>
+          <div class="flex"><code class="grow">${esc(links.extension || "Install the complete Rill package.")}</code>
           <button class="secondary" id="copy-folder">${label("copy", "Copy path")}</button></div>
         </details>
       </div></div>
@@ -2443,7 +2467,7 @@
       try {
         await rpc("setup_browser", { edge: useEdge });
         if (chrome.isConnected)
-          text(status, (useEdge ? "edge" : "chrome") + "://extensions copied. Paste it in the address bar, then drag the selected folder from Explorer.");
+          text(status, (useEdge ? "edge" : "chrome") + "://extensions copied. Paste it in the address bar, then drag the extension folder from " + manager + ".");
       } catch (error) {
         text(status, "Try again or use Load unpacked below.");
         throw error;
@@ -2459,7 +2483,7 @@
     click("copy-folder", () => copied("copy-folder", links.extension));
     chrome.disabled = edge.disabled = $("copy-folder").disabled = !links.extension;
     if (!links.extension) {
-      text($("setup-status"), "Keep the extension folder beside Rill.exe, then reopen this panel.");
+      text($("setup-status"), "The extension folder is missing. Install the complete Rill package, then reopen this panel.");
     }
     for (const [id, kind] of [
       ["bridge", "native"],
@@ -2740,7 +2764,8 @@
         });
     }
     if (key === "?") return take(shortcuts);
-    if (key === "delete" && (selected.size || focused)) return take(() => confirmRemove(targets()));
+    if ((key === "delete" || (mac && key === "backspace")) && (selected.size || focused))
+      return take(() => confirmRemove(targets()));
     if (key === "enter" && row && !e.target.closest("button"))
       return take(() => details(one(row.dataset.id)));
     if (key === " " && !e.target.closest("button,input")) {
@@ -2765,6 +2790,15 @@
     }
   }
   document.addEventListener("keydown", keys);
+  if (mac) {
+    // The native Edit menu can deliver paste directly to WebKit, without
+    // first sending Command-V to the document. Leave text fields untouched.
+    document.addEventListener("paste", e => {
+      if (e.defaultPrevented || dialog.open || mini.active || editable(e.target)) return;
+      e.preventDefault();
+      run(() => pasteLink(e.clipboardData?.getData("text/plain")));
+    });
+  }
   document.addEventListener("pointerdown", (e) => {
     if (!e.target.closest(".type-filter")) closeTypes();
     if (!menu.hidden && !menu.contains(e.target) && !menuOpener?.contains(e.target)) closeMenu();

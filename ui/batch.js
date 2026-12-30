@@ -36,7 +36,7 @@
       return decodeURIComponent(leaf).replace(/[\\/:*?"<>|\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "_");
     } catch { return leaf; }
   }
-  // The desktop checks the full Windows file name rules on submission.
+  // The desktop checks the full file name rules on submission.
   const badName = name => !!name && (/^[.]|[.]$|[\\/:*?"<>|\x00-\x1f]/.test(name) ||
     /^(con|prn|aux|nul|conin\$|conout\$|clock\$|(?:com|lpt)[0-9¹²³]) *(?:[.]|$)/i.test(name));
   const filters = {
@@ -243,7 +243,7 @@
       summary();
     }
     async function space(lookup) {
-      const path = dest.value.trim();
+      const path = RillRouting.folderValue(dest.value);
       if (folder !== path) { folder = path; free = null; }
       const bytes = freeBytes();
       if (known(bytes)) free = bytes;

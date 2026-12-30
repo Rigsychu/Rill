@@ -18,8 +18,13 @@ fn activation(input: &str) -> Result<String> {
             url.query().is_none() && url.fragment().is_none(),
             "Choose a local .torrent file"
         );
-        let path = url.to_file_path().map_err(|_| anyhow::anyhow!("Choose a local .torrent file"))?;
-        return torrent::launch_file(path.to_str().ok_or_else(|| anyhow::anyhow!("Choose a Unicode torrent path"))?);
+        let path = url
+            .to_file_path()
+            .map_err(|_| anyhow::anyhow!("Choose a local .torrent file"))?;
+        return torrent::launch_file(
+            path.to_str()
+                .ok_or_else(|| anyhow::anyhow!("Choose a Unicode torrent path"))?,
+        );
     }
     if !input.contains("://")
         && !input.to_ascii_lowercase().starts_with("magnet:")

@@ -10,11 +10,9 @@ use super::{
     selection::Selection,
     write_source,
 };
-#[cfg(unix)]
-use crate::unix_fs::move_new;
 use crate::{
     model::{Job, Live, Settings, Status},
-    work::{self, Published},
+    work::{self, Published, move_new},
 };
 use anyhow::{Context, Result, bail, ensure};
 use librqbit::{
@@ -308,6 +306,7 @@ fn transfer_error(error: &anyhow::Error) -> anyhow::Error {
         Some(io::ErrorKind::PermissionDenied) => {
             "Rill can’t access the torrent files. Check the save folder permissions and retry."
         }
+        #[cfg(windows)]
         _ if cause.is_some_and(|e| matches!(e.raw_os_error(), Some(32 | 33))) => {
             "A torrent file is in use. Close the other program and retry."
         }
@@ -655,11 +654,6 @@ async fn pump(
             return Ok(Exit::Complete);
         }
     }
-}
-
-#[cfg(windows)]
-fn move_new(source: &Path, dest: &Path) -> io::Result<()> {
-    crate::storage::retry_lock(|| fs::rename(source, dest))
 }
 
 fn publish(job: Job, meta: Manifest, payload: PathBuf) -> Result<Published> {

@@ -149,7 +149,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rill-bench-") as temp, fixture() as origin:
         root = Path(temp)
         q = QueueTests()
-        q.driver = shutil.copyfile(DRIVER, root / "driver.exe")
+        q.driver = shutil.copy(DRIVER, root / DRIVER.name)
         print(f"Driver SHA-256 {hashlib.sha256(q.driver.read_bytes()).hexdigest()}", flush=True)
         q.state = root / "state"
         q.folder = root / "downloads"

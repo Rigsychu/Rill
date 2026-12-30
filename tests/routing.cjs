@@ -18,6 +18,24 @@ const categories = Object.freeze({
 });
 const check = (rule) => issue({ host: "", category: "", folder: "D:\\Files", ...rule }, categories);
 
+test("Linux and macOS accept exact Unix paths and enforce the native byte limit", () => {
+  for (const rillPlatform of ["linux", "macos"]) {
+    const window = { rillPlatform };
+    runInNewContext(readFileSync(filename, "utf8"), { window, URL, TextEncoder }, { filename });
+    const { issue, folderValue } = window.RillRouting;
+    const check = folder => issue({ host: "example.test", folder: folderValue(folder) }, categories);
+    for (const path of ["/", "/home/me/Downloads/", "/Users/Me/Work: NUL", "/tmp/abc. ", "/tmp/" + "雪".repeat(85)]) {
+      assert.equal(folderValue(path), path);
+      assert.equal(check(path), null, path);
+    }
+    for (const path of ["./x", "~/x", "C:\\Files", "//x", "/a//b", "/a/./b", "/a/../b",
+      "/tmp/x\n", "/tmp/" + "📦".repeat(64)]) {
+      assert.equal(check(path)[0], "folder", path);
+      assert.doesNotMatch(check(path)[1], /C:\\/);
+    }
+  }
+});
+
 test("a rule needs at least one criterion, and accepts every existing file type", () => {
   assert.equal(check({})[0], "host");
   assert.equal(check({ enabled: false })[0], "host");

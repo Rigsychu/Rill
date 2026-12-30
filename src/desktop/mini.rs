@@ -1,13 +1,13 @@
 //! Mini mode reuses the desktop window and its WebView. Only the main thread
 //! changes the native window. Neither placement is persisted in the queue.
 use serde_json::json;
+#[cfg(windows)]
+use tao::platform::windows::{MonitorHandleExtWindows, WindowExtWindows};
 use tao::{
     dpi::{LogicalPosition, LogicalSize, LogicalUnit, PhysicalPosition, PhysicalSize},
     monitor::MonitorHandle,
     window::{Window, WindowSizeConstraints},
 };
-#[cfg(windows)]
-use tao::platform::windows::{MonitorHandleExtWindows, WindowExtWindows};
 #[cfg(windows)]
 use windows_sys::Win32::{
     Graphics::Gdi::{GetMonitorInfoW, MONITORINFO},

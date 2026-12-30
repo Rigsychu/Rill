@@ -23,6 +23,18 @@ LICENSE_NAMES = ("LICENSE", "LICENCE", "COPYING", "UNLICENSE")
 # from the repository roots at the commits recorded in .cargo_vcs_info.json.
 # Match exact releases so a new crate or version cannot inherit an attribution.
 LICENSE_FALLBACKS = {
+    # OpenByteDev/dlopen2 @ cc80e4a0a90d499b677fdf7743699b4b3a43a989 / LICENSE
+    "dlopen2 0.8.2": "dlopen2.txt",
+    "dlopen2_derive 0.4.3": "dlopen2.txt",
+    # tauri-apps/libappindicator-rs @ d9cfa26a20f9f1f91869d0253acd7d5adeda9999 / LICENSE-MIT
+    "libappindicator-sys 0.10.0": "libappindicator.txt",
+    # madsmtm/objc2 / LICENSE.md is identical at the locked upstream commits.
+    **{key: "objc2.txt" for key in (
+        "block2 0.6.2", "dispatch2 0.3.1", "objc2 0.6.5", "objc2-encode 4.1.0",
+        "objc2-exception-helper 0.1.1", "objc2-app-kit 0.3.2", "objc2-foundation 0.3.2",
+        "objc2-core-foundation 0.3.2", "objc2-core-graphics 0.3.2", "objc2-io-surface 0.3.2",
+        "objc2-uniform-type-identifiers 0.3.2", "objc2-web-kit 0.3.2",
+    )},
     # rodrimati1992/assert_cfg @ 4799cdc4e5e1a94ef6bdb24d8c5e7a71c72e2601 / LICENSE-ZLIB.md
     "assert_cfg 0.1.0": "assert_cfg.txt",
     "clipboard-win 5.5.1": "clipboard-win.txt",
@@ -65,11 +77,11 @@ def crate_notices(package, key):
         yield name, notice
 
 
-def rust_notices():
-    args = ["cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", TARGET]
+def rust_notices(target=TARGET, platform="Windows x64"):
+    args = ["cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", target]
     packages = json.loads(subprocess.check_output(args, cwd=ROOT))["packages"]
     groups = defaultdict(list)
-    lines = ["Rill — Rust dependencies for Windows x64",
+    lines = [f"Rill — Rust dependencies for {platform}",
              "Licenses and notices from crates and their upstream projects are grouped by identical text.", ""]
     for p in sorted(packages, key=lambda e: (e["name"], e["version"])):
         if p["source"] is None:
@@ -191,7 +203,7 @@ def main():
         (kit / doc).write_bytes((ROOT / "scripts/store" / doc).read_bytes())
     (kit / "icon-128.png").write_bytes(extension["extension/icon128.png"].read_bytes())
     sources = {f: ROOT / f for f in (".gitignore",".gitattributes","LICENSE","CHANGELOG.md","Cargo.toml","Cargo.lock","README.md","build.rs","package.json","package-lock.json")}
-    for name in ("assets","docs","examples","extension","media-notices","scripts","src","tests","ui"):
+    for name in (".github","assets","docs","examples","extension","media-notices","scripts","src","tests","ui"):
         sources.update(directory_files(name))
     outputs.append(write_zip("Rill-Source.zip","Rill-Source",sources))
     (DIST/"SHA256SUMS.txt").write_text("".join(f"{sha256(p)}  {p.name}\n" for p in outputs),"ascii")

@@ -37,7 +37,14 @@ pub(crate) fn pin_directory(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn open_file(path: &Path, writable: bool) -> io::Result<File> {
+enum Access {
+    Read,
+    Update,
+    CreateOrUpdate,
+}
+
+fn open_file(path: &Path, access: Access) -> io::Result<File> {
+    let create = matches!(access, Access::CreateOrUpdate);
     // Never open a device or block on a FIFO. Check the actual handle as
     // well, before allowing any writes to a resumed download.
     match fs::symlink_metadata(path) {
@@ -48,13 +55,13 @@ fn open_file(path: &Path, writable: bool) -> io::Result<File> {
                 "Expected a regular file with one name",
             ));
         }
-        Err(e) if writable && e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) if create && e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e),
     }
     let file = File::options()
         .read(true)
-        .write(writable)
-        .create(writable)
+        .write(!matches!(access, Access::Read))
+        .create(create)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -70,11 +77,30 @@ fn open_file(path: &Path, writable: bool) -> io::Result<File> {
 }
 
 pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
-    open_file(path, false)
+    open_file(path, Access::Read)
 }
 
 pub(crate) fn open_partial(path: &Path) -> io::Result<File> {
-    open_file(path, true)
+    open_file(path, Access::CreateOrUpdate)
+}
+
+pub(crate) fn open_saved_partial(path: &Path) -> io::Result<File> {
+    open_file(path, Access::Update)
+}
+
+/// Each HTTP range needs an independent seek position. File::try_clone
+/// shares its cursor on Unix, so reopen only the original partial file.
+pub(crate) fn reopen_partial(path: &Path, original: &File) -> io::Result<File> {
+    let file = open_saved_partial(path)?;
+    let new = file.metadata()?;
+    let old = original.metadata()?;
+    if (old.dev(), old.ino()) != (new.dev(), new.ino()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The partial file was replaced during the download",
+        ));
+    }
+    Ok(file)
 }
 
 /// Atomic publication for both files and directories. Never fall back to
@@ -116,7 +142,39 @@ pub(crate) fn move_new(source: &Path, dest: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Seek, SeekFrom, Write};
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn range_writers_keep_separate_positions_and_require_the_original_file() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("download.part");
+        let file = open_partial(&path)?;
+        assert_eq!(file.metadata()?.mode() & 0o077, 0);
+        let mut first = reopen_partial(&path, &file)?;
+        let mut second = reopen_partial(&path, &file)?;
+        second.seek(SeekFrom::Start(3))?;
+        first.write_all(b"abc")?;
+        second.write_all(b"def")?;
+        assert_eq!(fs::read(&path)?, b"abcdef");
+
+        let moved = root.path().join("original");
+        fs::rename(&path, &moved)?;
+        assert!(reopen_partial(&path, &file).is_err());
+        assert!(!path.exists());
+        fs::write(&path, b"abcdef")?;
+        assert!(reopen_partial(&path, &file).is_err());
+        fs::remove_file(&path)?;
+        symlink(&moved, &path)?;
+        assert!(reopen_partial(&path, &file).is_err());
+        assert!(open_partial(&path).is_err());
+        fs::remove_file(&path)?;
+        fs::hard_link(&moved, &path)?;
+        assert!(reopen_partial(&path, &file).is_err());
+        assert!(open_partial(&path).is_err());
+        assert_eq!(fs::read(&moved)?, b"abcdef");
+        Ok(())
+    }
 
     #[test]
     fn exclusive_moves_respect_files_folders_and_dangling_entries() -> io::Result<()> {

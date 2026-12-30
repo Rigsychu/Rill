@@ -87,26 +87,33 @@ struct Request {
 #[cfg(target_os = "linux")]
 impl Request {
     fn create() -> io::Result<Self> {
-        use gtk::{gio::{self, prelude::*}, glib::variant::Handle};
+        use gtk::{
+            gio::{self, prelude::*},
+            glib::variant::Handle,
+        };
         let bus = gio::bus_get_sync(gio::BusType::System, None::<&gio::Cancellable>)
             .map_err(io::Error::other)?;
         let args = ("sleep", "Rill", "Downloading files", "block").to_variant();
-        let (reply, descriptors) = bus.call_with_unix_fd_list_sync(
-            Some("org.freedesktop.login1"),
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-            "Inhibit",
-            Some(&args),
-            None,
-            gio::DBusCallFlags::NONE,
-            1000,
-            None::<&gio::UnixFDList>,
-            None::<&gio::Cancellable>,
-        ).map_err(io::Error::other)?;
+        let (reply, descriptors) = bus
+            .call_with_unix_fd_list_sync(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "Inhibit",
+                Some(&args),
+                None,
+                gio::DBusCallFlags::NONE,
+                1000,
+                None::<&gio::UnixFDList>,
+                None::<&gio::Cancellable>,
+            )
+            .map_err(io::Error::other)?;
         let Some(((Handle(index),), fds)) = reply.get::<(Handle,)>().zip(descriptors) else {
             return Err(io::Error::other("No sleep inhibitor returned by logind"));
         };
-        Ok(Self { _inhibitor: fds.get(index).map_err(io::Error::other)? })
+        Ok(Self {
+            _inhibitor: fds.get(index).map_err(io::Error::other)?,
+        })
     }
 }
 

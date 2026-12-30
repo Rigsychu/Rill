@@ -2,6 +2,10 @@
 (() => {
   "use strict";
   const maximum = 128;
+  const unix = ["linux", "macos"].includes(window.rillPlatform);
+  // A native Unix folder name may end in a space. Keep the exact path
+  // returned by the chooser for validation, space checks and submission.
+  const folderValue = value => unix ? value : value.trim();
 
   function validHost(host) {
     if (host.length > 1024 || /[\s\p{Cc}%/\\?#@]/u.test(host) || new TextEncoder().encode(host).length > 1024) return false;
@@ -21,6 +25,14 @@
   // Give immediate feedback on spelling. Rust also checks the volume and
   // existing directories when applying the settings and adding a download.
   function validFolder(path) {
+    if (unix) {
+      if (!path.startsWith("/")) return false;
+      const names = path.slice(1).split("/");
+      if (!names.at(-1)) names.pop();
+      const encoder = new TextEncoder();
+      return names.every(part => part && part !== "." && part !== ".." &&
+        !/\p{Cc}/u.test(part) && encoder.encode(part).length <= 255);
+    }
     if (!/^[a-z]:[\\/]/i.test(path)) return false;
     const names = path.slice(3).split(/[\\/]/);
     if (!names.at(-1)) names.pop();
@@ -35,7 +47,9 @@
     if (host && !validHost(host)) return ["host", "Enter just the website name, such as example.com."];
     if (category && !Object.hasOwn(categories, category)) return ["category", "Select a valid file type."];
     if (!folder) return ["folder", "Choose a folder or type its full path."];
-    if (!validFolder(folder)) return ["folder", "Enter a valid local folder, such as C:\\Downloads\\Work."];
+    if (!validFolder(folder)) return ["folder", unix
+      ? "Enter the full folder path, starting with /."
+      : "Enter a valid local folder, such as C:\\Downloads\\Work."];
     return null;
   }
 
@@ -203,7 +217,7 @@
           enabled: field(row, "enabled").checked,
           host: field(row, "host").value.trim(),
           category: field(row, "category").value,
-          folder: field(row, "folder").value.trim(),
+          folder: folderValue(field(row, "folder").value),
         };
         const problem = issue(rule, categories);
         if (problem) {
@@ -222,5 +236,5 @@
     return { result };
   }
 
-  window.RillRouting = Object.freeze({ mount, issue });
+  window.RillRouting = Object.freeze({ mount, issue, folderValue });
 })();

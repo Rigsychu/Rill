@@ -20,6 +20,8 @@ use std::{
     },
     time::Duration,
 };
+#[cfg(windows)]
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::{
     dpi::{LogicalSize, PhysicalPosition},
     event::{Event, WindowEvent},
@@ -31,10 +33,8 @@ use tao::{
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 #[cfg(windows)]
-use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
-use wry::{WebContext, WebView, WebViewBuilder, http::Response};
-#[cfg(windows)]
 use wry::{MemoryUsageLevel, WebViewBuilderExtWindows, WebViewExtWindows};
+use wry::{WebContext, WebView, WebViewBuilder, http::Response};
 
 mod dialogs;
 mod mini;
@@ -635,7 +635,9 @@ fn build_view(
         use wry::WebViewBuilderExtUnix;
         // Embedding in Tao's GTK container works under both X11 and Wayland.
         let container = window.default_vbox().context("Missing desktop container")?;
-        builder.build_gtk(container).context("Cannot start WebKitGTK")?
+        builder
+            .build_gtk(container)
+            .context("Cannot start WebKitGTK")?
     };
     #[cfg(target_os = "macos")]
     let web = builder.build(window).context("Cannot start WebKit")?;
@@ -663,7 +665,8 @@ pub fn run(
                     "Recover the Rill queue",
                     &format!(
                         "Rill cannot read the download queue or its backup. If you changed accounts, try the original account first.\n\nKeep the old queue files under {} and start a new queue? Your downloads will stay on disk. Recovery copies keep their original format and may contain private links from older versions. Choose No to close Rill without changes.",
-                        root.display()),
+                        root.display()
+                    ),
                     dialogs::Message::Recover,
                 ) {
                     return Ok(());

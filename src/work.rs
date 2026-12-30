@@ -1,7 +1,9 @@
 //! A transfer owns one private staging directory on the destination volume.
 //! Final publication uses a non-replacing rename, including on Windows.
 #[cfg(unix)]
-use crate::unix_fs::{self, move_new};
+use crate::unix_fs;
+#[cfg(unix)]
+pub(crate) use crate::unix_fs::move_new;
 use crate::{destination, model::Job, names, shell, storage};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -135,6 +137,11 @@ pub(crate) fn file_id(path: &Path) -> Result<FileId> {
     Ok(info(path)?.id)
 }
 
+#[cfg(unix)]
+pub(crate) fn opened_file_id(file: &fs::File) -> Result<FileId> {
+    Ok(handle_info(file)?.id)
+}
+
 /// Hold a read handle from the first byte of a checksum until the final
 /// non-replacing rename. Windows sharing excludes writers. Unix uses a
 /// shared advisory lock plus a check that the staged name still matches.
@@ -240,7 +247,9 @@ pub fn prepare(job: &Job) -> Result<PathBuf> {
 struct Member {
     path: PathBuf,
     info: FileInfo,
-    // Hold each directory while inspecting its descendants.
+    // Windows can deny renames with an open handle. On Unix, keeping every
+    // directory open would consume file descriptors without preventing moves.
+    #[cfg(windows)]
     directory: Option<fs::File>,
 }
 
@@ -292,6 +301,7 @@ fn torrent_tree(root: &Path) -> Result<Vec<Member>> {
         entries.push(Member {
             path,
             info,
+            #[cfg(windows)]
             directory: directory.then_some(file),
         });
     }
@@ -373,11 +383,18 @@ impl Cleanup {
         // its containing directory and leaves the owner marker for a retry.
         #[cfg(unix)]
         unix_fs::check_path(&dir, &stage)?;
-        for mut member in nested.into_iter().rev() {
-            if let Some(handle) = member.directory.take() {
+        for member in nested.into_iter().rev() {
+            if member.info.directory {
                 #[cfg(unix)]
-                unix_fs::check_path(&member.path, &handle)?;
-                drop(handle);
+                {
+                    let handle = unix_fs::pin_directory(&member.path)?;
+                    ensure!(
+                        handle_info(&handle)?.id == member.info.id,
+                        "A torrent directory changed during cleanup"
+                    );
+                }
+                #[cfg(windows)]
+                drop(member.directory);
                 fs::remove_dir(member.path)?;
             } else {
                 drop(member.unchanged_file()?);
@@ -460,7 +477,7 @@ fn folder_stamp(
     mark: bool,
 ) -> Result<([u8; 32], Option<String>)> {
     let root = &entries[0].path;
-    let mut files = entries.iter().filter(|m| m.directory.is_none()).peekable();
+    let mut files = entries.iter().filter(|m| !m.info.directory).peekable();
     ensure!(files.peek().is_some(), "Empty torrent folder");
     let size = files
         .try_fold(0u64, |n, file| n.checked_add(file.size()))
@@ -473,7 +490,7 @@ fn folder_stamp(
     let mut warning = None;
     for entry in &entries[1..] {
         let mut info = entry.info;
-        if mark && entry.directory.is_none() {
+        if mark && !info.directory {
             let guard = entry.unchanged_file()?;
             if let Err(e) = shell::mark_download(&entry.path)
                 && warning.is_none()
@@ -490,11 +507,11 @@ fn folder_stamp(
                 .as_os_str()
                 .as_encoded_bytes(),
         );
-        digest.update([0, u8::from(entry.directory.is_some())]);
+        digest.update([0, u8::from(info.directory)]);
         for word in info.id {
             digest.update(word.to_le_bytes());
         }
-        if entry.directory.is_none() {
+        if !info.directory {
             digest.update(entry.size().to_le_bytes());
             digest.update(info.modified.to_le_bytes());
         }
@@ -636,11 +653,7 @@ pub fn publish_folder(
     let entries = torrent_tree(source)?;
     ensure!(
         torrent.files == 0
-            || entries
-                .iter()
-                .filter(|entry| entry.directory.is_none())
-                .count()
-                == torrent.files,
+            || entries.iter().filter(|entry| !entry.info.directory).count() == torrent.files,
         "Torrent folder contains an unexpected number of files"
     );
     let (stamp, warning) = folder_stamp(&entries, expected_size, true)?;
@@ -659,7 +672,7 @@ pub fn publish_folder(
 }
 
 #[cfg(windows)]
-fn move_new(source: &Path, dest: &Path) -> io::Result<()> {
+pub(crate) fn move_new(source: &Path, dest: &Path) -> io::Result<()> {
     let from: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
     let to: Vec<u16> = dest.as_os_str().encode_wide().chain([0]).collect();
     storage::retry_lock(|| {
@@ -786,23 +799,50 @@ mod tests {
         assert_eq!(fs::read(dir.path().join(published.name))?, b"new");
         Ok(())
     }
-    #[cfg(windows)]
     #[test]
-    fn locked_rename_can_finish_without_another_download() -> Result<()> {
+    fn pending_rename_can_finish_without_another_download() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let job = example(dir.path());
         let path = prepare(&job)?.join("download.part");
         fs::write(&path, b"complete")?;
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(3)
-            .open(&path)?;
-        assert!(publish(&job, &path, &job.name, None).is_err());
-        drop(lock);
+        #[cfg(windows)]
+        {
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .open(&path)?;
+            assert!(publish(&job, &path, &job.name, None).is_err());
+        }
+        #[cfg(unix)]
+        {
+            // Recreate the state after writing the receipt but before the
+            // rename. An advisory file lock cannot block a Unix rename.
+            let saved = publish(&job, &path, &job.name, None)?;
+            move_new(&job.folder.join(&saved.name), &path)?;
+            assert!(receipt(&job).is_none());
+        }
         let (staged, name) = awaiting_publish(&job).unwrap();
         assert_eq!(staged, path);
         assert_eq!(name, job.name);
         fs::write(&path, b"changed data")?;
+        assert!(awaiting_publish(&job).is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_staging_rejects_replacement_after_verification() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let job = example(dir.path());
+        let stage = prepare(&job)?;
+        assert_eq!(fs::metadata(&stage)?.mode() & 0o077, 0);
+        let path = stage.join("download.part");
+        fs::write(&path, b"complete")?;
+        let hold = for_verification(&path)?;
+        move_new(&path, &stage.join("old"))?;
+        fs::write(&path, b"replaced")?;
+        assert!(publish_file(&job, &path, &job.name, None, Some(hold)).is_err());
+        assert!(!job.path().exists());
         assert!(awaiting_publish(&job).is_none());
         Ok(())
     }
@@ -863,14 +903,21 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(windows)]
     #[test]
-    fn locked_folder_can_finish_locally_but_only_with_original_contents() -> Result<()> {
+    fn pending_folder_can_finish_locally_but_only_with_original_contents() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (job, data) = collection(dir.path())?;
-        let (lock, _) = inspect_member(&data)?;
-        assert!(publish_folder(&job, &data, "Collection", 10).is_err());
-        drop(lock);
+        #[cfg(windows)]
+        {
+            let (_lock, _) = inspect_member(&data)?;
+            assert!(publish_folder(&job, &data, "Collection", 10).is_err());
+        }
+        #[cfg(unix)]
+        {
+            let saved = publish_folder(&job, &data, "Collection", 10)?;
+            move_new(&job.folder.join(&saved.name), &data)?;
+            assert!(receipt(&job).is_none());
+        }
         prepare(&job)?;
         let (source, name) = awaiting_publish(&job).context("Missing pending folder")?;
         assert_eq!((&source, name.as_str()), (&data, "Collection"));

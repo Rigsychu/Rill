@@ -132,12 +132,16 @@ impl Files {
         Ok(file)
     }
 
-    fn handle(&self, id: usize) -> Result<Arc<File>> {
+    fn handle(&self, id: usize, offset: u64, length: u64) -> Result<Arc<File>> {
+        let record = self.records.get(&id).context("Unexpected torrent file")?;
+        ensure!(
+            offset <= record.size && length <= record.size - offset,
+            "Unexpected torrent file range"
+        );
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, file)) = cache.iter().find(|(index, _)| *index == id) {
             return Ok(file.clone());
         }
-        let record = self.records.get(&id).context("Unexpected torrent file")?;
         let file = Arc::new(self.open(id, record)?);
         if cache.len() >= MAX_OPEN {
             cache.pop_front();
@@ -147,12 +151,14 @@ impl Files {
     }
 }
 
-#[derive(Clone)]
 pub(super) struct Prepared(Arc<Files>);
 
 impl Prepared {
     pub(super) fn storage(&self, selection: Option<Arc<Selection>>) -> BoxStorageFactory {
-        Box::new(Factory(self.clone(), selection))
+        Box::new(Factory {
+            files: self.0.clone(),
+            selection,
+        })
     }
 
     pub(super) fn validate(&self) -> Result<()> {
@@ -265,14 +271,17 @@ pub(super) fn prepare_files(path: &Path, meta: &Manifest, overlap: u64) -> Resul
 }
 
 #[derive(Clone)]
-struct Factory(Prepared, Option<Arc<Selection>>);
+struct Factory {
+    files: Arc<Files>,
+    selection: Option<Arc<Selection>>,
+}
 
 impl StorageFactory for Factory {
     type Storage = Box<dyn TorrentStorage>;
 
     fn create(&self, _: &ManagedTorrentShared, _: &TorrentMetadata) -> Result<Self::Storage> {
-        let store = Box::new(Storage(Mutex::new(Some(self.0.0.clone()))));
-        Ok(match &self.1 {
+        let store = Box::new(Storage(Mutex::new(Some(self.files.clone()))));
+        Ok(match &self.selection {
             Some(plan) => plan.wrap(store, SIDECAR),
             None => store,
         })
@@ -286,9 +295,11 @@ impl StorageFactory for Factory {
 struct Storage(Mutex<Option<Arc<Files>>>);
 
 impl Storage {
-    fn file(&self, id: usize) -> Result<Arc<File>> {
+    fn file(&self, id: usize, offset: u64, length: u64) -> Result<Arc<File>> {
         let files = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        files.context("Torrent storage paused")?.handle(id)
+        files
+            .context("Torrent storage paused")?
+            .handle(id, offset, length)
     }
 }
 
@@ -298,20 +309,27 @@ impl TorrentStorage for Storage {
     }
     fn pread_exact(&self, id: usize, offset: u64, buf: &mut [u8]) -> Result<()> {
         if !buf.is_empty() {
-            self.file(id)?.read_exact_at(buf, offset)?;
+            self.file(id, offset, buf.len() as u64)?
+                .read_exact_at(buf, offset)?;
         }
         Ok(())
     }
     fn pwrite_all(&self, id: usize, offset: u64, buf: &[u8]) -> Result<()> {
         if !buf.is_empty() {
-            self.file(id)?.write_all_at(buf, offset)?;
+            let file = self.file(id, offset, buf.len() as u64)?;
+            ensure!(
+                file.metadata()?.nlink() == 1,
+                "A torrent file changed while downloading"
+            );
+            file.write_all_at(buf, offset)?;
         }
         Ok(())
     }
     fn ensure_file_length(&self, id: usize, length: u64) -> Result<()> {
-        let file = self.file(id)?;
+        let file = self.file(id, 0, length)?;
+        let stat = file.metadata()?;
         ensure!(
-            file.metadata()?.len() <= length,
+            stat.nlink() == 1 && stat.len() <= length,
             "Unexpected partial file size"
         );
         file.set_len(length)?;
@@ -330,6 +348,80 @@ impl TorrentStorage for Storage {
         Ok(()) // The queue owns cleanup of the entire staging folder.
     }
     fn remove_directory_if_empty(&self, _: &Path) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::torrent::metadata::Entry;
+
+    fn bundle(count: usize) -> Manifest {
+        Manifest {
+            name: "Results".into(),
+            private: true,
+            multi: true,
+            hash: String::new(),
+            piece_length: 16_384,
+            total: count as u64,
+            files: (0..count)
+                .map(|id| Entry {
+                    path: format!("folder-{id}/data").into(),
+                    size: 1,
+                    id,
+                    offset: id as u64,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn large_bundles_reopen_evicted_files_and_resume_on_original_handles() -> Result<()> {
+        let stage = tempfile::tempdir()?;
+        let manifest = bundle(MAX_OPEN + 8);
+        let root = stage.path().join(DATA);
+        let prepared = prepare_files(&root, &manifest, 2)?;
+        let store = Storage(Mutex::new(Some(prepared.0.clone())));
+        for member in &manifest.files {
+            store.ensure_file_length(member.id, member.size)?;
+            store.pwrite_all(member.id, 0, &[member.id as u8])?;
+        }
+        store.pwrite_all(SIDECAR, 0, b"hi")?;
+        assert!(store.pwrite_all(SIDECAR, 1, b"no").is_err());
+        assert_eq!(prepared.0.cache.lock().unwrap().len(), MAX_OPEN);
+        let resumed = store.take()?;
+        assert!(store.pwrite_all(0, 0, b"X").is_err());
+        for member in &manifest.files {
+            let mut got = [0];
+            resumed.pread_exact(member.id, 0, &mut got)?;
+            assert_eq!(got, [member.id as u8]);
+        }
+        prepared.validate()?;
+        let cold = root.join(&manifest.files[0].path);
+        fs::rename(&cold, stage.path().join("original"))?;
+        fs::write(&cold, b"X")?;
+        assert!(resumed.pwrite_all(0, 0, b"Y").is_err());
+        assert!(prepared.validate().is_err());
+        assert_eq!(fs::read(&cold)?, b"X");
+        Ok(())
+    }
+
+    #[test]
+    fn replaced_directory_and_extra_member_block_publication() -> Result<()> {
+        let stage = tempfile::tempdir()?;
+        let root = stage.path().join(DATA);
+        let prepared = prepare_files(&root, &bundle(1), 0)?;
+        let extra = root.join("unlisted");
+        fs::write(&extra, b"extra")?;
+        assert!(prepared.validate().is_err());
+        fs::remove_file(extra)?;
+        let dir = root.join("folder-0");
+        let moved = stage.path().join("moved");
+        fs::rename(&dir, &moved)?;
+        std::os::unix::fs::symlink(&moved, &dir)?;
+        assert!(prepared.validate().is_err());
+        assert!(prepared.0.handle(0, 0, 1).is_err());
         Ok(())
     }
 }

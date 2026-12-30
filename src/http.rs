@@ -5,6 +5,8 @@ mod adaptive;
 mod budget;
 mod mirrors;
 pub mod renewal;
+#[cfg(unix)]
+use crate::unix_fs::{self, open_regular};
 use crate::{
     destination,
     limiter::Limiter,
@@ -25,9 +27,11 @@ use reqwest::{
     header::{IF_RANGE, RANGE},
 };
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use std::fs::OpenOptions;
 use std::{
     collections::VecDeque,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
@@ -38,6 +42,11 @@ use std::{
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+
+#[cfg(windows)]
+fn open_regular(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
 
 #[derive(Clone)]
 pub struct Pool {
@@ -234,10 +243,17 @@ impl Plan {
                 .all(|(s, n)| *n <= s.length())
     }
     fn load(path: &Path) -> Option<Self> {
-        if fs::metadata(path).ok()?.len() > 256 * 1024 {
+        const LIMIT: u64 = 256 * 1024;
+        let file = open_regular(path).ok()?;
+        if file.metadata().ok()?.len() > LIMIT {
             return None;
         }
-        serde_json::from_slice(&fs::read(path).ok()?).ok()
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > LIMIT {
+            return None;
+        }
+        serde_json::from_slice(&bytes).ok()
     }
     fn checkpoint(
         &self,
@@ -388,6 +404,7 @@ struct SegmentSession<'a> {
 impl SegmentSession<'_> {
     async fn fetch(
         &self,
+        _partial: &File,
         block: &Block,
         source: &Source,
         permit: &budget::Permit<'_>,
@@ -435,7 +452,10 @@ impl SegmentSession<'_> {
         if let Some(capture) = self.capture {
             capture.check(probe::media_type(resp.headers())?, Some(self.total))?;
         }
+        #[cfg(windows)]
         let mut file = OpenOptions::new().write(true).open(self.path)?;
+        #[cfg(unix)]
+        let mut file = unix_fs::reopen_partial(self.path, _partial)?;
         file.seek(SeekFrom::Start(rest.start))?;
         Target {
             file,
@@ -463,7 +483,7 @@ impl SegmentSession<'_> {
                 || self.job.renewal.as_ref().is_some_and(|proof| {
                     proof.matches_previous(p, &fingerprint, self.tag, self.total)
                 }))
-                && fs::metadata(self.path).is_ok_and(|f| f.len() == self.total)
+                && fs::symlink_metadata(self.path).is_ok_and(|f| f.len() == self.total)
                 && p.identity.is_some_and(|id| {
                     id[1..] != [0, 0] && work::file_id(self.path).ok() == Some(id)
                 })
@@ -476,18 +496,35 @@ impl SegmentSession<'_> {
             .unwrap_or_else(|| Plan::new(self.tag.into(), self.total, max, fingerprint.clone()));
         plan.resource = fingerprint;
         let saved = plan.saved.iter().sum::<u64>();
+        #[cfg(windows)]
         let file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
             .open(self.path)?;
+        #[cfg(unix)]
+        let file = if saved == 0 {
+            unix_fs::open_partial(self.path)?
+        } else {
+            let file = unix_fs::open_saved_partial(self.path)?;
+            ensure!(
+                plan.identity == Some(work::opened_file_id(&file)?)
+                    && file.metadata()?.len() == self.total,
+                "The partial file changed after the resume points were checked"
+            );
+            file
+        };
         if saved == 0 {
             invalidate(&side)?;
             file.set_len(0)?;
             ensure_space(self.path, self.total)?;
             file.set_len(self.total)
                 .context("Could not allocate disk space")?;
-            plan.identity = Some(work::file_id(self.path)?);
+            #[cfg(windows)]
+            let id = work::file_id(self.path)?;
+            #[cfg(unix)]
+            let id = work::opened_file_id(&file)?;
+            plan.identity = Some(id);
             work::write_json(&side, &plan)?;
         }
         let mut blocks = plan
@@ -564,12 +601,13 @@ impl SegmentSession<'_> {
                 let block = blocks[index].clone();
                 let stop = balancer.start(index, &block);
                 let size = tuner.as_mut().and_then(|t| t.request_size(tasks.len()));
+                let partial = &file;
                 tasks.push(async move {
                     let _connection = self.live.connections.track(index, &block);
                     let outcome = tokio::select! {
                         biased;
                         _ = stop.cancelled() => None,
-                        result = self.fetch(&block, &source, &permit, size) => match result {
+                        result = self.fetch(partial, &block, &source, &permit, size) => match result {
                             Ok(StreamEnd::Shared) => None,
                             Ok(StreamEnd::Complete) => Some(Ok(())),
                             Err(error) => Some(Err(error)),
@@ -722,6 +760,8 @@ impl SegmentSession<'_> {
             cancel.is_cancelled() || complete,
             "Incomplete segment coverage"
         );
+        #[cfg(unix)]
+        unix_fs::check_path(self.path, &file)?;
         Ok(())
     }
 
@@ -796,7 +836,7 @@ fn check_attachment(path: &Path, name: &str, required: bool) -> Result<()> {
         return Ok(());
     }
     let mut bytes = [0u8; 16];
-    let len = File::open(path)?.read(&mut bytes)?;
+    let len = open_regular(path)?.read(&mut bytes)?;
     let bytes = &bytes[..len];
     let ext = name
         .rsplit_once('.')
@@ -957,7 +997,14 @@ pub(crate) async fn download(
             length
         };
         invalidate(&side)?;
+        #[cfg(windows)]
         let file = File::create(&path)?;
+        #[cfg(unix)]
+        let file = {
+            let file = unix_fs::open_partial(&path)?;
+            file.set_len(0)?;
+            file
+        };
         if let Some(total) = length {
             ensure_space(&path, total)?;
         }
@@ -969,7 +1016,7 @@ pub(crate) async fn download(
             j.resumable = false;
             j.parts.clear();
         });
-        if let Some(response) = response {
+        let file = if let Some(response) = response {
             let count = AtomicU64::new(0);
             let mut target = Target {
                 file,
@@ -980,10 +1027,14 @@ pub(crate) async fn download(
                 part: None,
             };
             target.write_stream(response, None).await?;
-            target.file.sync_all()?;
+            target.file
         } else {
-            file.sync_all()?;
-        }
+            file
+        };
+        file.sync_all()?;
+        #[cfg(unix)]
+        unix_fs::check_path(&path, &file)?;
+        drop(file);
         check_attachment(&path, &name, check_bytes)?;
         Ok((path, name))
     };

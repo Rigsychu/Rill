@@ -36,6 +36,9 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
       - name: Install GTK, WebKit and test display
         if: runner.os == 'Linux'
         run: |
@@ -62,27 +65,61 @@ jobs:
           key: native-${{ matrix.os }}-1.98.1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-v1
           restore-keys: native-${{ matrix.os }}-1.98.1-
       - name: Build Rill, native host and transfer driver
+        id: build
         shell: bash
         run: |
           cargo build --locked --bins --example driver --message-format=short 2>&1 | tee build.log
-      - name: Check the application and browser extension
-        run: |
-          cargo test --locked --all-targets
-          node --test tests/*.cjs
+      - name: Test the application
+        run: cargo test --locked --all-targets
+      - name: Test the browser extension and UI
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: node --test tests/*.cjs
       - name: Verify the native WebView and queue
+        if: "!cancelled() && steps.build.outcome == 'success'"
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             dbus-run-session -- xvfb-run -a python3 tests/native_desktop.py
           else
             python3 tests/native_desktop.py
           fi
+      - name: Transfer, restart, limits and torrent tests
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: |
+          python3 tests/fixture.py --self-test
+          python3 tests/torrent_fixture.py --self-test
+          result=0
+          for suite in test_queue connectivity file_limits host_budget test_recovery adaptive_transfers \
+                       connection_tuning mirrors_recovery mirror_selection zip_selection torrent_selection torrent_transfer; do
+            echo "::group::$suite"
+            python3 "tests/$suite.py" || result=1
+            echo "::endgroup::"
+          done
+          exit "$result"
+      - name: Verify local media and clip generation
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            name=yt-dlp_linux
+            expected=57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a
+          else
+            brew list --versions ffmpeg || brew install ffmpeg
+            name=yt-dlp_macos
+            expected=1f5896e8d8f6a29c97ce1b9831923284cbe852d086a52b9d7286065e5bbed619
+          fi
+          curl -fLsS --retry 3 "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/$name" -o "$RUNNER_TEMP/$name"
+          echo "$expected  $RUNNER_TEMP/$name" | shasum -a 256 -c -
+          mkdir -p "$HOME/.local/bin"
+          test ! -e "$HOME/.local/bin/yt-dlp"
+          install -m 755 "$RUNNER_TEMP/$name" "$HOME/.local/bin/yt-dlp"
+          python3 tests/media.py
       - name: Report Rust diagnostics
-        if: failure()
+        if: failure() && steps.build.outcome == 'failure'
         shell: bash
         run: |
           if test -s build.log; then
             tail -60 build.log | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
-            grep -E 'error|warning' build.log | head -30 | sed 's/^/::error::/' || true
+            grep -E '(^|: )(error|warning)(:|\[)' build.log | head -30 | sed 's/^/::error::/' || true
           fi
       - name: Save native dependencies
         if: always() && steps.cache.outputs.cache-hit != 'true' && hashFiles('build.log') != ''

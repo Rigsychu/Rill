@@ -86,7 +86,7 @@ window.RillMini = function RillMini(options) {
     const grip = $("mini-grip");
     const mark = document.querySelector(".brand-icon").cloneNode(true);
     grip.prepend(mark);
-    if (!CSS.supports("app-region", "drag")) {
+    if (["linux", "macos"].includes(window.rillPlatform) || !CSS.supports("app-region", "drag")) {
       grip.onmousedown = (e) => {
         if (e.button === 0) run(() => send({ cmd: "window", action: "drag" }));
       };

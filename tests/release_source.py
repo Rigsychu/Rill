@@ -15,7 +15,7 @@ from release_privacy import inspect, local_rules
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = ".gitignore .gitattributes LICENSE CHANGELOG.md Cargo.toml Cargo.lock README.md build.rs package.json package-lock.json"
-TREES = "assets docs examples extension media-notices scripts src tests ui"
+TREES = ".github assets docs examples extension media-notices scripts src tests ui"
 EXCLUDE = {".git", ".tools", ".qa", ".cache", ".pytest_cache", "__pycache__", "node_modules", "target"}
 
 

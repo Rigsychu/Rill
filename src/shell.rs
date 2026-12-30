@@ -1,14 +1,23 @@
-//! Windows desktop actions for existing, local downloads. The caller must get
+//! Desktop actions for existing, local downloads. The caller must get
 //! confirmation before opening a file, since its default action can run code.
 
+use anyhow::{Context, Result};
+
+#[cfg(windows)]
 pub(crate) use platform::launch_rill;
 
 #[derive(Debug)]
 pub struct MissingHandler;
 
+impl std::error::Error for MissingHandler {}
+
 impl std::fmt::Display for MissingHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The selected Windows app is unavailable")
+        f.write_str(if cfg!(windows) {
+            "The selected Windows app is unavailable"
+        } else {
+            "The selected app is unavailable"
+        })
     }
 }
 
@@ -20,9 +29,33 @@ pub enum DownloadApp {
 }
 
 pub use platform::{
-    local_file, mark_download, open_app, open_file, open_folder, open_source_page, open_store,
-    reveal, reveal_folder,
+    local_file, mark_download, open_app, open_file, open_folder, reveal, reveal_folder,
 };
+
+/// The extension listing is a fixed application destination. Callers
+/// cannot pass an address, parameters or a shell verb.
+pub fn open_store() -> Result<()> {
+    let url = crate::registration::store_page().context("This build has no Store pairing")?;
+    platform::browser(url).context("Could not open the Chrome Web Store")
+}
+
+/// Read the destination from a captured job. A renderer request can name
+/// only an existing job, never a shell destination.
+pub fn open_source_page(job: &crate::model::Job) -> Result<()> {
+    let page = job
+        .source_page
+        .as_deref()
+        .filter(|_| {
+            job.capture.is_some()
+                && matches!(
+                    job.status,
+                    crate::model::Status::Paused | crate::model::Status::Failed
+                )
+        })
+        .and_then(|p| crate::links::source_page(p, &job.url))
+        .context("No saved source page is available for this download")?;
+    platform::browser(page)
+}
 
 #[cfg(windows)]
 mod platform {
@@ -313,32 +346,7 @@ mod platform {
         on_shell_thread(move || shell_action(&path, action))
     }
 
-    /// The extension listing is a fixed application destination. Callers
-    /// cannot pass an address, parameters or a shell verb.
-    pub fn open_store() -> Result<()> {
-        let url = crate::registration::store_page().context("This build has no Store pairing")?;
-        browser(url.to_owned()).context("Could not open the Chrome Web Store")
-    }
-
-    /// Read the destination from a captured job. A renderer request can name
-    /// only an existing job, never a shell destination.
-    pub fn open_source_page(job: &crate::model::Job) -> Result<()> {
-        let page = job
-            .source_page
-            .as_deref()
-            .filter(|_| {
-                job.capture.is_some()
-                    && matches!(
-                        job.status,
-                        crate::model::Status::Paused | crate::model::Status::Failed
-                    )
-            })
-            .and_then(|p| crate::links::source_page(p, &job.url))
-            .context("No saved source page is available for this download")?;
-        browser(page)
-    }
-
-    fn browser(url: String) -> Result<()> {
+    pub(super) fn browser(url: String) -> Result<()> {
         on_shell_thread(move || {
             let url = wide(url);
             let mut info = SHELLEXECUTEINFOW {
@@ -658,45 +666,6 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
-mod platform {
-    use std::path::Path;
-
-    use anyhow::{Result, bail};
-
-    pub fn reveal(_: &Path) -> Result<()> {
-        bail!("File selection in Explorer is available only on Windows")
-    }
-
-    pub fn reveal_folder(_: &Path) -> Result<()> {
-        bail!("Folder selection in Explorer is available only on Windows")
-    }
-
-    pub fn open_store() -> Result<()> {
-        bail!("Browser integration is available only on Windows")
-    }
-    pub fn open_source_page(_: &crate::model::Job) -> Result<()> {
-        bail!("Browser integration is available only on Windows")
-    }
-
-    pub fn open_folder(_: &Path) -> Result<()> {
-        bail!("Opening folders is available only on Windows")
-    }
-
-    pub fn local_file(_: &Path) -> Result<std::path::PathBuf> {
-        bail!("Local playback is available only on Windows")
-    }
-
-    pub async fn open_app(_: std::path::PathBuf) -> Result<super::DownloadApp> {
-        bail!("Opening downloads is available only on Windows")
-    }
-
-    pub async fn open_file(_: std::path::PathBuf, _: isize, _: super::DownloadApp) -> Result<()> {
-        bail!("Opening downloads is available only on Windows")
-    }
-
-    pub fn mark_download(_: &Path) -> Result<()> {
-        // Never create a real sibling named "file:Zone.Identifier" on Unix.
-        Ok(())
-    }
-}
+#[cfg(unix)]
+#[path = "shell/unix.rs"]
+mod platform;

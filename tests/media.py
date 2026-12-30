@@ -1,17 +1,19 @@
 """Generate HLS renditions, captions, split streams and a local playlist.
 
-Run scripts/fetch_media.py first. No online media or external site is needed.
+On Windows run scripts/fetch_media.py first. On Unix install FFmpeg and yt-dlp. No online media or external site is needed.
 """
 import functools
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-FFMPEG = ROOT / ".tools" / "media" / "ffmpeg.exe"
+FFMPEG = ROOT / ".tools/media/ffmpeg.exe" if os.name == "nt" else shutil.which("ffmpeg")
+ENCODER = "libopenh264" if os.name == "nt" else "libx264"
 
 
 class LocalHandler(SimpleHTTPRequestHandler):
@@ -27,7 +29,7 @@ def test():
             subprocess.run([FFMPEG, "-hide_banner", "-v", "error", "-f", "lavfi",
                             "-i", f"testsrc2=size={width}x{height}:rate=15:duration=2",
                             "-f", "lavfi", "-i","sine=frequency=600:duration=2",
-                            "-c:v","libopenh264","-g","15","-b:v","700k","-c:a","aac","-f","hls",
+                            "-c:v",ENCODER,"-g","15","-b:v","700k","-c:a","aac","-f","hls",
                             "-hls_time","1","-hls_playlist_type","vod", f"{height}.m3u8"], cwd=folder, check=True)
             master += (f"#EXT-X-STREAM-INF:BANDWIDTH={height * 3000},RESOLUTION={width}x{height},"
                        f'CODECS="avc1.42c01e,mp4a.40.2"\n{height}.m3u8\n')
@@ -37,7 +39,7 @@ def test():
         for stem, width, height, duration in [("portrait", 540, 960, 1.6), ("picture", 640, 360, 2)]:
             subprocess.run([FFMPEG, "-hide_banner","-v","error","-f","lavfi",
                 "-i",f"testsrc2=size={width}x{height}:rate=15:duration={duration}",
-                "-c:v","libopenh264","-g","15","-b:v","800k","-an",*hls,stem+".m3u8"],cwd=folder,check=True)
+                "-c:v",ENCODER,"-g","15","-b:v","800k","-an",*hls,stem+".m3u8"],cwd=folder,check=True)
         subprocess.run([FFMPEG,"-hide_banner","-v","error","-f","lavfi","-i","sine=frequency=800:duration=2",
                         "-vn","-c:a","aac",*hls,"audio.m3u8"],cwd=folder,check=True)
         (folder/"silent.m3u8").write_text(

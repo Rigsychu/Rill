@@ -2,8 +2,8 @@
 //! The old link remains usable until the replacement has been checked and
 //! atomically saved with the queue. No signed URLs go into ranges.json.
 use super::{
-    Deserialize, Duration, File, IF_RANGE, Job, Plan, Pool, RANGE, Read, Result, Seek, SeekFrom,
-    Serialize, ensure, fingerprint, probe, resource_key, work,
+    Deserialize, Duration, IF_RANGE, Job, Plan, Pool, RANGE, Read, Result, Seek, SeekFrom,
+    Serialize, ensure, fingerprint, open_regular, probe, resource_key, work,
 };
 use anyhow::Context;
 use uuid::Uuid;
@@ -94,7 +94,12 @@ fn samples(job: &Job, plan: &Plan) -> Result<Vec<(u64, Vec<u8>)>> {
                 .is_some_and(|id| { id[1..] != [0, 0] && work::file_id(&path).ok() == Some(id) }),
         "The partial file is missing or has been replaced"
     );
-    let mut file = File::open(path)?;
+    let mut file = open_regular(&path)?;
+    #[cfg(unix)]
+    ensure!(
+        plan.identity == Some(work::opened_file_id(&file)?),
+        "The partial file was replaced while checking the new link"
+    );
     ensure!(
         file.metadata()?.len() == plan.total,
         "Partial file size changed"

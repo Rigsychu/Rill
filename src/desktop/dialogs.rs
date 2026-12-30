@@ -42,7 +42,13 @@ pub(super) fn message(title: &str, detail: &str, kind: Message) -> bool {
         Message::Confirm => (MessageType::Info, ButtonsType::OkCancel),
         Message::Recover => (MessageType::Warning, ButtonsType::YesNo),
     };
-    let dialog = MessageDialog::new(None::<&gtk::Window>, DialogFlags::MODAL, level, buttons, detail);
+    let dialog = MessageDialog::new(
+        None::<&gtk::Window>,
+        DialogFlags::MODAL,
+        level,
+        buttons,
+        detail,
+    );
     dialog.set_title(title);
     let answer = dialog.run();
     dialog.close();
@@ -65,16 +71,23 @@ impl Pick {
         let (title, filter): (_, Option<(&str, &[&str])>) = match self {
             Self::Folder => ("Choose a download folder", None),
             Self::Torrent => ("Open a torrent", Some(("BitTorrent files", &["torrent"]))),
-            Self::Links => ("Import download links", Some(("Text links", &["txt", "list"]))),
+            Self::Links => (
+                "Import download links",
+                Some(("Text links", &["txt", "list"])),
+            ),
         };
         let directory = request["folder"]
             .as_str()
             .map(PathBuf::from)
-            .filter(|path| matches!(self, Self::Folder) && rill::destination::validate(path).is_ok());
+            .filter(|path| {
+                matches!(self, Self::Folder) && rill::destination::validate(path).is_ok()
+            });
         #[cfg(not(target_os = "linux"))]
         {
             use std::pin::Pin;
-            let mut dialog = rfd::AsyncFileDialog::new().set_title(title).set_parent(parent);
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_title(title)
+                .set_parent(parent);
             if let Some(directory) = directory {
                 dialog = dialog.set_directory(directory);
             }
@@ -95,9 +108,8 @@ impl Pick {
             } else {
                 FileChooserAction::SelectFolder
             };
-            let dialog = FileChooserNative::new(
-                Some(title), Some(parent.gtk_window()), action, None, None
-            );
+            let dialog =
+                FileChooserNative::new(Some(title), Some(parent.gtk_window()), action, None, None);
             dialog.set_modal(true);
             if let Some(directory) = directory {
                 dialog.set_current_folder(directory);
@@ -114,7 +126,8 @@ impl Pick {
             let (tx, rx) = tokio::sync::oneshot::channel();
             gtk::glib::MainContext::default().spawn_local(async move {
                 let selected = (dialog.run_future().await == ResponseType::Accept)
-                    .then(|| dialog.filename()).flatten();
+                    .then(|| dialog.filename())
+                    .flatten();
                 dialog.destroy();
                 let _ = tx.send(selected);
             });

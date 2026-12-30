@@ -208,7 +208,7 @@ def main():
           f"mirror test primary {PRIMARY // MIB} MiB/s.\nPayload SHA-256 {digest}")
     samples = {case: [] for case in args.cases}
     with tempfile.TemporaryDirectory(prefix="rill-adaptive-") as temp:
-        driver = shutil.copyfile(args.driver, Path(temp) / "driver.exe")
+        driver = shutil.copy(args.driver, Path(temp) / args.driver.name)
         print(f"Driver {args.driver} SHA-256 {hashlib.sha256(driver.read_bytes()).hexdigest()}", flush=True)
         cases = list(samples)
         for run in range(1, args.repeats + 1):

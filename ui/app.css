@@ -17,9 +17,8 @@
   --archives:color-mix(in oklab,var(--accent) 40%,var(--yellow));
   --programs:color-mix(in oklab,var(--accent) 72%,var(--sub));
   --other:color-mix(in oklab,var(--accent) 20%,var(--muted));
-  /* Bahnschrift ships with Windows. Its engineered figures carry the readouts. */
-  --display:Bahnschrift,"Segoe UI Variable Display","Segoe UI",sans-serif;
-  font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+  --display:Bahnschrift,"Segoe UI Variable Display","Segoe UI",system-ui,-apple-system,sans-serif;
+  font-family:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
   font-size:14px;font-weight:400;font-synthesis:none;text-rendering:optimizeLegibility;
   background:var(--bg);color:var(--text);accent-color:var(--button);
 }
@@ -62,7 +61,7 @@ input[type=checkbox]:indeterminate::before {content:"";background:var(--button-t
 input:disabled {opacity:.6;cursor:default}
 i,svg {display:inline-flex;flex:none;align-items:center;justify-content:center;pointer-events:none}
 svg {vertical-align:middle}
-kbd {font:500 11px/1.3 "Segoe UI",sans-serif;color:var(--muted);padding:2px 5px;border:1px solid var(--strong);border-radius:4px;white-space:nowrap}
+kbd {font:500 11px/1.3 "Segoe UI",system-ui,-apple-system,sans-serif;color:var(--muted);padding:2px 5px;border:1px solid var(--strong);border-radius:4px;white-space:nowrap}
 .grow {flex:1;min-width:0}
 
 /* Shared controls */
@@ -458,7 +457,7 @@ span.optional {font-size:12px;font-weight:450;color:var(--muted)}
 .manual-setup summary {cursor:pointer;width:fit-content;border-radius:3px}
 .step bdi {color:var(--text);font-weight:600}
 .step strong {font-size:13.5px;font-weight:600}
-.code,code {color:var(--sub);font:12px/1.55 Consolas,monospace;user-select:text;overflow-wrap:anywhere}
+.code,code {color:var(--sub);font:12px/1.55 Consolas,ui-monospace,Menlo,monospace;user-select:text;overflow-wrap:anywhere}
 .box {padding:14px 16px;background:var(--field);border:1px solid var(--border);border-radius:8px}
 .box p {margin-top:4px}
 .confirm {font-size:14px;line-height:1.65;color:var(--sub);overflow-wrap:anywhere;white-space:pre-line}
@@ -524,7 +523,7 @@ dialog[data-section=appearance][data-modal=settings]::backdrop {background:color
 .dialog-main .palette-row input[type=color] {flex:none;width:36px;height:26px;padding:3px;border-radius:5px;cursor:pointer;forced-color-adjust:none}
 .palette-row input::-webkit-color-swatch-wrapper {padding:0}
 .palette-row input::-webkit-color-swatch {border:1px solid var(--strong);border-radius:3px}
-.dialog-main .palette-row input[type=text] {flex:none;width:72px;height:26px;padding:0 6px;border-radius:5px;font:12px/1 Consolas,monospace}
+.dialog-main .palette-row input[type=text] {flex:none;width:72px;height:26px;padding:0 6px;border-radius:5px;font:12px/1 Consolas,ui-monospace,Menlo,monospace}
 .dialog-main .palette-row input[aria-invalid=true] {border-color:var(--danger);box-shadow:0 0 0 2px color-mix(in srgb,var(--danger) 25%,transparent)}
 #palette-note {font-size:12px;margin-top:12px}
 #palette-note.clash {color:var(--danger)}

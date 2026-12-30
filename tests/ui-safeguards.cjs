@@ -214,7 +214,7 @@ const job = (more) => ({
   parts: [], created: 0, finished: 0, note: null, error: null, quality: null, torrent: null, ...more,
 });
 
-async function app({ jobs = [], saved, answers = {}, ...state } = {}) {
+async function app({ jobs = [], saved, answers = {}, platform = "windows", ...state } = {}) {
   const doc = { listeners: {}, hidden: false };
   doc.documentElement = parse(page, doc).find((n) => n.tag === "html");
   doc.body = doc.documentElement.querySelector("body");
@@ -233,6 +233,7 @@ async function app({ jobs = [], saved, answers = {}, ...state } = {}) {
   };
   class Observer { observe() {} }
   const window = {
+    rillPlatform: platform,
     listeners: {}, addEventListener: Element.prototype.addEventListener,
     ipc: {
       postMessage(raw) {
@@ -465,6 +466,49 @@ test("a damaged saved palette is ignored by the page and by Palette Studio", asy
   assert.deepEqual(a.style(), {});
   for (const el of a.doc.querySelectorAll("[data-hex]")) assert.match(el.value, /^#[0-9A-F]{6}$/);
   assert.ok(!a.get("dialog").innerHTML.includes("--x"));
+});
+
+test("the macOS Edit menu can paste links without intercepting text field edits", async () => {
+  const a = await app({ platform: "macos", saved: { folder: "/Users/Me/Downloads" } });
+  assert.match(a.get("new").title, /⌘N/);
+  assert.match(a.get("empty-button").textContent, /⌘ V/);
+  const send = target => Element.prototype.fire.call(a.doc, "paste", {
+    target, clipboardData: { getData: () => "https://example.test/a" },
+  });
+  send(a.get("search"));
+  assert.equal(a.get("dialog").open, false);
+  send(a.doc.body);
+  await turn();
+  assert.equal(a.get("urls").value, "https://example.test/a");
+  assert.deepEqual(a.sent("paste"), []);
+  assert.deepEqual(a.sent("add"), []);
+});
+
+test("macOS Command-click makes a multiple selection and the app prompt is native", async () => {
+  const a = await app({ platform: "macos", jobs: [job(), job({ id: "job-2" })] });
+  const [one, two] = a.doc.querySelectorAll(".item");
+  for (const row of [one, two]) row.click({ metaKey: true });
+  assert.ok(one.querySelector("input").checked && two.querySelector("input").checked);
+  two.click({ metaKey: true });
+  assert.ok(one.querySelector("input").checked && !two.querySelector("input").checked);
+  one.querySelector(".more").click();
+  a.menu("Open file").click();
+  await turn();
+  assert.match(a.get("open-prompt").textContent, /its default app/);
+  assert.doesNotMatch(a.get("open-prompt").textContent, /Windows|MPC-HC/);
+});
+
+test("a missing Linux tray does not erase the preference and native folder paths survive saving", async () => {
+  const folder = "/tmp/Test: reports. ";
+  const a = await app({ platform: "linux", saved: { folder, tray: true } });
+  a.rill.tray(false);
+  await a.click("settings");
+  assert.equal(a.get("tray-setting").disabled, true);
+  assert.equal(a.get("tray-setting").checked, false);
+  await a.click("accept");
+  const next = a.sent("settings")[0].settings;
+  assert.equal(next.tray, true);
+  assert.equal(next.folder, folder);
 });
 
 test("a file opens only after its confirmation, once, and Cancel opens nothing", async () => {
@@ -727,7 +771,7 @@ test("the webview keeps its page policy, single destination and release settings
   assert.ok(native.includes("wry::NewWindowResponse::Deny"));
   assert.ok(native.includes(".with_download_started_handler(|_, _| false)"));
   assert.ok(native.includes(".with_devtools(cfg!(debug_assertions))"));
-  assert.match(native, /#\[cfg\(debug_assertions\)\]\s*let flags = if let[\s\S]{0,400}remote-debugging-port/);
+  assert.match(native, /#\[cfg\(all\(windows, debug_assertions\)\)\]\s*let flags = if let[\s\S]{0,400}remote-debugging-port/);
   assert.match(native, /ensure!\(arg\["confirmed"\] == true/);
 });
 

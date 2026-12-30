@@ -90,7 +90,11 @@ fn system_light() -> bool {
                 _ => {}
             }
         }
-        !schema.has_key("gtk-theme") || !settings.string("gtk-theme").to_ascii_lowercase().contains("dark")
+        !schema.has_key("gtk-theme")
+            || !settings
+                .string("gtk-theme")
+                .to_ascii_lowercase()
+                .contains("dark")
     }
 }
 
