@@ -5,7 +5,7 @@
 mod metadata;
 mod runner;
 mod selection;
-pub(crate) use runner::{Control, download};
+pub(crate) use runner::{Control, download, retryable};
 pub use runner::{cancel_magnet_preview, preview_magnet};
 
 use crate::{destination, links, model::Job, privacy, storage, work};
@@ -43,6 +43,12 @@ pub struct Info {
     pub uploaded: u64,
     pub up_speed: u64,
     pub from_file: bool,
+    /// Live peer payload for the current session, separate from verified files.
+    #[serde(skip)]
+    pub(crate) fetched: u64,
+    /// Estimated transfer bytes left, including any required shared pieces.
+    #[serde(skip)]
+    pub(crate) remaining: Option<u64>,
 }
 
 #[derive(Clone)]

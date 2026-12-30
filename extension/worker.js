@@ -185,8 +185,15 @@ function selectionCandidates(expectedPage, plainText) {
   const range = selection.getRangeAt(0);
   let node = range.commonAncestorContainer, text = "";
   const anchors = new Set();
+  const blocks = [];
+  // Opacity applies to the entire subtree even though a child's computed
+  // opacity can still be 1. TreeWalker does not filter its starting node.
+  const transparent = n => n.nodeType === Node.ELEMENT_NODE && getComputedStyle(n).opacity === "0";
+  for (let parent = node; parent; parent = parent.parentElement) {
+    if (transparent(parent)) return { urls, unsupported };
+  }
   const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-    acceptNode: n => range.intersectsNode(n) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT,
+    acceptNode: n => range.intersectsNode(n) && !transparent(n) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT,
   });
   do {
     if (budget < 0 || text.length > budget) return large;
@@ -194,10 +201,19 @@ function selectionCandidates(expectedPage, plainText) {
     const element = isText ? node.parentElement : node;
     if (!element || element.nodeType !== Node.ELEMENT_NODE) continue;
     const style = getComputedStyle(element);
-    if (style.visibility !== "visible" || style.userSelect === "none" || style.opacity === "0" ||
+    if (style.visibility !== "visible" || style.userSelect === "none" ||
         (style.display !== "contents" && !element.getClientRects().length)) continue;
     const anchor = element.closest("a[href]");
-    if (text && (anchor || (!isText && (element.localName === "br" || !style.display.startsWith("inline"))))) {
+    // A TreeWalker visits opening elements only. Detect closing blocks too,
+    // so adjacent lines stay separate even when the HTML has no whitespace.
+    const block = !isText && style.display !== "contents" && !style.display.startsWith("inline");
+    let lineBreak = block || element.localName === "br";
+    while (blocks.length && !blocks.at(-1).contains(node)) {
+      blocks.pop();
+      lineBreak = true;
+    }
+    if (block) blocks.push(element);
+    if (text && (anchor || lineBreak)) {
       plain(text);
       text = "";
     }

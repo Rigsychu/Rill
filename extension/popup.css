@@ -314,6 +314,7 @@ small { display: block; margin-top: 1px; }
 .setting ~ .setting { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--rule); }
 .setting.capture { cursor: default; align-items: flex-start; }
 #capture-label { display: block; cursor: pointer; }
+#capture-status { margin-top: 6px; color: var(--yellow); }
 #source-pages { margin-top: 6px; }
 #source-pages label {
   display: flex;

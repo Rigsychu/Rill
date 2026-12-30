@@ -20,6 +20,30 @@ use uuid::Uuid;
 
 const MAX_INBOX_BYTES: usize = 256 * 1024;
 
+struct Timeouts {
+    claim: Duration,
+    reply: Duration,
+}
+
+// Count both deadlines from publication. Requests that can launch the app
+// must also work when another launch holds the lock but is still starting.
+// Capture includes a separate 6 s preflight inside Chrome's 18 s deadline.
+fn timeouts(request: &Request) -> Timeouts {
+    let cold = Duration::from_millis(7500);
+    let warm = Duration::from_millis(3600);
+    let (claim, reply) = match request {
+        Request::Capture { .. } => (cold, 10),
+        Request::Media { .. } | Request::Add { .. } | Request::ReviewLinks { .. } => (cold, 12),
+        Request::Control { .. } => (warm, 12),
+        // Read-only calls have a 4.5 s browser deadline and cannot launch Rill.
+        _ => (warm, 4),
+    };
+    Timeouts {
+        claim,
+        reply: Duration::from_secs(reply),
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Item {
     created: u64,
@@ -224,6 +248,8 @@ async fn exchange(
     let background = matches!(request, Request::Capture { .. } | Request::Media { .. });
     let needs_app =
         matches!(request, Request::Add { .. } | Request::ReviewLinks { .. }) || background;
+    let limits = timeouts(&request);
+    let started = tokio::time::Instant::now();
     let item = Item {
         created: now(),
         store,
@@ -238,17 +264,22 @@ async fn exchange(
         "Browser request is too large"
     );
     crate::storage::write_atomic(&file, &bytes)?;
-    if needs_app && let Err(e) = wake(root, background) {
-        let _ = fs::remove_file(&file);
+    // A concurrent owner may have claimed the file despite this launch
+    // failing. Fall back early only when we actually retract the request.
+    if needs_app && let Err(e) = wake(root, background) && fs::remove_file(&file).is_ok() {
         return Err(e);
     }
-    wait_for_reply(&file, &ack).await
+    wait_for_reply(&file, &ack, started, limits).await
 }
 
 // Once the app has claimed the request, it may already have saved the job.
 // Only removing an unclaimed file proves it is safe to fall back immediately.
-async fn wait_for_reply(file: &Path, ack: &Path) -> Result<Reply> {
-    let started = tokio::time::Instant::now();
+async fn wait_for_reply(
+    file: &Path,
+    ack: &Path,
+    started: tokio::time::Instant,
+    limits: Timeouts,
+) -> Result<Reply> {
     let mut claimed = false;
     loop {
         if let Ok(bytes) = fs::read(ack) {
@@ -259,14 +290,16 @@ async fn wait_for_reply(file: &Path, ack: &Path) -> Result<Reply> {
             }
             return Ok(reply);
         }
-        if !claimed && started.elapsed() >= Duration::from_millis(3600) {
+        if !claimed && started.elapsed() >= limits.claim {
             match fs::remove_file(file) {
                 Ok(()) => break,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => claimed = true,
-                Err(e) => return Err(e).context("Could not retract a browser request"),
+                // A sharing violation may clear while the desktop starts.
+                // Keep checking for its reply or a successful retraction.
+                Err(_) => {}
             }
         }
-        if started.elapsed() >= Duration::from_secs(12) {
+        if started.elapsed() >= limits.reply {
             break;
         }
         tokio::time::sleep(Duration::from_millis(if claimed { 75 } else { 32 })).await;
@@ -275,23 +308,7 @@ async fn wait_for_reply(file: &Path, ack: &Path) -> Result<Reply> {
 }
 
 pub fn running(root: &Path) -> Result<bool> {
-    // Skip process creation when the UI already holds the exclusive lock.
-    if let Ok(file) = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(root.join("instance.lock"))
-    {
-        match fs2::FileExt::try_lock_exclusive(&file) {
-            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-                if !root.join("instance-mailbox/closing").try_exists()? {
-                    return Ok(true);
-                }
-            }
-            Err(e) => return Err(e.into()),
-            Ok(()) => drop(file),
-        }
-    }
-    Ok(false)
+    crate::instance::owner_running(root)
 }
 
 fn wake(root: &Path, background: bool) -> Result<()> {
@@ -393,7 +410,8 @@ async fn accept(service: &Service, ticket: Uuid, path: &Path) -> Result<Accepted
     let data: String = serde_json::from_slice(&bytes).context("Invalid browser request")?;
     let item: Item = crate::privacy::decode(&data).context("Could not read the browser request")?;
     ensure!(
-        now().abs_diff(item.created) < 3800,
+        Duration::from_millis(now().abs_diff(item.created))
+            < timeouts(&item.request).claim + Duration::from_millis(200),
         "This browser request has expired"
     );
     let request = item.request.checked()?;
@@ -810,17 +828,77 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let file = temp.path().join("request.json");
         let ack = file.with_extension("ack");
+        let capture = Request::Capture {
+            url: "https://example.test/file".into(),
+            original: None,
+            source_page: None,
+            name: None,
+            size: None,
+        };
+        let wait = || wait_for_reply(&file, &ack, tokio::time::Instant::now(), timeouts(&capture));
         fs::write(&file, b"pending")?;
-        assert!(wait_for_reply(&file, &ack).await.is_err());
+        let start = tokio::time::Instant::now();
+        assert!(wait().await.is_err());
+        assert!(start.elapsed() >= Duration::from_secs(7));
+        assert!(start.elapsed() < timeouts(&capture).reply);
         assert!(!file.exists());
-        fs::write(file.with_extension("working"), b"claimed")?;
-        let (result, written) = tokio::join!(wait_for_reply(&file, &ack), async {
-            tokio::time::sleep(Duration::from_secs(6)).await;
+        fs::write(&file, b"pending")?;
+        let (result, written) = tokio::join!(wait(), async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            fs::rename(&file, file.with_extension("working"))?;
+            tokio::time::sleep(Duration::from_secs(4)).await;
             work::write_json(&ack, &Reply::default())
         });
         written?;
         result?;
         assert!(!ack.exists());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_pending_file_does_not_force_a_premature_browser_fallback() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("request.json");
+        let ack = file.with_extension("ack");
+        fs::write(&file, b"pending")?;
+        let reader = fs::OpenOptions::new().read(true).share_mode(3).open(&file)?;
+        let started = tokio::time::Instant::now();
+        let limits = timeouts(&Request::Add { url: "https://example.test/file".into() });
+        let claim = limits.claim;
+        let (result, written) = tokio::join!(wait_for_reply(&file, &ack, started, limits), async {
+            tokio::time::sleep(claim + Duration::from_millis(100)).await;
+            drop(reader);
+            fs::rename(&file, file.with_extension("working"))?;
+            work::write_json(&ack, &Reply::default())
+        });
+        written?;
+        result?;
+        assert!(!ack.exists());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn popup_reads_do_not_inherit_the_desktop_startup_wait() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("query.json");
+        let ack = file.with_extension("ack");
+        for request in [
+            Request::Queue,
+            Request::Overview,
+            Request::Receipt {
+                delivery: Uuid::new_v4(),
+            },
+        ] {
+            let started = tokio::time::Instant::now();
+            assert!(
+                wait_for_reply(&file, &ack, started, timeouts(&request))
+                    .await
+                    .is_err()
+            );
+            assert!(started.elapsed() < Duration::from_millis(4500));
+        }
         Ok(())
     }
 }

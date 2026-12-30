@@ -574,6 +574,7 @@ impl SegmentSession<'_> {
                             Ok(StreamEnd::Complete) => Some(Ok(())),
                             Err(error) => Some(Err(error)),
                         },
+                        _ = permit.lend_if_stalled(self.pool, &block) => None,
                     };
                     (index, origin, outcome)
                 });

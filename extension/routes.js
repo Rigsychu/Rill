@@ -1,5 +1,6 @@
 "use strict";
 const maxLinkLength = 16 * 1024;
+const slowCaptureNotice = "Rill couldn’t check a file in time. Chrome resumed the download.";
 // The Web Store build removes the bundled YouTube routes at build time. The
 // remaining exclusions also cover manually pasted links and CDN media.
 function excludedDownload(value) {

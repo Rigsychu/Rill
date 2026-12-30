@@ -63,15 +63,19 @@ function showTitle(value) {
   title.hidden = !value;
 }
 
+let requestedQuality = "best";
 function videoOptions(heights = presets) {
-  const selected = heights === presets ? "best" : quality.value;
+  // A missing resolution has an empty value to prevent accidental downloads.
+  // Keep its cap if the user checks again before choosing another option.
+  if (heights === presets) requestedQuality = "best";
+  else if (quality.value) requestedQuality = quality.value;
   const prefix = heights === presets ? "Up to " : "";
   byId("video").replaceChildren(
     new Option("Best available", "best"),
     ...heights.map((h) => new Option(prefix + h + "p", "height:" + h)),
   );
   quality.querySelector('option[value=""]')?.remove();
-  selectResolution(quality, selected, heights);
+  selectResolution(quality, requestedQuality, heights);
 }
 
 function copyOnly() {
@@ -199,12 +203,27 @@ byId("apply-update").addEventListener("click", event => {
 // switching views, hiding the popup or changing a download.
 let observation;
 let generation = 0;
-async function observeQueue() {
+// Retry reads only. A manual refresh, a control or a view change invalidates
+// the outstanding retry just like an in-flight native response.
+function retryRead(attempt, readAgain) {
+  if (attempt >= 2) return false;
+  const current = generation;
+  observation = setTimeout(() => {
+    if (current === generation && !document.hidden) return readAgain(attempt + 1);
+  }, 1000 * 2 ** attempt);
+  return true;
+}
+
+async function observeQueue(attempt = 0) {
   clearTimeout(observation);
   if (!hasQueue || document.hidden || viewingQueue || connection !== "online") return;
   const read = ++generation;
   const reply = await native({ action: "overview" }, 4500);
   if (read !== generation || document.hidden || connection !== "online") return;
+  if (reply?.ok !== true) {
+    if (!retryRead(attempt, observeQueue)) byId("activity").hidden = true;
+    return;
+  }
   const state = reply?.activity;
   const active = state?.active;
   const show = Number.isSafeInteger(active) && active > 0 && connection === "online";
@@ -290,8 +309,18 @@ function displayRows(items, more = false) {
     row.item.remove();
     rows.delete(id);
   }
+  const list = byId("queue-list");
+  let index = 0;
   for (const job of items) {
     const row = rows.get(job.id) || newRow(job.id);
+    // The desktop puts active transfers first. Move only out-of-order
+    // rows, since reinserting a focused control makes Chrome blur it.
+    const current = list.children[index++];
+    if (current !== row.item) {
+      const focused = document.activeElement === row.button;
+      list.insertBefore(row.item, current);
+      if (focused) row.button.focus({ preventScroll: true });
+    }
     const [status, action] = queueStates[job.status];
     row.item.dataset.state = job.status;
     row.name.textContent = row.name.title = job.name;
@@ -316,7 +345,7 @@ function displayRows(items, more = false) {
   byId("queue-more").hidden = !more;
 }
 
-async function readDownloads(warning = "") {
+async function readDownloads(warning = "", attempt = 0) {
   if (!viewingQueue || document.hidden) return;
   clearTimeout(observation);
   const read = ++generation;
@@ -324,6 +353,19 @@ async function readDownloads(warning = "") {
   const reply = await native({ action: "queue" }, 4500);
   if (read !== generation || document.hidden) return;
   queueRefresh.disabled = changing = false;
+  if (!reply || reply.ok === false) {
+    // Show the last good rows, but don't act on stale job states. A valid
+    // response will restore each button from the current desktop state.
+    for (const row of rows.values()) {
+      row.button.disabled = true;
+      row.operation = undefined;
+    }
+    const retrying = retryRead(attempt, next => readDownloads(warning, next));
+    const detail = rows.size ? "Showing the last update." : "Couldn’t read downloads.";
+    queueNote([warning, detail, retrying ? "Retrying…" : "Try Refresh."].filter(Boolean).join(" "), true);
+    if (!retrying) byId("queue-more").hidden = false;
+    return;
+  }
   const view = reply?.queue;
   if (reply?.ok === true && view === null) {
     displayRows([], true);
@@ -434,7 +476,7 @@ async function inspect() {
     videoOptions(heights);
     if (!heights.length) {
       feedback("No video resolutions found. Try Best available or Audio only.");
-    } else if (previous !== quality.value) {
+    } else if (!quality.value || previous !== quality.value) {
       feedback("That quality isn’t available. Review the new selection.", "info");
     } else {
       feedback(heights.length === 1 ? "1 resolution found." : heights.length + " resolutions found.", "info");
@@ -613,6 +655,14 @@ byId("inspect").addEventListener("click", inspect);
 byId("download").addEventListener("submit", send);
 
 void loadCapture();
+// The toolbar holds a fixed message only. Never store the file or its link.
+if (chrome.extension?.inIncognitoContext === false && chrome.action?.getTitle) {
+  void chrome.action.getTitle({}).then(title => {
+    if (title !== slowCaptureNotice) return;
+    updateText("capture-status", slowCaptureNotice);
+    byId("capture-status").hidden = false;
+  }).catch(() => {});
+}
 void loadTab();
 void connect();
 

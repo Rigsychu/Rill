@@ -3,10 +3,9 @@
 import ctypes as ct
 from ctypes import wintypes as w
 import json
-from pathlib import Path
-import tempfile
 
 from desktop_driver import app, screenshot
+from desktop_priority import disposable_folder
 import release_desktop as win
 
 send = win.bind(win.user, "SendMessageTimeoutW", ct.c_ssize_t, w.HWND, w.UINT, w.WPARAM,
@@ -118,6 +117,14 @@ def run(state):
         assert load()["theme"] == "dark"
 
         page.set_viewport_size({"width": 820, "height": 560})
+        page.locator("#settings").click()
+        page.locator("#cap").fill("")
+        page.locator("#tab-appearance").click()
+        page.locator("#accept").click()
+        page.locator("#dialog-error").wait_for()
+        assert page.locator("#cap").evaluate("el => el === document.activeElement")
+        assert load()["limit"] == existing["limit"]
+        page.locator("#cancel").click()
         appearance(page)
         choose(page, "blurple")
         page.keyboard.press("ArrowRight")
@@ -145,9 +152,19 @@ def run(state):
         page.locator("html[data-theme=vice]").wait_for()
         value.fill("#badhex")
         value.press("Tab")
+        page.locator("#tab-general").click()
         page.locator("#accept").click()
         page.locator("#dialog-error").wait_for()
+        assert value.evaluate("""el => {
+            const r = el.getBoundingClientRect(), panel = el.closest('.dialog-main').getBoundingClientRect();
+            return document.activeElement === el && r.top >= panel.top && r.bottom <= panel.bottom;
+        }""")
         assert load()["theme"] == "harbor"
+        value.fill("#abc")
+        value.press("Enter")
+        page.locator("#dialog").wait_for(state="hidden")
+        assert load()["palette"]["accent"] == "#aabbcc"
+        appearance(page)
         value.fill("#Fd5E94")
         value.press("Tab")
         page.locator("#color-base").evaluate("""e => {
@@ -179,5 +196,5 @@ def run(state):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="rill-themes-", ignore_cleanup_errors=True) as tmp:
-        run(Path(tmp))
+    with disposable_folder() as state:
+        run(state)

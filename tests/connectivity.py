@@ -6,8 +6,10 @@ import unittest
 
 if __package__:
     from . import test_queue as queue
+    from .torrent_fixture import torrent_fixture
 else:
     import test_queue as queue
+    from torrent_fixture import torrent_fixture
 
 
 class Connectivity(queue.QueueTests):
@@ -19,6 +21,8 @@ class Connectivity(queue.QueueTests):
         # them are reserved names served by the test's own local HTTP fixture.
         super().start(
             RILL_TEST_NETWORK_FILE=str(self.network),
+            RILL_TORRENT_NO_DHT="1",
+            RILL_TEST_MAGNET_TIMEOUT_MS="1650",
             HTTP_PROXY=self.origin.base_url,
             NO_PROXY="localhost,127.0.0.1",
         )
@@ -27,6 +31,47 @@ class Connectivity(queue.QueueTests):
         new = self.network.with_suffix(".tmp")
         new.write_bytes(state.encode("ascii"))
         os.replace(new, self.network)
+
+    def test_offline_magnet_yields_to_a_local_tracker_that_recovers(self):
+        self.configure(concurrent=1, retries=1)
+        link = "magnet:?xt=urn:btih:" + "1" * 40 + "&tr=https://tracker.example.invalid/announce"
+        remote, = self.call("add", input={"urls": link})
+        waiting = self.call("target", id=remote)
+        self.assertEqual((waiting["status"], waiting["note"]), ("queued", "Waiting for network"))
+        self.action("prioritize", remote)
+        with torrent_fixture(size=196713, delay=0.002) as swarm:
+            # First announce has no peers. Only a fresh session can obtain
+            # the metadata once the tracker starts returning the test seed.
+            peers, swarm.peers = swarm.peers, b""
+            local, = self.call("add", input={"urls": swarm.magnet})
+            self.wait_job(local, "connecting")
+            self.assertEqual(self.wait_job(local, "queued")["note"], "Waiting to retry")
+            self.assertTrue(swarm.announces)
+            swarm.peers = peers
+            self.assertEqual(self.call("notifications"), [])
+            self.wait_job(local, "completed")
+            swarm.assert_files(self.folder)
+            self.assertGreaterEqual(len(swarm.announces), 2)
+        self.assertEqual(self.call("snapshot")["focus"], remote)
+        self.action("pause", remote)
+        self.assertIsNone(self.call("snapshot")["focus"])
+        self.assertFalse(self.origin.requests)
+
+    def test_magnet_retries_are_bounded_and_release_the_queue_slot(self):
+        self.configure(concurrent=1, retries=1)
+        with torrent_fixture(size=12345) as swarm:
+            swarm.peers = b""
+            job, = self.call("add", input={"urls": swarm.magnet})
+            self.wait_job(job, "connecting")
+            other, = self.add("/range/lan.bin?size=123")
+            self.completed(other, 123)
+            self.assertEqual(self.call("target", id=job)["note"], "Waiting to retry")
+            failed = self.wait_job(job, "failed")
+            self.assertNotIn(swarm.tracker, failed["error"])
+            self.assertEqual(failed["done"], 0)
+            self.assertEqual(self.call("notifications"), [
+                {"completed": 1, "failed": 0}, {"completed": 0, "failed": 1}
+            ])
 
     def test_queue_returns_in_order_with_zero_retries_and_no_external_probe(self):
         self.configure(concurrent=1, retries=0)

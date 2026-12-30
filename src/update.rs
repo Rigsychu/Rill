@@ -182,18 +182,16 @@ async fn get(
     client: &Client,
     url: &str,
     max: u64,
-    seconds: u64,
+    deadline: Option<Duration>,
     mut progress: impl FnMut(u64),
 ) -> Result<Vec<u8>> {
-    let mut reply = client
-        .get(url)
-        .header("Cache-Control", "no-cache")
-        .timeout(Duration::from_secs(seconds))
-        .send()
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("Could not reach GitHub. Check your connection and try again.")
-        })?;
+    let mut request = client.get(url).header("Cache-Control", "no-cache");
+    if let Some(limit) = deadline {
+        request = request.timeout(limit);
+    }
+    let mut reply = request.send().await.map_err(|_| {
+        anyhow::anyhow!("Could not reach GitHub. Check your connection and try again.")
+    })?;
     match reply.status() {
         StatusCode::OK => (),
         StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
@@ -220,7 +218,14 @@ async fn get(
 }
 
 async fn latest(client: &Client) -> Result<Release> {
-    let metadata = get(client, LATEST, 512 * 1024, 18, |_| {}).await?;
+    let metadata = get(
+        client,
+        LATEST,
+        512 * 1024,
+        Some(Duration::from_secs(18)),
+        |_| {},
+    )
+    .await?;
     serde_json::from_slice(&metadata).ok().context(INVALID)
 }
 
@@ -234,12 +239,25 @@ async fn download(
     mut progress: impl FnMut(u64, u64),
 ) -> Result<Vec<u8>> {
     let (core, sums) = release.package()?;
-    let list = get(client, &sums.browser_download_url, sums.size, 20, |_| {}).await?;
+    let list = get(
+        client,
+        &sums.browser_download_url,
+        sums.size,
+        Some(Duration::from_secs(20)),
+        |_| {},
+    )
+    .await?;
     sums.verify(&list)?;
     check_sums(&list, core.hash()?)?;
-    let bytes = get(client, &core.browser_download_url, core.size, 180, |done| {
-        progress(done, core.size)
-    })
+    // The client's read timeout still bounds a stall. Do not abandon a
+    // large update on a slow connection while the body keeps arriving.
+    let bytes = get(
+        client,
+        &core.browser_download_url,
+        core.size,
+        None,
+        |done| progress(done, core.size),
+    )
     .await?;
     core.verify(&bytes)?;
     Ok(bytes)

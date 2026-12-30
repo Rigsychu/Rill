@@ -19,6 +19,19 @@ pub(crate) struct Backoff {
     streams: http::Streams,
 }
 
+impl Backoff {
+    fn new(pool: &http::Pool, job: &Job) -> Self {
+        Self {
+            until: 0,
+            attempt: 0,
+            progress_mark: job.done,
+            streams: pool.streams(),
+            offline_polls: 0,
+            last_refresh: None,
+        }
+    }
+}
+
 pub(crate) enum Outcome {
     Finished(Published),
     Paused,
@@ -47,9 +60,34 @@ pub(crate) async fn run(
         return Ok(Outcome::Finished(record));
     }
     if let Some(torrents) = control.torrents {
-        return crate::torrent::download(job, live, torrents, &control.cancel)
-            .await
-            .map(|result| result.map_or(Outcome::Paused, Outcome::Finished));
+        let error = match crate::torrent::download(job, live, torrents, &control.cancel).await {
+            Ok(result) => return Ok(result.map_or(Outcome::Paused, Outcome::Finished)),
+            Err(_) if control.cancel.is_cancelled() => return Ok(Outcome::Paused),
+            Err(error) if crate::torrent::retryable(&error) => error,
+            Err(error) => return Err(error),
+        };
+        // Return the slot between peer sessions. The scheduler uses the
+        // final snapshot, including verified pieces and total uploads, and
+        // a fresh copy of the user's upload policy on every restart.
+        let mut retry = control
+            .retry
+            .unwrap_or_else(|| Box::new(Backoff::new(&pool, job)));
+        if *control.offline.borrow() && crate::connectivity::needs_internet(job) {
+            retry.until = 0;
+        } else {
+            let done = live.get().done;
+            if done > retry.progress_mark {
+                retry.attempt = 0;
+                retry.progress_mark = done;
+            }
+            if retry.attempt >= settings.retries {
+                return Err(error);
+            }
+            retry.attempt += 1;
+            retry.until =
+                crate::model::now().saturating_add(retry::delay(retry.attempt).as_millis() as u64);
+        }
+        return Ok(Outcome::Deferred(retry));
     }
     pool.auto_mirrors = settings.auto_mirrors && !job.primary_only;
     let result = file_transfer(&pool, job, live, &settings, &mut control).await;
@@ -108,15 +146,8 @@ async fn file_transfer(
         .retry
         .take()
         .map(|retry| *retry)
-        .unwrap_or_else(|| Backoff {
-            until: 0,
-            attempt: 0,
-            progress_mark: job.done,
-            streams: pool.streams(),
-            offline_polls: 0,
-            last_refresh: None,
-        });
-    let offline = || *control.offline.borrow() && crate::connectivity::should_wait(&job.url);
+        .unwrap_or_else(|| Backoff::new(pool, job));
+    let offline = || *control.offline.borrow() && crate::connectivity::needs_internet(job);
     let staged = work::awaiting_publish(job);
     let (file, name) = loop {
         if let Some(staged) = staged {

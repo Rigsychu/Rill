@@ -16,7 +16,7 @@ const all = ["https://*/*", "http://*/*"];
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const command = { type: "rill-pages" };
 
-async function popup({ enabled = false, scope = "sites", incognito = false, url = "https://x.com/home", bridge, prefs = {} } = {}) {
+async function popup({ enabled = false, scope = "sites", incognito = false, url = "https://x.com/home", bridge, prefs = {}, title = "Rill" } = {}) {
   const elements = {};
   const document = {
     body: {}, getElementById: id => elements[id], addEventListener(name, listener) { this[name] = listener; },
@@ -34,7 +34,13 @@ async function popup({ enabled = false, scope = "sites", incognito = false, url 
   for (const [, tag, id] of html.matchAll(/(<[^>]*\bid="([^"]+)"[^>]*>)/g)) elements[id] = element(tag);
   for (const [, id, text] of html.matchAll(/<small id="([^"]+)"[^>]*>([^<]*)<\/small>/g)) elements[id].textContent = text;
   const rows = [], timers = new Map();
+  elements["queue-list"].children = rows;
   elements["queue-list"].append = row => rows.push(row);
+  elements["queue-list"].insertBefore = (row, before) => {
+    if (document.activeElement === row.querySelector("button")) document.activeElement = document.body;
+    row.remove();
+    rows.splice(rows.indexOf(before), 0, row);
+  };
   elements["queue-row"].content = { firstElementChild: { cloneNode() {
     const children = {};
     const row = element();
@@ -50,6 +56,7 @@ async function popup({ enabled = false, scope = "sites", incognito = false, url 
   const active = { id: 42, url, incognito };
   const session = {}, requests = [], messages = [], injections = [], native = [], copies = [];
   const chrome = {
+    action: { async getTitle() { return title; } },
     extension: { inIncognitoContext: incognito },
     runtime: {
       getManifest: () => manifest,
@@ -109,6 +116,17 @@ const click = async (button, isTrusted = true) => {
 };
 
 const sourceBridge = () => ({ ok: true, source_pages: true });
+
+test("the popup shows only the fixed slow capture notice in regular windows", async () => {
+  const title = "Rill couldn’t check a file in time. Chrome resumed the download.";
+  const normal = await popup({ title });
+  assert.equal(normal.elements["capture-status"].hidden, false);
+  assert.equal(normal.elements["capture-status"].textContent, title);
+  for (const options of [{ title, incognito: true }, { title: "https://example.test/private" }, {}]) {
+    const p = await popup(options);
+    assert.ok(p.elements["capture-status"].hidden);
+  }
+});
 
 test("Remember source pages is a separate, explicit local opt-in for future captures only", async () => {
   assert.match(html, /Take over downloads[\s\S]*?id="rememberSourcePages"[^>]*aria-describedby="source-pages-hint"[^>]*>\s*Remember source pages/);
@@ -275,6 +293,124 @@ test("pause, resume and retry send one job ID, then redraw from the live queue",
   }
   assert.deepEqual(p.native.filter(m => m.action === "control").map(m => m.operation), ["pause", "resume", "retry"]);
   assert.deepEqual(p.messages, [command]);
+});
+
+test("refresh and polling follow the desktop's active-first order without replacing controls", async () => {
+  const first = file("downloading"), second = file("paused"), third = file("queued");
+  const p = await toolbar([first, second, third]);
+  await click(p.toggle);
+  const [a, b, c] = p.rows;
+  const resume = b.querySelector("button");
+  resume.focus();
+  first.status = "paused";
+  second.status = "downloading";
+  p.state.queue.queue.items = [second, first, third];
+  const [[poll]] = p.timers;
+  await poll();
+  assert.deepEqual(p.rows, [b, a, c]);
+  assert.equal(p.document.activeElement, resume);
+  assert.equal(resume.textContent, "Pause");
+
+  const incoming = file("connecting");
+  p.state.queue.queue.items = [incoming, second, first];
+  await click(p.refresh);
+  assert.equal(p.rows[0].dataset.state, incoming.status);
+  assert.deepEqual(p.rows.slice(1), [b, a]);
+  await click(p.rows[1].querySelector("button"));
+  assert.deepEqual(p.native.at(-2), { action: "control", operation: "pause", id: second.id });
+});
+
+async function nextRead(p, delay) {
+  assert.equal(p.timers.size, 1);
+  const [[read, ms]] = p.timers;
+  assert.equal(ms, delay);
+  await read();
+}
+
+test("a transient read keeps the last rows visible but inactive until a fresh snapshot", async () => {
+  const job = file("downloading");
+  const p = await toolbar([job]);
+  await click(p.toggle);
+  const row = p.rows[0], button = row.querySelector("button");
+  const saved = p.state.queue;
+  p.state.queue = { ok: false, code: "queue", error: "private host detail" };
+  await nextRead(p, 2000);
+  assert.equal(p.rows[0], row);
+  assert.equal(row.dataset.state, "downloading");
+  assert.equal(button.disabled, true);
+  assert.match(p.note.textContent, /last update.*Retrying/);
+  assert.doesNotMatch(p.note.textContent, /private/);
+  await click(button);
+  assert.equal(p.native.some(m => m.action === "control"), false);
+  job.status = "paused";
+  p.state.queue = saved;
+  await nextRead(p, 1000);
+  assert.equal(p.rows[0], row);
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, "Resume");
+  assert.equal(p.note.textContent, "");
+  assert.equal(p.timers.size, 0);
+});
+
+test("read retries are bounded, manual refresh recovers and Back cancels pending retries", async () => {
+  const p = await toolbar([file("paused")]);
+  const saved = p.state.queue;
+  p.state.queue = null;
+  await click(p.toggle);
+  await nextRead(p, 1000);
+  await nextRead(p, 2000);
+  assert.equal(p.timers.size, 0);
+  assert.equal(p.native.filter(m => m.action === "queue").length, 3);
+  assert.match(p.note.textContent, /Try Refresh/);
+  assert.equal(p.refresh.disabled, false);
+  p.state.queue = saved;
+  await click(p.refresh);
+  assert.equal(p.rows.length, 1);
+  p.state.queue = null;
+  await click(p.refresh);
+  const [[retry]] = p.timers;
+  await click(p.toggle);
+  await retry();
+  assert.equal(p.rows.length, 0);
+  assert.equal(p.native.at(-1).action, "overview");
+  assert.equal(p.native.filter(m => m.action === "queue").length, 5);
+});
+
+test("a failed read after a control never repeats the command or drops its warning", async () => {
+  const job = file("failed");
+  const p = await toolbar([job]);
+  await click(p.toggle);
+  const saved = p.state.queue;
+  p.state.control = null;
+  p.state.queue = null;
+  await click(p.rows[0].querySelector("button"));
+  assert.match(p.note.textContent, /didn’t confirm.*Retrying/);
+  await nextRead(p, 1000);
+  job.status = "connecting";
+  p.state.queue = saved;
+  await nextRead(p, 2000);
+  assert.equal(p.rows[0].dataset.state, "connecting");
+  assert.match(p.note.textContent, /didn’t confirm/);
+  assert.equal(p.native.filter(m => m.action === "control").length, 1);
+});
+
+test("a lost summary is retried without fetching filenames or polling indefinitely", async () => {
+  const p = await toolbar();
+  const saved = p.state.overview;
+  p.state.overview = null;
+  await nextRead(p, 2000);
+  assert.equal(p.e.activity.hidden, false);
+  p.state.overview = saved;
+  saved.activity.percent = 62;
+  await nextRead(p, 1000);
+  assert.match(p.e["active-rate"].textContent, /62%/);
+  p.state.overview = null;
+  await nextRead(p, 2000);
+  await nextRead(p, 1000);
+  await nextRead(p, 2000);
+  assert.equal(p.e.activity.hidden, true);
+  assert.equal(p.timers.size, 0);
+  assert.ok(p.native.every(m => ["ping", "overview"].includes(m.action)));
 });
 
 test("hiding the toolbar invalidates late reads and stops polling until the next explicit view", async () => {

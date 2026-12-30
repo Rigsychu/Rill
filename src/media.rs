@@ -631,11 +631,24 @@ impl TrackProgress {
     }
 }
 fn failure(diag: &[u8]) -> &'static str {
-    let msg = String::from_utf8_lossy(diag).to_ascii_lowercase();
+    let output = String::from_utf8_lossy(diag).to_ascii_lowercase();
+    // The helper can print a title, a numeric video ID and cookie advice
+    // before it reports the actual failure. Prefer its last error line.
+    let msg = output
+        .lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with("error:"))
+        .unwrap_or(&output);
+    if msg.contains("no space left") || msg.contains("not enough space") {
+        return "Not enough disk space for this media file";
+    }
     if msg.contains("sign in")
-        || msg.contains("login")
+        || msg.contains("login required")
+        || msg.contains("requires login")
+        || msg.contains("log in to")
         || msg.contains("private video")
-        || msg.contains("cookies")
+        || msg.contains("use --cookies")
+        || msg.contains("cookies are required")
     {
         "The site requires sign-in or verification. Rill only downloads publicly accessible media."
     } else if msg.contains("video is unavailable")
@@ -645,10 +658,19 @@ fn failure(diag: &[u8]) -> &'static str {
         "This video is unavailable or the post has no accessible video."
     } else if msg.contains("requested format") || msg.contains("no video formats") {
         "That format is unavailable. Check qualities or try Best available."
-    } else if msg.contains("403") || msg.contains("blocked") || msg.contains("429") {
+    } else if [
+        "http error 403",
+        "http error 429",
+        "http 403",
+        "http 429",
+        "403 forbidden",
+        "429 too many requests",
+        "access is blocked",
+    ]
+    .iter()
+    .any(|pattern| msg.contains(pattern))
+    {
         "The site refused the media request. Try again later."
-    } else if msg.contains("space left") {
-        "Not enough disk space for this media file"
     } else if msg.contains("unable to download") || msg.contains("network") {
         "Could not reach this media. Check the link and network, then retry."
     } else if msg.contains("drm") || msg.contains("protected") {
@@ -910,6 +932,27 @@ mod tests {
         assert_eq!(progress.update("5 10 audio"), (105, Some(110)));
         assert_eq!(progress.update("10 10 audio"), (110, Some(110)));
     }
+    #[test]
+    fn media_errors_ignore_advice_titles_and_numeric_ids() {
+        assert!(
+            failure(b"WARNING: use --cookies\nERROR: 403429: no space left on device")
+                .contains("disk space")
+        );
+        assert!(
+            failure(b"ERROR: 42901342: Unable to download a file named cookies")
+                .contains("network")
+        );
+        assert!(
+            failure(b"ERROR: Unable to download: HTTP Error 429: Too Many Requests")
+                .contains("refused")
+        );
+        assert!(failure(b"ERROR: login required to view this post").contains("sign-in"));
+        assert!(
+            failure(b"ERROR: this video is unavailable\nWARNING: Use --cookies")
+                .contains("unavailable")
+        );
+    }
+
     #[test]
     fn titles_cannot_control_output_type_or_path() {
         assert_eq!(output_name("A / B", "gif"), "A  -  B.gif");

@@ -13,12 +13,12 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse, Session,
-    SessionOptions, TorrentStatsState, limits::LimitsConfig,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse,
+    ManagedTorrentState, Session, SessionOptions, TorrentStats, TorrentStatsState, limits::LimitsConfig,
 };
 use std::{
-    collections::HashSet,
-    fs, io,
+    collections::{HashMap, HashSet, hash_map::Entry},
+    fmt, fs, io,
     net::SocketAddr,
     num::NonZeroU32,
     os::windows::fs::{MetadataExt, OpenOptionsExt},
@@ -35,6 +35,54 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
+
+// Keep peer addresses, tracker queries and library diagnostics out of the
+// queue. Only these temporary networking failures participate in auto-retry.
+#[derive(Debug)]
+enum NetworkFailure {
+    Start,
+    Discovery,
+    Connection,
+    MetadataTimeout,
+    NoPeers,
+    Stalled,
+}
+
+impl fmt::Display for NetworkFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Start => "Couldn’t start BitTorrent networking. Check your connection and retry.",
+            Self::Discovery => {
+                "Couldn’t reach a peer for this magnet. Check the trackers and retry."
+            }
+            Self::Connection => "Lost contact with torrent peers. Check your connection and retry.",
+            Self::MetadataTimeout => {
+                "No peer returned the torrent details in time. Retry when a peer is available."
+            }
+            Self::NoPeers => {
+                "No peers provided torrent data. Check the trackers or retry when a seed is online."
+            }
+            Self::Stalled => "Torrent peers stopped sending data. Check your connection and retry.",
+        })
+    }
+}
+
+impl std::error::Error for NetworkFailure {}
+
+pub(crate) fn retryable(error: &anyhow::Error) -> bool {
+    error.is::<NetworkFailure>()
+}
+
+fn network_timeout(_debug_name: &str, normal: Duration) -> Duration {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("RILL_TORRENT_NO_DHT").is_some()
+        && let Ok(value) = std::env::var(_debug_name)
+        && let Ok(ms) = value.parse::<u64>()
+    {
+        return Duration::from_millis(ms.max(100)).min(normal);
+    }
+    normal
+}
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 struct Policy {
@@ -86,6 +134,22 @@ struct Source {
     selection: Option<Arc<Selection>>,
     bytes: Vec<u8>,
     peers: Vec<SocketAddr>,
+}
+
+impl Source {
+    fn verified_size(&self, stats: &TorrentStats) -> Option<u64> {
+        if stats.finished {
+            return Some(self.size);
+        }
+        // Piece totals include padding and skipped bytes on both boundaries.
+        // Only count verified bytes in the output. Initialization and error
+        // states have no per-file counters, so retain the last known value.
+        self.meta
+            .files
+            .iter()
+            .map(|file| stats.file_progress.get(file.id).map(|&n| n.min(file.size)))
+            .sum()
+    }
 }
 
 fn checked(bytes: &[u8], hash: &str) -> Result<Manifest> {
@@ -170,12 +234,83 @@ async fn session(root: &Path, policy: Policy, allow_dht: bool) -> Result<Arc<Ses
     };
     Session::new_with_opts(root.to_path_buf(), opts)
         .await
-        .map_err(|_| {
-            anyhow::anyhow!("Couldn’t start BitTorrent networking. Check your network and retry.")
+        .map_err(|_| NetworkFailure::Start.into())
+}
+
+fn peer_connection_error(error: &anyhow::Error) -> bool {
+    use librqbit::Error as PeerError;
+    matches!(
+        error.downcast_ref::<PeerError>(),
+        Some(
+            PeerError::Timeout(_)
+                | PeerError::PeerDisconnected
+                | PeerError::PeerDisconnectedReadingHandshake
+                | PeerError::TcpConnect(_)
+                | PeerError::UtpConnect(_)
+                | PeerError::Connect { .. }
+                | PeerError::ReadHandshake(_)
+                | PeerError::WriteHandshake(_)
+                | PeerError::Read(_)
+                | PeerError::Write(_)
+        )
+    )
+}
+
+fn lookup_error(error: anyhow::Error) -> anyhow::Error {
+    // librqbit 9.1 reports a closed discovery stream as an untyped error.
+    // Do not treat failures validating a returned manifest as a lost peer.
+    if error.root_cause().to_string()
+        == "input address stream exhausted, no way to discover torrent metainfo"
+        || peer_connection_error(&error)
+        || error.chain().any(|cause| {
+            cause.downcast_ref::<io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::NetworkUnreachable
+                        | io::ErrorKind::HostUnreachable
+                        | io::ErrorKind::TimedOut
+                )
+            })
         })
+    {
+        NetworkFailure::Discovery.into()
+    } else {
+        anyhow::anyhow!(
+            "Couldn’t read the magnet’s torrent details. Check that it is a valid v1 torrent."
+        )
+    }
+}
+
+fn transfer_error(error: &anyhow::Error) -> anyhow::Error {
+    if peer_connection_error(error) {
+        return NetworkFailure::Connection.into();
+    }
+    // A generic I/O timeout here may be coming from the local drive.
+    // Only retry an explicitly identified peer failure.
+    let cause = error.chain().find_map(|e| e.downcast_ref::<io::Error>());
+    let message = match cause.map(io::Error::kind) {
+        Some(io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) => {
+            "Not enough space for the torrent files. Free some space and retry."
+        }
+        Some(io::ErrorKind::PermissionDenied) => {
+            "Rill can’t access the torrent files. Check the save folder permissions and retry."
+        }
+        _ if cause.is_some_and(|e| matches!(e.raw_os_error(), Some(32 | 33))) => {
+            "A torrent file is in use. Close the other program and retry."
+        }
+        _ => "Couldn’t read or write the torrent files. Check the save folder and free space.",
+    };
+    anyhow::anyhow!(message)
 }
 
 async fn lookup(session: &Arc<Session>, link: &str, payload: &Path) -> Result<ListOnlyResponse> {
+    ensure!(
+        session.get_dht().is_some() || !allow_dht(None, link),
+        "This magnet has no trackers and DHT is disabled. Choose a magnet with a tracker."
+    );
     let options = AddTorrentOptions {
         list_only: true,
         output_folder: Some(
@@ -187,14 +322,12 @@ async fn lookup(session: &Arc<Session>, link: &str, payload: &Path) -> Result<Li
         ..Default::default()
     };
     let answer = time::timeout(
-        Duration::from_secs(150),
+        network_timeout("RILL_TEST_MAGNET_TIMEOUT_MS", Duration::from_secs(150)),
         session.add_torrent(AddTorrent::from_url(link.to_owned()), Some(options)),
     )
     .await
-    .context("No peer returned the torrent details in time. Retry when a peer is available.")?
-    .map_err(|_| {
-        anyhow::anyhow!("Couldn’t resolve this magnet link. Check its trackers and try again.")
-    })?;
+    .map_err(|_| NetworkFailure::MetadataTimeout)?
+    .map_err(lookup_error)?;
     let AddTorrentResponse::ListOnly(list) = answer else {
         bail!("Missing torrent metadata")
     };
@@ -304,7 +437,10 @@ fn pin_file(path: &Path, expected: u64, pins: &mut Vec<fs::File>) -> Result<u64>
 fn prepare_files(root: &Path, meta: &Manifest, overlap: u64) -> Result<Vec<fs::File>> {
     let stage = root.parent().context("Missing torrent staging folder")?;
     let mut pins = vec![pin_existing(stage)?, pin_directory(root)?];
-    let mut dirs = HashSet::new();
+    // Different members can spell a shared directory differently (e.g.
+    // Photos/a.jpg and photos/b.jpg). Compare the pinned directories by
+    // their actual on-disk paths while keeping exact file names.
+    let mut dirs = HashMap::from([(root.to_path_buf(), root.canonicalize()?)]);
     let mut files = HashSet::new();
     let mut needed = 0;
     let sidecar = stage.join(OVERLAP);
@@ -317,15 +453,18 @@ fn prepare_files(root: &Path, meta: &Manifest, overlap: u64) -> Result<Vec<fs::F
         let mut dir = root.to_path_buf();
         for level in file.path.parent().into_iter().flat_map(Path::iter) {
             dir.push(level);
-            if dirs.insert(dir.clone()) {
+            if let Entry::Vacant(entry) = dirs.entry(dir.clone()) {
                 pins.push(pin_directory(&dir)?);
+                entry.insert(dir.canonicalize()?);
             }
         }
         let path = root.join(&file.path);
         needed += pin_file(&path, file.size, &mut pins)?;
-        files.insert(path);
+        let name = path.file_name().context("Missing torrent filename")?;
+        files.insert(dirs[&dir].join(name));
     }
-    for dir in dirs.iter().map(PathBuf::as_path).chain([root]) {
+    let dirs: HashSet<_> = dirs.into_values().collect();
+    for dir in &dirs {
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
             ensure!(
@@ -345,6 +484,26 @@ enum Exit {
     Complete,
     Pause,
     Reconnect,
+}
+
+fn peer_progress(stats: &TorrentStats) -> (u64, Option<u64>) {
+    let Some(live) = &stats.live else {
+        return (0, None);
+    };
+    let received = live.snapshot.fetched_bytes;
+    // rqbit counts requested blocks as they arrive. Its progress counter
+    // advances only after each whole piece is checked and includes resumed
+    // pieces. Discount the current session's unverified blocks for ETA only.
+    let pending = received.saturating_sub(live.snapshot.downloaded_and_checked_bytes);
+    let left = stats.total_bytes.saturating_sub(stats.progress_bytes);
+    // A duplicate or a bad piece can make the estimate optimistic. Never
+    // indicate completion before all selected pieces have passed verification.
+    let remaining = if stats.finished {
+        0
+    } else {
+        left.saturating_sub(pending).max(1)
+    };
+    (received, Some(remaining))
 }
 
 async fn pump(
@@ -382,12 +541,12 @@ async fn pump(
     let handle = session
         .add_torrent(AddTorrent::from_bytes(source.bytes.clone()), Some(options))
         .await
-        .map_err(|_| {
-            anyhow::anyhow!("Couldn’t open the torrent data. Check the save folder and free space.")
-        })?
+        .map_err(|error| transfer_error(&error))?
         .into_handle()
         .context("Missing torrent handle")?;
     let base = live.get().torrent.map_or(0, |t| t.uploaded);
+    let stall_timeout = network_timeout("RILL_TEST_TORRENT_STALL_MS", Duration::from_secs(300));
+    let mut last_data = None;
     let mut tick = time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -406,32 +565,48 @@ async fn pump(
             _ = tick.tick() => {}
         }
         let stats = handle.stats();
-        ensure!(
-            stats.error.is_none() && !matches!(stats.state, TorrentStatsState::Error),
-            "Torrent stopped. Check available disk space and retry."
-        );
+        if stats.error.is_some() || matches!(stats.state, TorrentStatsState::Error) {
+            return Err(handle.with_state(|state| match state {
+                ManagedTorrentState::Error(error) => transfer_error(error),
+                _ => anyhow::anyhow!("BitTorrent stopped unexpectedly. Retry this download."),
+            }));
+        }
         let checking = matches!(stats.state, TorrentStatsState::Initializing { .. });
         let peers = stats
             .live
             .as_ref()
             .map_or(0, |s| s.snapshot.peer_stats.live as usize);
-        // Piece totals include padding and skipped bytes on both boundaries.
-        // Per-file counters report verified bytes in the actual output.
-        let done: u64 = source
-            .meta
-            .files
-            .iter()
-            .filter_map(|file| stats.file_progress.get(file.id).map(|&n| n.min(file.size)))
-            .sum();
+        let done = source.verified_size(&stats);
+        let (fetched, remaining) = peer_progress(&stats);
+        // Only time an active peer search or transfer. Local verification
+        // may take a long time and large pieces can span many minutes.
+        if stats.live.is_none() || stats.finished {
+            last_data = None;
+        } else {
+            let (previous, since) = last_data.get_or_insert((fetched, time::Instant::now()));
+            if *previous != fetched {
+                *previous = fetched;
+                *since = time::Instant::now();
+            } else if since.elapsed() >= stall_timeout {
+                return Err(if peers == 0 {
+                    NetworkFailure::NoPeers
+                } else {
+                    NetworkFailure::Stalled
+                }
+                .into());
+            }
+        }
         live.update(|j| {
             j.connections = peers;
             if let Some(t) = j.torrent.as_mut() {
+                t.fetched = fetched;
+                t.remaining = remaining;
                 t.uploaded = base.saturating_add(stats.uploaded_bytes);
                 t.up_speed = stats.live.as_ref().map_or(0, |s| s.upload_speed.as_bytes());
             }
             j.total = Some(source.size);
-            if !checking {
-                j.done = if stats.finished { source.size } else { done };
+            if let Some(done) = done {
+                j.done = done;
             }
             j.status = if stats.finished {
                 Status::Verifying
@@ -523,6 +698,7 @@ pub(crate) async fn download(
         }
     }
     let mut changes = control.0.subscribe();
+    let mut uploaded = info.uploaded;
     loop {
         if cancel.is_cancelled() {
             return Ok(None);
@@ -597,6 +773,25 @@ pub(crate) async fn download(
         }
         .await;
         session.stop().await;
+        // Pause and reconnect can arrive between progress ticks. Each session
+        // owns just this torrent. After stop its handle retains verified file
+        // counts, while only the session retains uploads, even on failure.
+        uploaded = uploaded.saturating_add(session.stats_snapshot().counters.uploaded_bytes);
+        let done = session.with_torrents(|torrents| {
+            let (_, handle) = torrents.next()?;
+            src.as_ref()?.verified_size(&handle.stats())
+        });
+        live.update(|j| {
+            if let Some(t) = &mut j.torrent {
+                t.uploaded = uploaded;
+                t.up_speed = 0;
+                t.fetched = 0;
+                t.remaining = None;
+            }
+            if let Some(done) = done {
+                j.done = done;
+            }
+        });
         drop(session);
         drop(pins);
         if cancel.is_cancelled() {

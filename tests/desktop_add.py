@@ -235,6 +235,34 @@ def media(page):
     assert sent["urls"] == VIDEO and sent["quality"] == "height:720"
     assert sent["media"] == {"start_ms": 75023, "end_ms": 79090, "subtitle": "en", "automatic": True}
     start(page, VIDEO)
+    loc("#inspect").click()
+    reply(page, "inspect", {**metadata, "duration": 211.6})
+    expect(loc("#quality-hint")).to_contain_text("3m 32s")
+    loc("#video-extra").click()
+    before = len(calls(page, "add"))
+    loc("#trim-start").fill("3:31.600")
+    loc("#accept").click()
+    expect(loc("#dialog-error")).to_contain_text("start time")
+    expect(loc("#trim-start")).to_be_focused()
+    loc("#trim-start").fill("3:30")
+    for bad in ("3:31.601", "3:32.001", "3:33"):
+        loc("#trim-end").fill(bad)
+        loc("#accept").click()
+        expect(loc("#dialog-error")).to_contain_text("end time")
+        expect(loc("#trim-end")).to_be_focused()
+    assert len(calls(page, "add")) == before
+    loc("#trim-end").fill("3:32")
+    assert accept(page)["media"] == {"start_ms": 210000, "end_ms": 212000}
+    # A remembered duration must not limit a different video.
+    start(page, VIDEO)
+    loc("#inspect").click()
+    reply(page, "inspect", metadata)
+    expect(loc("#quality-hint")).to_contain_text("2m 20s")
+    loc("#urls").fill(VIDEO[:-1] + "y")
+    loc("#video-extra").click()
+    loc("#trim-end").fill("4:00")
+    assert accept(page)["media"] == {"end_ms": 240000}
+    start(page, VIDEO)
     loc("#video-extra").click()
     loc("#trim-end").fill("00:10")
     assert accept(page)["media"] == {"end_ms": 10000}

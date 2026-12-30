@@ -25,6 +25,7 @@ function worker(changes = {}, { store = false, ping = () => ({ ok: true, source_
   const calls = [];
   const messages = [];
   const badges = [];
+  const titles = [];
   const timers = new Set();
   let created, changed;
   const session = {};
@@ -40,6 +41,7 @@ function worker(changes = {}, { store = false, ping = () => ({ ok: true, source_
     } },
     action: {
       async setBadgeText({ text }) { badges.push(text); },
+      async setTitle({ title }) { titles.push(title); },
     },
     downloads: {
       onCreated: { addListener(listener) { assert.equal(created, undefined); created = listener; } },
@@ -65,7 +67,7 @@ function worker(changes = {}, { store = false, ping = () => ({ ok: true, source_
       },
     },
   };
-  const controls = runInNewContext((store ? routes + "\n" : "") + script + "\nRillCapture", {
+  const controls = runInNewContext(routes + "\n" + script + "\nRillCapture", {
     chrome, URL, TextEncoder, ...(store ? { RILL_STORE_BUILD: true } : {}),
     setTimeout(fn, ms) {
       const timer = { fn, ms };
@@ -76,7 +78,7 @@ function worker(changes = {}, { store = false, ping = () => ({ ok: true, source_
   }, { filename });
   assert.equal(typeof created, "function", "must register synchronously on worker startup");
   return {
-    item, prefs, chrome, calls, messages, badges, timers, controls, session,
+    item, prefs, chrome, calls, messages, badges, titles, timers, controls, session,
     emit: (snapshot = item) => created({ ...snapshot }),
     change: delta => changed({ id: item.id, ...delta }),
     actions: () => calls.map(([name]) => name).filter(name => !["get", "search"].includes(name)),
@@ -634,6 +636,45 @@ test("browser-only files resume without an error badge", async () => {
   assert.deepEqual(w.actions(), ["pause", "resume"]);
   assert.deepEqual(w.badges, []);
   assert.equal(w.item.paused,false);
+});
+
+test("a slow preflight explains Chrome's recovery without exposing the link or replaying it", async () => {
+  for (const store of [false, true]) {
+    const w = worker({}, { store });
+    const send = w.chrome.runtime.sendNativeMessage;
+    w.chrome.runtime.sendNativeMessage = async (...args) => {
+      await send(...args);
+      return { ok: false, keep: true, code: "capture-timeout", error: w.item.finalUrl };
+    };
+    await w.emit();
+    await w.emit();
+    assert.deepEqual(w.actions(), ["pause", "send", "resume"]);
+    assert.equal(w.item.paused, false);
+    assert.deepEqual(w.badges, ["!"]);
+    assert.equal(w.titles.length, 1);
+    assert.match(w.titles[0], /in time.*Chrome resumed/);
+    assert.doesNotMatch(w.titles[0], /https|sig=|Video|example/);
+    assert.deepEqual(w.session, {});
+
+    w.item.id++;
+    w.chrome.runtime.sendNativeMessage = send;
+    await w.emit();
+    assert.equal(w.titles.at(-1), "Rill");
+    assert.equal(w.badges.at(-1), "");
+  }
+});
+
+test("a failed resume or a user-owned pause never claims Chrome resumed", async () => {
+  for (const takenBack of [true, false]) {
+    const w = worker();
+    w.chrome.runtime.sendNativeMessage = async () => {
+      if (takenBack) w.change({ paused: { current: false } });
+      return { ok: false, keep: true, code: "capture-timeout" };
+    };
+    w.chrome.downloads.resume = fail;
+    await w.emit();
+    assert.equal(w.titles.some(text => text.includes("resumed")), false);
+  }
 });
 
 test("one exception is consumed once even when several downloads arrive together", async () => {

@@ -153,8 +153,8 @@ header {flex:none;background:
 /* Library and file-type filters are independent. */
 .views,#library,#picked {display:flex;align-items:center}
 .views {padding:0 var(--pad);gap:10px;min-height:50px;flex:none;border-block:1px solid var(--rule)}
-#library {align-self:stretch;gap:clamp(12px,1.9vw,25px);margin-right:auto;min-width:0}
-#library button {position:relative;align-self:stretch;gap:7px;color:var(--muted);font-size:14px;font-weight:500;border-radius:0}
+#library {align-self:stretch;flex-wrap:wrap;column-gap:clamp(12px,1.9vw,25px);margin-right:auto;min-width:0}
+#library button {position:relative;align-self:stretch;min-height:32px;gap:7px;color:var(--muted);font-size:14px;font-weight:500;border-radius:0}
 #library button span {font:400 14px/1 var(--display);padding-top:2px;color:var(--muted)}
 #library button:hover {color:var(--text);background:transparent}
 #library button[aria-current=true] {color:var(--text);font-weight:600}
@@ -581,13 +581,17 @@ dialog[data-section=appearance][data-modal=settings]::backdrop {background:color
   #channels:has(.channel:nth-child(3)) {grid-template-columns:repeat(2,minmax(0,1fr));column-gap:10px}
   #channel-map {margin-top:8px}
 }
+@media (max-width:1150px) {
+  #library:has(button[data-view=scheduled]:not([hidden])) button {font-size:13px;gap:4px}
+  #library:has(button[data-view=scheduled]:not([hidden])) button span {font-size:12px}
+}
 @media (max-width:1100px) {
   .row-grid {grid-template-columns:18px minmax(0,1fr) 65px 108px 76px 62px;column-gap:9px}
   .row-grid>.time {display:none}
   #overview {grid-template-columns:221px minmax(0,1fr)}
   .total-label {display:none}
   .transport .soft {padding-inline:9px;font-size:12.5px}
-  #library {gap:15px}
+  #library {column-gap:15px}
   .views {gap:8px}
   .file {gap:9px}
   .file-name {font-size:13.5px}
@@ -605,9 +609,10 @@ dialog[data-section=appearance][data-modal=settings]::backdrop {background:color
   .item-controls button {width:27px;height:29px}
   .file {gap:8px}
   .file-name {font-size:13px}
-  #library {gap:clamp(8px,1.45vw,14px)}
+  #library {column-gap:clamp(8px,7vw - 50px,14px)}
   #library button {font-size:13px;gap:4px}
   #library button span {font-size:12px}
+  #library:has(button[data-view=scheduled]:not([hidden])) button:not([aria-current=true]) span {display:none}
   #sidebar {width:244px;--gutter:13px}
   .window-buttons {margin-left:0}
   .window-buttons button {width:38px}
@@ -620,7 +625,6 @@ dialog[data-section=appearance][data-modal=settings]::backdrop {background:color
   #selected {font-size:12px;margin-right:2px}
   #picked .soft {padding-inline:6px;font-size:12px}
   #picked .textlink {font-size:12px}
-  #library:has(button[data-view=scheduled]:not([hidden])) button:not([aria-current=true]) span {display:none}
   .inspect-facts {column-gap:8px;font-size:12px}
   .inspect-lead h2 {font-size:15px}
   .series {gap:5px}

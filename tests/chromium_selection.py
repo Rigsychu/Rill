@@ -22,11 +22,13 @@ HTML = """<!doctype html><base href="/assets/">
   <a href="https://files.test/file?a=1&amp;b=x%2By+b&amp;part=2&amp;part=1">Signed</a>
   <div hidden>https://hidden.test/</div>
   <a href="/hidden" style="display:none">Hidden</a>
+  <div style="opacity:0"><a href="/faded">Invisible alternate link</a></div>
   <script type="text/plain">https://script.test/</script>
 </main>
 <a href="/outside2.pdf">After</a>
 <aside>https://text.test/a https://text.test/b https://text.test/c</aside>
 <footer><a href="https://youtu.be/abCD12_34-x">Video</a> <a href="/last.zip">Last</a></footer>
+<section><div><p>https://text.test/one</p><span>https://text.test/two</span></div>https://text.test/<b style="display:contents">three</b><br>https://text.test/four</section>
 """
 
 
@@ -110,7 +112,15 @@ def run(store=False):
             else:
                 expected["urls"].insert(0, "https://youtu.be/abCD12_34-x")
             assert messages()[-1] == expected, messages()
-            assert len(messages()) == 4
+            # Even without spaces in the HTML, closing a block separates
+            # visible lines. Inline formatting must not split a single URL.
+            select("section")
+            send()
+            assert messages()[-1] == {"action": "review_links", "urls": [
+                "https://text.test/one", "https://text.test/two",
+                "https://text.test/three", "https://text.test/four",
+            ]}, messages()
+            assert len(messages()) == 5
             assert requests == [INDEX], requests
             print("Store" if store else "Bundled",
                   "selection sent five unique links in order, with skipped counts and no download requests.")

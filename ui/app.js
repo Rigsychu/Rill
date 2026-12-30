@@ -432,13 +432,9 @@
     inspectClick("reveal", j => rpc("reveal", { job: j.id }));
     inspectClick("action", j => j.status === "completed" && !playable(j) && !j.torrent?.multi && !torrentFile(j)
       ? confirmOpen(j) : mainAction(j));
-    $("search").oninput = (e) => {
-      filter.search = e.target.value;
-      render();
-    };
+    $("search").oninput = (e) => search(e.target.value);
     click("unsearch", () => {
-      filter.search = $("search").value = "";
-      render();
+      search("");
       $("search").focus();
     });
     $$("[data-sort]").forEach((b) => (b.onclick = () => sortBy(b.dataset.sort)));
@@ -465,6 +461,12 @@
       applyTheme();
       graph.draw();
     };
+  }
+  function search(value) {
+    filter.search = value;
+    if ($("search").value !== value) $("search").value = value;
+    list.scrollTop = 0;
+    render();
   }
   function sortBy(key, desc) {
     filter.desc =
@@ -613,7 +615,7 @@
         : failed
           ? ["refresh", "Retry"]
           : resumable(j)
-            ? ["play", "Start now"]
+            ? ["play", j.status === "scheduled" ? "Start now" : "Resume"]
             : ["pause", "Pause"];
       main.innerHTML = ico(icon, finished ? 17 : 15);
       main.ariaLabel = main.title = title;
@@ -664,10 +666,14 @@
     if (!force && start === startRow && end === endRow) return;
     startRow = start;
     endRow = end;
-    list.style.setProperty("--above", start * step + "px");
-    list.style.setProperty("--below", (shown.length - end) * step + "px");
     const slice = shown.slice(start, end);
     const ids = new Set(slice.map((j) => j.id));
+    // A focus change can force WebView2 to measure the list. Blur an outgoing
+    // row before changing the spacers so a partial layout can't clamp scrollTop.
+    const focus = document.activeElement;
+    if (step && list.contains(focus) && !ids.has(focus.closest(".item")?.dataset.id)) focus.blur();
+    list.style.setProperty("--above", start * step + "px");
+    list.style.setProperty("--below", (shown.length - end) * step + "px");
     for (const [id, row] of rows)
       if (!ids.has(id)) {
         row.remove();
@@ -681,6 +687,10 @@
       const at = list.children[i];
       if (at !== row) list.insertBefore(row, at || null);
     });
+    // A live sort can blur the moved row or its focused button. Only restore
+    // the same control if it survived and nothing else took focus.
+    if (document.activeElement === document.body && list.contains(focus))
+      focus.focus({ preventScroll: true });
   }
   function rowFor(id) {
     if (!rows.has(id)) {
@@ -850,14 +860,24 @@
     click("empty-button", () => (fresh ? pasteLink() : go()));
   }
   async function act(action, ids = [...selected]) {
+    const moving = ["top", "up", "down"].includes(action);
+    const origin = moving && document.activeElement?.closest(".item");
     const changed = await rpc("action", { action, ids });
     if (changed === 0) toast("The queue already changed. Check the current status.");
-    if (["top", "up", "down"].includes(action)) {
+    if (moving) {
       filter.sort = "queue";
       filter.desc = false;
     }
     if (["clear_completed", "remove"].includes(action)) selected.clear();
     await refresh();
+    // Reordering can disconnect a focused row, especially across virtual
+    // pages. Follow the moved file unless the user has focused another control.
+    if (origin && ids.includes(origin.dataset.id) && !mini.active && !dialog.open && menu.hidden &&
+        (document.activeElement === document.body || origin.contains(document.activeElement))) {
+      const row = rowFor(origin.dataset.id);
+      if (row && !row.contains(document.activeElement)) row.focus({ preventScroll: true });
+      row?.scrollIntoView({ block: "nearest" });
+    }
   }
   function mainAction(j) {
     if (playable(j)) return play(j);
@@ -1655,7 +1675,7 @@
       freeBytes: () => folder.value.trim() === defaultFolder ? data.free : null,
       changed() { clearPicker(); update(); },
     });
-    let revision = 0, source, subtitles = [];
+    let revision = 0, source, subtitles = [], durationMs;
     const isVideo = () => formats.value === "best" || formats.value.startsWith("height:");
     const trackId = (s) => (s.automatic ? "auto:" : "") + s.code;
     const track = () => subtitles.find((s) => trackId(s) === tracks.value);
@@ -1684,7 +1704,13 @@
       if (!isVideo()) return;
       const selected = track();
       const from = trimTime(start), to = trimTime(end);
+      if (durationMs && from >= durationMs)
+        rejectField(start, `The start time must be before ${showTime(durationMs)}.`);
       if (to != null && to <= (from || 0)) rejectField(end, "The end time must be after the start time.");
+      // Keep the displayed whole second intact. The editor resolves it against
+      // the actual file, whose duration can differ from the site's metadata.
+      if (durationMs && to > durationMs && to !== Math.ceil(durationMs / 1000) * 1000)
+        rejectField(end, `The end time must be within the video (${showTime(durationMs)}).`);
       if (selected || from || to) return {
         ...(selected && { subtitle: selected.code, automatic: !!selected.automatic }),
         start_ms: from, end_ms: to,
@@ -1773,6 +1799,7 @@
       $("filename").placeholder = video ? "Use the video title" : "Use the original file name";
       if (last?.url !== source.url) {
         // A subtitle language, trim or backup host belongs to one URL only.
+        durationMs = undefined;
         const saved = !last && individual && previous.media;
         start.value = showTime(saved?.start_ms);
         end.value = showTime(saved?.end_ms);
@@ -1969,6 +1996,7 @@
         const url = source.playlist ? RillPicker.videoURL(source.url) : source.url;
         const meta = await rpc("inspect", { url });
         if (id !== revision || addForm !== form) return;
+        durationMs = meta.duration > 0 ? Math.ceil(meta.duration * 1000) : undefined;
         text($("media-title"), meta.title);
         $("media-title").title = meta.title;
         qualityOptions(formats.value, meta.heights);
@@ -2201,17 +2229,18 @@
       });
       paint();
     }
-    function result() {
+    function result(reject) {
       const bad = hexes().find((el) => !RillThemes.color(el.value));
       if (bad) {
         bad.setAttribute("aria-invalid", "true");
-        bad.focus();
-        throw new Error(`Enter ${RillThemes.labels[bad.dataset.hex][0]} as a hex code, such as #4BD6FF.`);
+        reject(bad, `Enter ${RillThemes.labels[bad.dataset.hex][0]} as a hex code, such as #4BD6FF.`);
       }
+      // Enter submits before the focused field's change event commits #abc.
+      const field = document.activeElement;
+      if (field?.matches("[data-hex]")) edit(field.dataset.hex, RillThemes.color(field.value), field);
       const clash = !!draft && RillThemes.review(draft).clash;
       if (choice === "custom" && clash) {
-        $("color-base").focus();
-        throw new Error("Text can’t be read on these backgrounds. Adjust them or undo your changes.");
+        reject($("color-base"), "Text can’t be read on these backgrounds. Adjust them or undo your changes.");
       }
       // An edited palette is kept even when a built-in theme is chosen.
       return { theme: choice, palette: (clash ? saved : draft) || {}, file_icons: fileIcons };
@@ -2234,7 +2263,7 @@
       <p class="hint">Files from the same site share this maximum. On large downloads, Rill compares speeds and adjusts the number of connections as it goes.</p>
       ${toggle("auto-mirrors", "Find alternate download sources", "Check supported sites for matching copies when a download starts or resumes. Links you add yourself take priority.", s.auto_mirrors !== false)}
       <div><label class="lbl" for="cap">Speed limit <span>0 for unlimited</span></label>
-        <div class="flex"><input id="cap" type="number" min="0" max="10485760" step="1" value="${Math.round(s.limit / 1024)}">
+        <div class="flex"><input id="cap" type="number" min="0" max="10485760" step="1" required value="${Math.round(s.limit / 1024)}">
           <span>KB/s</span></div>
         <p class="hint">Shared across direct transfers. Each torrent has its own allowance. Video pages use the limit set when they start.</p>
       </div>
@@ -2305,8 +2334,9 @@
     if (section === "appearance") dialog.querySelector("input[name=theme]:checked").focus();
     // An error can name a field in the other section, so bring it into view.
     const reject = (field, message) => {
-      show("general");
+      show(field.closest("#panel-appearance") ? "appearance" : "general");
       field.focus();
+      field.scrollIntoView({ block: "center" });
       throw new Error(message);
     };
     click("accept", () =>
@@ -2316,15 +2346,7 @@
         // A hidden cap keeps its saved value.
         if (upload.checked && (!cap.value || !cap.checkValidity() || (rate && rate < 16)))
           reject(cap, "Set the torrent upload cap to 0, or a whole number from 16 to 1,048,576 KB/s.");
-        let theme;
-        try {
-          theme = look.result();
-        } catch (error) {
-          const field = document.activeElement;
-          show("appearance");
-          field.focus();
-          throw error;
-        }
+        const theme = look.result(reject);
         await saveSettings({
           ...data.settings,
           folder: $("save-to").value.trim(),
@@ -2693,10 +2715,8 @@
         $("search").select();
       });
     if (key === "escape") {
-      if (filter.search) {
-        $("search").value = filter.search = "";
-        render();
-      } else if (document.activeElement === $("search")) $("search").blur();
+      if (filter.search) search("");
+      else if (document.activeElement === $("search")) $("search").blur();
       else selectAll(false);
       return;
     }

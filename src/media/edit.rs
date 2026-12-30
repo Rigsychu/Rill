@@ -155,7 +155,12 @@ struct Movie {
 impl Movie {
     fn range(&self, options: &Options) -> Result<(u64, u64)> {
         let start = options.start_ms.unwrap_or_default();
-        let end = options.end_ms.unwrap_or(self.duration);
+        let mut end = options.end_ms.unwrap_or(self.duration);
+        // The quality dialog rounds durations up to a whole second. Accept
+        // that endpoint only, then trim and align cues to the real file end.
+        if end > self.duration && end - self.duration < 1000 && end.is_multiple_of(1000) {
+            end = self.duration;
+        }
         ensure!(
             start < end && end <= self.duration,
             "Choose a trim range within the video"
@@ -369,6 +374,39 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn trim_range_accepts_only_the_displayed_rounded_end() -> Result<()> {
+        let movie = Movie {
+            duration: 211_600,
+            width: 320,
+            height: 180,
+            fps: 30.0,
+            high_depth: false,
+            audio: true,
+            subtitles: false,
+        };
+        let options = |start_ms, end_ms| Options {
+            start_ms: Some(start_ms),
+            end_ms: Some(end_ms),
+            ..Options::default()
+        };
+        assert_eq!(movie.range(&options(1, 211_599))?, (1, 211_599));
+        assert_eq!(movie.range(&options(1, 211_600))?, (1, 211_600));
+        assert_eq!(movie.range(&options(1, 212_000))?, (1, 211_600));
+        for end in [211_601, 212_001, 213_000, u64::MAX] {
+            assert!(movie.range(&options(1, end)).is_err());
+        }
+        for start in [211_600, 211_999, 212_000] {
+            assert!(movie.range(&options(start, 212_000)).is_err());
+        }
+        let whole = Movie {
+            duration: 211_000,
+            ..movie
+        };
+        assert!(whole.range(&options(1, 212_000)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn media_options_are_strict_and_survive_queue_storage() -> Result<()> {
         let options = Options {
             subtitle: Some("en-orig".into()),
@@ -553,16 +591,26 @@ mod tests {
             end_ms: Some(1500),
             ..Default::default()
         };
-        for (source, options) in [
-            ("captioned.m3u8", captions.clone()),
+        for (source, options, expected) in [
+            ("captioned.m3u8", captions.clone(), 2000),
             (
                 "captioned.m3u8",
                 Options {
                     subtitle: captions.subtitle.clone(),
                     ..cut.clone()
                 },
+                1000,
             ),
-            ("silent.m3u8", cut.clone()),
+            ("silent.m3u8", cut.clone(), 1000),
+            (
+                "silent.m3u8",
+                Options {
+                    end_ms: Some(2000),
+                    ..cut
+                },
+                // A 500ms start through the rounded end of a 1600ms video.
+                1100,
+            ),
         ] {
             let folder = tempfile::tempdir()?;
             let job = make(folder.path(), source, options.clone())?;
@@ -572,7 +620,6 @@ mod tests {
             assert_eq!(live.get().status, Status::Verifying);
             assert_eq!(path, job.temp().join("edited.mp4"));
             let result = tools.movie(&path).await?;
-            let expected = if options.trimming() { 1000 } else { 2000 };
             assert!(
                 result.duration.abs_diff(expected) <= 70,
                 "Duration {}ms",

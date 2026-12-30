@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 if __package__:
     from .test_queue import DRIVER
@@ -185,6 +186,105 @@ class TorrentTransfers(unittest.TestCase):
                     file = output / Path(name).relative_to(swarm.name)
                     self.assertEqual(file.read_bytes(), data)
             self.check_queue(swarm)
+
+    @patch.dict(os.environ, RILL_TEST_TORRENT_STALL_MS="1500")
+    def test_large_piece_speed_and_eta_follow_blocks_before_verification(self):
+        piece = 8 * 1024 * 1024
+        with torrent_fixture(size=3 * piece, piece_size=piece, delay=0.007) as swarm, self.driver():
+            self.settings()
+            job_id = self.add(swarm)
+            samples = []
+            start = None
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                job = self.call("target", id=job_id)
+                if job["status"] in ("completed", "failed", "verifying"):
+                    break
+                if job["status"] == "downloading" and 0 < swarm.sent < swarm.size:
+                    now = time.monotonic()
+                    start = start or now
+                    samples.append((now - start, swarm.sent, job["done"], job["speed"], job["eta"]))
+                time.sleep(0.12)
+            self.completed(job_id, swarm)
+            swarm.assert_files(self.folder)
+            self.assertTrue(any(done == 0 and speed > 0 for _, _, done, speed, _ in samples))
+            self.assertTrue(all(done % piece == 0 for _, _, done, _, _ in samples))
+            self.assertTrue(any(eta and eta > 0 for _, _, _, _, eta in samples))
+            self.assertFalse(any(eta == 0 for _, _, _, _, eta in samples))
+            elapsed, sent, *_ = samples[-1]
+            mean = (sent - samples[0][1]) / elapsed
+            steady = [rate for seconds, _, _, rate, _ in samples if seconds > 2]
+            self.assertGreater(min(steady), mean / 5)
+            self.assertLess(max(steady), mean * 3)
+
+    @patch.dict(os.environ, RILL_TEST_TORRENT_STALL_MS="750")
+    def test_connected_peer_stall_preserves_verified_pieces_for_manual_retry(self):
+        with torrent_fixture(size=80 * BLOCK, delay=0.025) as swarm, self.driver():
+            self.settings(retries=0)
+            job_id = self.add(swarm)
+            self.wait(job_id, "downloading", lambda j: j["done"] >= BLOCK)
+            swarm.delay = 3
+            failed = self.wait(job_id, "failed")
+            self.assertIn("stopped sending data", failed["error"])
+            self.assertNotIn(swarm.tracker, failed["error"])
+            self.assertTrue(BLOCK <= failed["done"] < swarm.size)
+            before, lookups = len(swarm.requests), swarm.metadata_requests
+            swarm.delay = 0.001
+            self.assertEqual(self.call("action", action="resume", ids=[job_id]), 1)
+            self.completed(job_id, swarm)
+            self.assertEqual(swarm.metadata_requests, lookups)
+            fetched = {i for i, _, _ in swarm.requests[before:]}
+            self.assertLessEqual(len(fetched) * BLOCK, swarm.size - failed["done"])
+            swarm.assert_files(self.folder)
+
+    def test_pause_and_upload_change_save_the_latest_peer_counters(self):
+        with torrent_fixture(size=64 * BLOCK, delay=0.035, request_upload=True) as swarm:
+            def wait_for_upload(size):
+                # Act on a verified peer response, without waiting for the
+                # queue's next periodic progress update.
+                deadline = time.monotonic() + 8
+                while swarm.uploaded < size and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                self.assertEqual(swarm.uploaded, size)
+
+            with self.driver():
+                self.settings(torrent_upload=True)
+                job_id = self.add(swarm)
+                wait_for_upload(BLOCK)
+                self.assertEqual(self.call("action", action="pause", ids=[job_id]), 1)
+                paused = self.wait(job_id, "paused")
+                self.assertGreaterEqual(paused["done"], BLOCK)
+                self.assertEqual(paused["torrent"]["uploaded"], BLOCK)
+            with self.driver():
+                self.assertEqual(self.call("action", action="resume", ids=[job_id]), 1)
+                wait_for_upload(2 * BLOCK)
+                self.settings(torrent_upload=False)
+                swarm.delay = 0.001
+                result = self.completed(job_id, swarm)
+                self.assertEqual(result["torrent"]["uploaded"], swarm.uploaded)
+                swarm.assert_files(self.folder)
+
+    def test_retry_after_file_in_use_preserves_verified_bytes(self):
+        with torrent_fixture(size=48 * BLOCK, delay=0.025, request_upload=True) as swarm:
+            with self.driver():
+                self.settings(torrent_upload=True)
+                job_id = self.add(swarm)
+                self.wait(job_id, "downloading")
+                stage = self.folder / (".rill-" + job_id.replace("-", ""))
+                # An open reader on Windows allows writes but blocks the
+                # final rename, as a scanner or sync program might do.
+                with (stage / "torrent-data" / swarm.name).open("rb"):
+                    failed = self.wait(job_id, "failed")
+                    self.assertEqual(failed["done"], swarm.size)
+                    self.assertEqual(failed["torrent"]["uploaded"], BLOCK)
+                    self.assertFalse((self.folder / swarm.name).exists())
+            before = (len(swarm.requests), swarm.metadata_requests)
+            with self.driver():
+                self.assertEqual(self.call("action", action="resume", ids=[job_id]), 1)
+                result = self.completed(job_id, swarm)
+                self.assertEqual((len(swarm.requests), swarm.metadata_requests), before)
+                self.assertEqual(result["torrent"]["uploaded"], swarm.uploaded)
+                swarm.assert_files(self.folder)
 
     def test_enable_upload_change_limit_then_disable_while_downloading(self):
         with torrent_fixture(request_upload=True, upload_blocks=8, delay=0.035) as swarm:

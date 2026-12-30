@@ -1,10 +1,9 @@
 """Check the desktop overview, live connection bars and restored icon styles."""
 import json
-from pathlib import Path
 import re
-import tempfile
 
-from desktop_driver import ROOT, app, fixture, screenshot
+from desktop_driver import app, fixture, screenshot
+from desktop_priority import disposable_folder
 from desktop_themes import appearance, save
 from playwright.sync_api import expect
 
@@ -39,8 +38,8 @@ def expect_layout(page):
 
 
 def run():
-    with fixture() as server, tempfile.TemporaryDirectory(dir=ROOT / ".qa", ignore_cleanup_errors=True) as tmp:
-        root, dest = Path(tmp) / "state", Path(tmp) / "files"
+    with fixture() as server, disposable_folder() as tmp:
+        root, dest = tmp / "state", tmp / "files"
         root.mkdir()
         dest.mkdir()
         # An existing installation has a saved theme, but no icon preference.
@@ -89,6 +88,7 @@ def run():
 
             loc("#inspect-action").click()
             expect(loc("#inspect-action")).to_have_text("Resume")
+            expect(loc(".item[data-status=paused] .main-action")).to_have_accessible_name("Resume")
             expect(loc(".item[data-status=downloading]")).to_have_count(1)
             expect(loc("#file-series")).to_be_hidden()
             loc("#inspect-action").click()

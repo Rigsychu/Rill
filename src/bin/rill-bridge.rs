@@ -276,15 +276,22 @@ async fn handle(request: Request, store: bool) -> Result<Value> {
             size,
         } => {
             match tokio::time::timeout(
-                Duration::from_millis(2500),
+                // Leave 10 s for inbox acknowledgement and 2 s of headroom
+                // within the extension's 18 s capture deadline.
+                Duration::from_secs(6),
                 preflight(store, url, original, source_page, name, size),
             )
             .await
             {
                 Ok(Ok(transfer)) => transfer,
-                // This is the ordinary path for a browser-only file, a sign-in
-                // response or a slow host. Leave the existing download alone.
-                _ => {
+                Err(_) => {
+                    return Ok(json!({
+                        "ok": false, "keep": true, "code": "capture-timeout",
+                        "error": "The server took too long to respond. Continue the download in Chrome."
+                    }));
+                }
+                // Browser-only files and sign-in responses stay in Chrome.
+                Ok(Err(_)) => {
                     return Ok(
                         json!({"ok":false,"keep":true,"error":"Leave this download in Chrome."}),
                     );

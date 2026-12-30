@@ -11,6 +11,25 @@ use uuid::Uuid;
 const MAX_LINK_BYTES: usize = 16 * 1024;
 const MAX_AGE: Duration = Duration::from_secs(5 * 60);
 
+/// A bridge status check must never contend with a background launch.
+/// On Windows, fs2 locks the entire byte range, even on an empty file.
+/// Reading one byte through another handle distinguishes that lock from EOF
+/// without briefly taking ownership or blocking other probes.
+pub(crate) fn owner_running(dir: &Path) -> Result<bool> {
+    let mut file = match File::open(dir.join("instance.lock")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).context("Could not open the queue lock"),
+    };
+    match file.read(&mut [0]) {
+        Ok(_) => Ok(false),
+        Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Ok(!dir.join("instance-mailbox/closing").try_exists()?)
+        }
+        Err(e) => Err(e).context("Could not check the queue lock"),
+    }
+}
+
 /// The open file holds the queue lock for the owner's lifetime. Leave the
 /// lock file in place so competing launches always lock the same file.
 #[derive(Debug)]
@@ -231,6 +250,28 @@ fn consume(path: &Path) -> io::Result<Option<String>> {
 mod tests {
     use super::*;
     use std::time::SystemTime;
+
+    #[test]
+    fn checking_the_queue_does_not_claim_it_or_interfere_with_background_starts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        assert!(!owner_running(path)?);
+        assert!(!path.join("instance.lock").exists());
+        let owner = claim_background(path)?.unwrap();
+        assert!(owner_running(path)?);
+        owner.begin_shutdown();
+        assert!(!owner_running(path)?);
+        drop(owner);
+        let open_probe = File::open(path.join("instance.lock"))?;
+        assert!(!owner_running(path)?);
+        let owner = claim_background(path)?.unwrap();
+        assert!(owner_running(path)?);
+        assert!(owner.take()?.is_empty());
+        drop(owner);
+        assert!(!owner_running(path)?);
+        drop(open_probe);
+        Ok(())
+    }
 
     #[test]
     fn browser_starts_do_not_raise_an_existing_window() -> Result<()> {

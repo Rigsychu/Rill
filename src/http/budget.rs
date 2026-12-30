@@ -79,6 +79,22 @@ pub(super) struct Permit<'a> {
 }
 
 impl Permit<'_> {
+    // A request may be waiting for headers or another body chunk, so the
+    // normal check after a write may not run until the HTTP read timeout.
+    // Let an idle range yield too. The scheduler requeues from its last
+    // recorded write, just as it does when a range is paused.
+    pub async fn lend_if_stalled(&self, pool: &Pool, block: &super::Block) {
+        let mut last = block.done();
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let done = block.done();
+            if done == last && block.remaining() > 0 && self.should_share(pool, Instant::now()) {
+                return;
+            }
+            last = done;
+        }
+    }
+
     // A late file must not wait through an entire multi-megabyte range on a
     // capped connection. Only lend a spare lane, and only to a file that has
     // received no lane at all after a second. Normal completions are cheaper.
@@ -88,7 +104,7 @@ impl Permit<'_> {
         let Some(site) = sites.get_mut(&self.origin) else {
             return false;
         };
-        if site.waiting.is_empty() || site.active.len() != limit || site.count(&self.file) < 2 {
+        if site.waiting.is_empty() || site.active.len() < limit || site.count(&self.file) < 2 {
             return false;
         }
         let Some(pos) = site.waiting.iter().position(|(id, _)| site.count(id) == 0) else {
@@ -98,8 +114,11 @@ impl Permit<'_> {
         if now.duration_since(*queued) < Duration::from_secs(1) {
             return false;
         }
-        // Don't give up several requests before the awakened peer can run.
-        *queued = now;
+        // After a live reduction the excess must drain first. Only the
+        // handoff which actually makes room starts the next grace period.
+        if site.active.len() == limit {
+            *queued = now;
+        }
         true
     }
 }
@@ -334,6 +353,27 @@ mod tests {
         assert!(next.try_enter(&origin).is_none());
         tokio::time::advance(Duration::from_secs(2)).await;
         assert!(!b.should_share(&pool, Instant::now()));
+        assert!(!c.should_share(&pool, Instant::now()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lowering_the_limit_can_still_free_a_lane_for_a_waiting_file() {
+        let pool = Pool::new(reqwest::Client::new(), 0, 3);
+        let origin = site();
+        let mut first = Turn::new(&pool);
+        let a = first.try_enter(&origin).unwrap();
+        let b = first.try_enter(&origin).unwrap();
+        let c = first.try_enter(&origin).unwrap();
+        pool.set_connections(2);
+        let mut later = Turn::new(&pool);
+        assert!(later.try_enter(&origin).is_none());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(a.should_share(&pool, Instant::now()));
+        drop(a);
+        assert!(later.try_enter(&origin).is_none());
+        assert!(b.should_share(&pool, Instant::now()));
+        drop(b);
+        assert!(later.try_enter(&origin).is_some());
         assert!(!c.should_share(&pool, Instant::now()));
     }
 

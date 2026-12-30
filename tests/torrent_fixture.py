@@ -71,7 +71,8 @@ def decode(data, pos=0, depth=0):
 
 
 class Swarm:
-    def __init__(self, tracker_port, peer_ports, size, multi, delay, upload_blocks, private=True):
+    def __init__(self, tracker_port, peer_ports, size, multi, delay, upload_blocks, private=True,
+                 piece_size=BLOCK):
         if size < (2 if multi else 1) or delay < 0:
             raise ValueError("Expected nonempty files and a nonnegative delay")
         if not 1 <= upload_blocks <= max(1, size // BLOCK):
@@ -82,9 +83,10 @@ class Swarm:
         self.name = "rill-bundle" if multi else "rill-single.bin"
         self.data = hashlib.shake_256(b"Rill local torrent fixture v1").digest(size)
         self.size = size
-        pieces = [hashlib.sha1(self.data[i:i + BLOCK]).digest() for i in range(0, size, BLOCK)]
+        self.piece_size = piece_size
+        pieces = [hashlib.sha1(self.data[i:i + piece_size]).digest() for i in range(0, size, piece_size)]
         self.count = len(pieces)
-        info = {b"name": self.name.encode(), b"piece length": BLOCK,
+        info = {b"name": self.name.encode(), b"piece length": piece_size,
                 b"pieces": b"".join(pieces)}
         if private:
             info[b"private"] = 1
@@ -129,7 +131,8 @@ class Swarm:
             assert path.is_file() and path.read_bytes() == expected, f"Missing or incorrect file {path}"
 
     def piece(self, index):
-        return self.data[index * BLOCK:(index + 1) * BLOCK]
+        # The wire request may be just one 16 KiB block of a large piece.
+        return memoryview(self.data)[index * self.piece_size:(index + 1) * self.piece_size]
 
     def close(self):
         self.stopping.set()
@@ -320,14 +323,16 @@ class Receiver(Peer):
 
 @contextmanager
 def torrent_fixture(*, multi=False, size=4 * 1024 * 1024 + 123, delay=0.01,
-                    request_upload=False, upload_blocks=1, private=True):
+                    request_upload=False, upload_blocks=1, private=True, piece_size=BLOCK):
+    if piece_size <= 0 or (request_upload and piece_size != BLOCK):
+        raise ValueError("Expected a positive piece size and single-block pieces for upload tests")
     with ExitStack() as stack:
         tracker = stack.enter_context(ThreadingHTTPServer((HOST, 0), Tracker))
         peers = [stack.enter_context(ThreadingTCPServer((HOST, 0), Peer))]
         if request_upload:
             peers.append(stack.enter_context(ThreadingTCPServer((HOST, 0), Receiver)))
         swarm = Swarm(tracker.server_port, [p.server_address[1] for p in peers], size, multi,
-                      delay, upload_blocks, private)
+                      delay, upload_blocks, private, piece_size)
         for server in [tracker, *peers]:
             server.swarm = swarm
             worker = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)

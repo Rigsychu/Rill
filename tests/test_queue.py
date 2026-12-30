@@ -384,6 +384,32 @@ class QueueTests(unittest.TestCase):
         self.start()
         self.assertEqual([j["status"] for j in self.jobs()], ["paused", "paused"])
 
+    def test_priority_survives_retry_after_without_holding_the_slot(self):
+        ordinary = self.start_partial(concurrent=1, retries=1)
+        ahead, = self.add("/file/ahead.bin?size=412937")
+        urgent, = self.add("/file/urgent-retry.bin?size=2048")
+        delayed = threading.Event()
+
+        def delay_once(request):
+            if "urgent-retry.bin" in request.path and not delayed.is_set():
+                delayed.set()
+                request._empty(503, **{"Retry-After": 2})
+                return True
+
+        self.origin.before_request = delay_once
+        self.action("prioritize", urgent)
+        self.assertTrue(delayed.wait(4))
+        self.wait_job(ordinary, "downloading")
+        self.assertEqual(self.call("snapshot")["focus"], urgent)
+        self.assertEqual(self.call("target", id=urgent)["note"], "Waiting to retry")
+        self.completed(urgent, 2048)
+        self.assertIsNone(self.call("snapshot")["focus"])
+        self.assertEqual(self.call("target", id=ahead)["status"], "queued")
+        self.wait_job(ordinary, "downloading")
+        self.configure()
+        self.completed(ordinary, MULTIPART)
+        self.completed(ahead, 412937)
+
     def test_temporary_limit_expires_and_never_changes_saved_limit(self):
         self.configure(limit=2*1024*1024)
         self.call("temporary_limit", seconds=1, limit=1024*1024)

@@ -98,12 +98,14 @@ class TorrentSelection(unittest.TestCase):
         self.assertEqual((info["uploaded"], swarm.uploaded), (uploaded, uploaded))
         self.assertEqual(swarm.errors, [])
         self.assertEqual({i for i, _, _ in swarm.requests}, set(pieces))
-        output = self.rill.folder / result["name"]
-        self.assertEqual(sorted(self.rill.folder.iterdir()), [output])
-        self.assertEqual({p.relative_to(self.rill.folder).as_posix(): p.read_bytes()
+        # The temporary profile prefix can put a legal member beyond MAX_PATH.
+        folder = Path("\\\\?\\" + str(self.rill.folder)) if os.name == "nt" else self.rill.folder
+        output = folder / result["name"]
+        self.assertEqual(sorted(folder.iterdir()), [output])
+        self.assertEqual({p.relative_to(folder).as_posix(): p.read_bytes()
                           for p in output.rglob("*") if p.is_file()}, chosen)
         expected_dirs = {str(folder) for name in chosen for folder in Path(name).parents}
-        self.assertEqual({str(p.relative_to(self.rill.folder)) for p in output.rglob("*")
+        self.assertEqual({str(p.relative_to(folder)) for p in output.rglob("*")
                           if p.is_dir()}, expected_dirs - {".", swarm.name})
 
     def test_archive_padding_in_a_direct_magnet(self):
@@ -121,6 +123,17 @@ class TorrentSelection(unittest.TestCase):
             self.rill.settings()
             job = self.add(self.preview(swarm), [1])
             self.check_output(swarm, job, [1], [1])
+
+    def test_repeated_padding_spans_whole_pieces_and_shared_boundaries(self):
+        # Three identically named .pad entries. Piece 4 contains padding,
+        # skipped bytes and the second selected file.
+        members = [(None, 2 * BLOCK), ("folder/a", 17), (None, 2 * BLOCK),
+                   ("skip", 23), ("empty", 0), ("folder/b", BLOCK - 40), (None, 2 * BLOCK)]
+        with torrent_fixture(multi=True, size=7 * BLOCK) as swarm, self.rill.driver():
+            split_bundle(swarm, members)
+            self.rill.settings()
+            job = self.add(self.preview(swarm), [0, 2, 3])
+            self.check_output(swarm, job, [0, 2, 3], [2, 4])
 
     def test_file_selection_is_ticket_bound_and_only_requests_needed_pieces(self):
         with torrent_fixture(multi=True, size=12 * BLOCK + 21, delay=0.003) as swarm, self.rill.driver():
@@ -227,6 +240,34 @@ class TorrentSelection(unittest.TestCase):
             self.rill.settings()
             job = self.add(self.preview(swarm), [1, 0])
             self.check_output(swarm, job, [0, 1], range(swarm.count))
+
+    def test_shared_directories_with_different_capitalization(self):
+        members = [("Photos/Trip/a.jpg", BLOCK + 3), ("photos/trip/b.jpg", 91),
+                   ("PHOTOS/notes.txt", 12), ("skip.bin", BLOCK)]
+        with torrent_fixture(multi=True, size=sum(n for _, n in members)) as swarm, self.rill.driver():
+            split_bundle(swarm, members)
+            self.rill.settings()
+            job = self.add(self.preview(swarm), [0, 1, 2])
+            result = self.rill.wait(job, "completed")
+            output = self.rill.folder / result["name"]
+            chosen = list(swarm.files.items())[:3]
+            for name, data in chosen:
+                self.assertEqual((self.rill.folder / name).read_bytes(), data)
+            self.assertEqual(sum(p.is_file() for p in output.rglob("*")), len(chosen))
+            size = sum(len(data) for _, data in chosen)
+            self.assertEqual((result["done"], result["total"]), (size, size))
+
+    def test_dotfiles_and_long_windows_members_are_saved_exactly(self):
+        long_name = "📦" * 125 + "x.bin"  # 255 UTF-16 units
+        members = [(".github/workflows/check.yml", 23), (".gitignore", 41),
+                   ("empty/.nomedia", 0), ("a" * 177 + ".dat", 17),
+                   ("data/" + long_name, BLOCK), ("skip.bin", BLOCK)]
+        with torrent_fixture(multi=True, size=sum(n for _, n in members)) as swarm, self.rill.driver():
+            split_bundle(swarm, members)
+            self.rill.settings()
+            chosen = [0, 1, 2, 3, 4]
+            job = self.add(self.preview(swarm), chosen)
+            self.check_output(swarm, job, chosen, [0, 1])
 
     def test_opted_in_peer_can_read_a_verified_shared_piece(self):
         # Every requested piece spans more than one member. The receiver

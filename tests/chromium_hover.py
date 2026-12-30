@@ -174,6 +174,28 @@ class Controls:
         return names[0]
 
 
+def popup_qualities(popup):
+    popup.bring_to_front()
+    if popup.locator("#link-field").is_hidden():
+        popup.locator("#switch").click()
+    popup.locator("#url").fill(POST)
+    quality = popup.locator("#quality")
+    quality.select_option("height:144")
+    for _ in range(2):
+        popup.locator("#inspect").click()
+        popup.locator("#inspect:enabled").wait_for()
+        assert quality.input_value() == "" and popup.locator("#submit").is_disabled()
+        assert "144p" in quality.evaluate("select => select.selectedOptions[0]?.textContent || ''")
+        assert "isn’t available" in popup.locator("#feedback").text_content()
+    quality.select_option("height:720")
+    popup.locator("#submit").click()
+    popup.locator("#submit[data-sent]").wait_for()
+    assert popup.evaluate("testNative.slice(1)") == [
+        {"action": "inspect", "url": POST}, {"action": "inspect", "url": POST},
+        {"action": "media", "quality": "height:720", "url": POST},
+    ]
+
+
 def exercise(ctx, named_only):
     worker = ctx.service_workers[0] if ctx.service_workers else ctx.wait_for_event("serviceworker")
     popup = ctx.new_page()
@@ -338,6 +360,7 @@ def exercise(ctx, named_only):
     page.locator(HOSTS).wait_for(state="detached")
     inactive(X)
     assert popup.evaluate("() => testNative") == [{"action": "ping"}]
+    popup_qualities(popup)
     deliveries = worker.evaluate("() => testDeliveries")
     assert len(set(deliveries)) == len(deliveries) == sum(m["action"] != "inspect" for m in expected)
     assert not errors, errors

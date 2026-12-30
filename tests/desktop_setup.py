@@ -5,12 +5,10 @@ All setup, integration and clipboard requests stay inside this page.
 """
 
 import os
-import tempfile
-import time
-from pathlib import Path
 from unittest.mock import patch
 
 from desktop_driver import ROOT, app
+from desktop_priority import disposable_folder
 
 
 FOLDER = r"C:\Rill Test\extension"
@@ -168,8 +166,7 @@ def exercise(page):
 
 
 def run():
-    with tempfile.TemporaryDirectory(prefix="rill-setup-") as tmp:
-        root = Path(tmp)
+    with disposable_folder() as root:
         profile = root / "WebView"
         with patch.dict(os.environ, {"WEBVIEW2_USER_DATA_FOLDER": str(profile)}):
             with app(root, initial="--welcome", hidden=True) as (page, errors):
@@ -185,7 +182,6 @@ def run():
                     raise RuntimeError("Expected the isolated debug WebView2.")
                 exercise(page)
                 assert not errors, errors
-        time.sleep(0.5)  # Give the WebView2 subprocess time to release its temporary files.
     print("Browser setup UI passed. All setup and copy actions were mocked.")
 
 

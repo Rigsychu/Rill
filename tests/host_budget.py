@@ -50,6 +50,7 @@ class HostBudgetTests(queue.QueueTests):
             by_file = Counter(r["path"] for r in ranges(self.origin))
             self.assertCountEqual(by_file, paths)
             self.assertEqual(sorted(by_file.values()), [1, 1, 2, 2, 2])
+            self.expect_lanes(ids, [1, 1, 2, 2, 2])
             for job_id, path in zip(ids, paths):
                 job = self.call("target", id=job_id)
                 self.assertEqual((job["connections"], job["assists"]), (by_file[path], 0))
@@ -87,16 +88,25 @@ class HostBudgetTests(queue.QueueTests):
         right = f"/range/right.bin?size={SIZE}"
         more = threading.Event()
         record = self.origin.record
+        probes = threading.Barrier(2, timeout=5)
+
+        def together(request):
+            if not request.headers.get("If-Range"):
+                probes.wait()
 
         def count(entry):
             record(entry)
             if len([r for r in ranges(self.origin) if r["path"] == left]) == 4:
                 more.set()
 
+        # This test exercises two simultaneous starts. Staggered arrivals
+        # while a server holds all response headers are covered separately.
+        self.origin.before_request = together
         self.origin.record = count
         with self.origin.hold_responses(4, segments=True) as ready:
             a, b = self.add(left, right)
             self.assertTrue(ready.wait(5), self.origin.requests)
+            self.origin.before_request = None
             self.expect_lanes([a, b], [2, 2])
             self.action("pause", b)
             self.wait_job(b, "paused")
@@ -105,6 +115,68 @@ class HostBudgetTests(queue.QueueTests):
         self.completed(a, SIZE)
         self.action("resume", b)
         self.completed(b, SIZE)
+
+    def test_stalled_headers_cannot_starve_a_later_file_on_the_same_site(self):
+        self.configure(concurrent=2, connections=2, retries=0)
+        slow = f"/range/stalled.bin?size={SIZE}"
+        small = "/range/small.bin?size=16384"
+        release = threading.Event()
+        both = threading.Event()
+        record = self.origin.record
+
+        def hold_first_file(entry):
+            record(entry)
+            if entry["path"] == slow and entry["if_range"]:
+                if len(ranges(self.origin)) >= 2:
+                    both.set()
+                release.wait(15)
+
+        self.origin.record = hold_first_file
+        try:
+            a, = self.add(slow)
+            self.assertTrue(both.wait(5))
+            b, = self.add(small)
+            self.completed(b, 16384)
+            self.assertEqual(self.call("target", id=a)["done"], 0)
+        finally:
+            release.set()
+        self.completed(a, SIZE)
+
+    def test_stalled_body_lends_a_slot_and_keeps_the_written_prefix(self):
+        self.configure(concurrent=2, connections=2, retries=0)
+        slow = f"/range/interrupted.bin?size={SIZE}"
+        release = threading.Event()
+        body = queue.payload(SIZE)
+
+        def send_prefix(request):
+            validator = request.headers.get("If-Range")
+            if request.path != slow or not validator or self.origin.attempt("GET", "hold") > 2:
+                return False
+            start, end = map(int, request.headers["Range"][6:].split("-"))
+            request._headers(206, {
+                "Content-Length": end - start + 1,
+                "Content-Range": f"bytes {start}-{end}/{SIZE}",
+                "ETag": validator,
+            })
+            cut = start + 256 * 1024
+            request.wfile.write(body[start:cut])
+            release.wait(15)
+            request.wfile.write(body[cut:end + 1])
+            return True
+
+        self.origin.before_request = send_prefix
+        try:
+            a, = self.add(slow)
+            self.wait_job(a, "downloading", min_done=256 * 1024)
+            self.expect_lanes([a], [2])
+            b, = self.add("/range/short.bin?size=16384")
+            self.completed(b, 16384)
+        finally:
+            release.set()
+        self.completed(a, SIZE)
+        starts = [r["range"].split("-")[0] for r in ranges(self.origin) if r["path"] == slow]
+        self.assertGreaterEqual(len(starts), 3)
+        self.assertEqual(len(set(starts)), len(starts), starts)
 
     def test_late_file_can_borrow_a_live_range_without_restarting_the_first(self):
         self.configure(concurrent=2, connections=2, retries=0)

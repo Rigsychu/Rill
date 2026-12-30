@@ -260,10 +260,14 @@ fn receipt(job: &Job, id: Uuid) -> bool {
 
 fn update_meter(job: &mut Job, meter: &mut Speed, now: Instant) {
     if job.status == Status::Downloading {
-        job.speed = meter.sample(now, job.done);
-        job.eta = job
-            .total
-            .and_then(|n| meter.eta(n.saturating_sub(job.done)));
+        // Torrent progress advances in verified pieces, sometimes several
+        // seconds apart. Sample peer traffic instead of those large jumps.
+        let peers = job.torrent.as_ref();
+        job.speed = meter.sample(now, peers.map_or(job.done, |t| t.fetched));
+        job.eta = peers
+            .and_then(|t| t.remaining)
+            .or_else(|| job.total.map(|n| n.saturating_sub(job.done)))
+            .and_then(|bytes| meter.eta(bytes));
     } else {
         // Reconnecting can restore a checkpoint or verified pieces.
         // Never count those bytes as new network traffic.
@@ -969,7 +973,7 @@ impl Manager {
         let target = self.queue.jobs.iter().find(|j| j.id == first)?;
         if target.status == Status::Queued
             && (target.retry_at.is_some_and(|t| t > now)
-                || (offline && crate::connectivity::should_wait(&target.url)))
+                || (offline && crate::connectivity::needs_internet(target)))
         {
             return None;
         }
@@ -1050,7 +1054,7 @@ impl Manager {
             if job.status != Status::Queued || self.active.contains_key(&job.id) {
                 continue;
             }
-            let blocked = offline && crate::connectivity::should_wait(&job.url);
+            let blocked = offline && crate::connectivity::needs_internet(job);
             let retry_at = job.retry_at.filter(|&t| t > now);
             if let Some(due) = retry_at {
                 self.next_due = Some(self.next_due.map_or(due, |t| t.min(due)));
@@ -1165,9 +1169,6 @@ impl Manager {
         let had_page = self.queue.jobs[index].source_page.is_some();
         let removed = self.removing.remove(&id);
         let hold = self.held.remove(&id);
-        if self.focus == Some(id) {
-            self.focus = None;
-        }
         match result {
             Ok(transfer::Outcome::Finished(saved)) => complete(&mut job, saved),
             Ok(transfer::Outcome::Deferred(retry)) if !removed && !paused && !hold => {
@@ -1187,6 +1188,11 @@ impl Manager {
                 job.expired = crate::http::expired(&e);
                 job.error = Some(format!("{e:#}"));
             }
+        }
+        // A deferred job temporarily returned its slot, but the user's
+        // priority choice still applies when its retry becomes eligible.
+        if self.focus == Some(id) && (removed || job.status != Status::Queued) {
+            self.focus = None;
         }
         if removed {
             self.queue.jobs.remove(index);
@@ -1349,6 +1355,36 @@ mod tests {
             job.total = Some(job.done + 1000);
             update_meter(&mut job, &mut meter, now);
             assert_eq!(job.eta, Some(10));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn torrent_speed_tracks_peer_bytes_between_verified_pieces() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut job = Add {
+            urls: "magnet:?xt=urn:btih:0123456789012345678901234567890123456789".into(),
+            folder: Some(root.path().into()),
+            ..Add::default()
+        }
+        .prepare(&Settings::default())?
+        .remove(0);
+        job.status = Status::Downloading;
+        job.total = Some(16 * 1024 * 1024);
+        let mut meter = Speed::default();
+        let start = Instant::now();
+        for seconds in 0..=10 {
+            let info = job.torrent.as_mut().unwrap();
+            info.fetched = seconds * 1024 * 1024;
+            info.remaining = Some(job.total.unwrap() - info.fetched);
+            job.done = (seconds / 8) * 8 * 1024 * 1024;
+            update_meter(&mut job, &mut meter, start + Duration::from_secs(seconds));
+            if seconds > 0 {
+                assert_eq!(job.speed, 1024 * 1024);
+            }
+            if seconds >= 5 {
+                assert_eq!(job.eta, Some(16 - seconds));
+            }
         }
         Ok(())
     }

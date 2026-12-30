@@ -107,10 +107,6 @@ impl<'a> Envelope<'a> {
     }
 }
 
-fn valid_component(name: &str) -> bool {
-    !name.contains('\u{fffd}') && names::sanitize(name) == name
-}
-
 pub(crate) fn parse(bytes: &[u8]) -> Result<Manifest> {
     ensure!(bytes.len() <= MAX_META, "Torrent metadata exceeds 8 MiB");
     let mut envelope = Envelope {
@@ -170,7 +166,12 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Manifest> {
         .name()
         .context("Torrent has no name")?
         .into_owned();
-    ensure!(valid_component(&name), "Unsupported Windows torrent name");
+    // The published root follows the same naming rules as any other job.
+    // Only members inside a bundle can use the entire Windows component limit.
+    ensure!(
+        !name.contains('\u{fffd}') && names::sanitize(&name) == name,
+        "Unsupported torrent output name. Use a Windows filename of up to 180 UTF-16 units without a leading dot."
+    );
     let mut files = Vec::new();
     let mut paths = HashSet::new();
     for (id, details) in validated.iter_file_details_ext().enumerate() {
@@ -188,20 +189,14 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Manifest> {
                 index < MAX_COMPONENTS && units <= 512,
                 "Torrent path is too long"
             );
-            // BEP 47 marks padding by attribute, not by directory name. Allow
-            // one leading dot on these virtual paths (e.g. .pad or Internet
-            // Archive's .____padding_file), still checking every component.
-            let checked = if attrs.padding {
-                component.strip_prefix('.').unwrap_or(&component)
-            } else {
-                &component
-            };
             ensure!(
-                valid_component(checked),
-                "A torrent filename is unsafe on Windows"
+                names::valid_torrent_member(&component),
+                "A torrent file or folder name is invalid or too long for Windows"
             );
             path.push(component.as_ref());
         }
+        // BEP 47 marks padding by attribute. Real dotfiles retain their bytes
+        // and their picker index even under a similarly named directory.
         if attrs.padding {
             continue;
         }
@@ -434,7 +429,10 @@ mod tests {
             assert_eq!(meta.files.len(), 2);
             assert_eq!((meta.files[1].id, meta.files[1].offset), (2, 5));
             assert_eq!(meta.total, 7);
-            assert!(entry("", dir).is_err(), "{dir}");
+            let actual = entry("", dir)?;
+            assert_eq!(actual.files.len(), 3);
+            assert_eq!(actual.files[1].path, PathBuf::from(dir).join("0"));
+            assert_eq!(actual.files[1].size, 4);
             assert!(entry("4:attr2:pl", dir).is_err(), "{dir}");
         }
         for invalid in [

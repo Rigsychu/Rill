@@ -20,9 +20,9 @@ const RillCapture = (() => {
     }
   }
 
-  async function badge(text) {
+  async function badge(text, title = "Rill") {
     try {
-      await chrome.action.setBadgeText({ text });
+      await Promise.all([chrome.action.setBadgeText({ text }), chrome.action.setTitle({ title })]);
     } catch {
       // A toolbar failure must never prevent recovery of a paused download.
     }
@@ -187,6 +187,7 @@ const RillCapture = (() => {
     const transfer = { id, url: original.url, takenBack: false };
     active.set(id, transfer);
     let held = false;
+    let slow = false;
     try {
       const initial = await allowed(transfer, false);
       if (!initial) return;
@@ -225,7 +226,10 @@ const RillCapture = (() => {
         }),
         18_000,
       );
-      if (reply?.ok === false && reply.keep === true) return;
+      if (reply?.ok === false && reply.keep === true) {
+        slow = reply.code === "capture-timeout";
+        return;
+      }
       if (reply?.ok !== true) throw new Error("Capture was not acknowledged");
 
       const latest = await current(transfer);
@@ -239,7 +243,10 @@ const RillCapture = (() => {
     } catch {
       void badge("!");
     } finally {
-      if (held && !transfer.takenBack) await release(transfer);
+      if (held && !transfer.takenBack) {
+        const resumed = await release(transfer);
+        if (slow && resumed) void badge("!", slowCaptureNotice);
+      }
       active.delete(id);
     }
   });

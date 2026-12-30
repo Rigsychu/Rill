@@ -223,23 +223,38 @@ pub fn sanitize(input: &str) -> String {
 
 fn clean_leaf(input: &str) -> Option<String> {
     let leaf = input.rsplit(['/', '\\']).next()?;
-    let cleaned: String = leaf
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{ad}' | '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
-                        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-                )
-        })
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
-            _ => c,
-        })
-        .collect();
+    let cleaned: String = leaf.chars().filter_map(clean_char).collect();
     let leaf = cleaned.trim_matches(trim_edge);
     (!leaf.is_empty()).then(|| compose(leaf, ""))
+}
+
+fn clean_char(c: char) -> Option<char> {
+    if c.is_control()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        )
+    {
+        return None;
+    }
+    Some(match c {
+        '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+        _ => c,
+    })
+}
+
+/// Bundle members retain their exact names, including a single leading
+/// dot. Only the published root needs room for a collision suffix.
+pub(crate) fn valid_torrent_member(name: &str) -> bool {
+    let plain = name.strip_prefix('.').unwrap_or(name);
+    !plain.is_empty()
+        && plain.trim_matches(trim_edge) == plain
+        && !reserved(plain)
+        && name.encode_utf16().count() <= 255
+        && plain
+            .chars()
+            .all(|c| !matches!(c, '/' | '\\' | '\u{fffd}') && clean_char(c) == Some(c))
 }
 
 fn trim_edge(c: char) -> bool {
@@ -555,6 +570,37 @@ mod tests {
         assert_eq!(sanitize(r"\\?\C:\folder/../NUL.txt"), "_NUL.txt");
         assert_eq!(sanitize("a.txt:secret"), "a.txt_secret");
         assert_eq!(sanitize(r#"a<>:"|?*b"#), "a_______b");
+    }
+
+    #[test]
+    fn torrent_members_allow_dotfiles_and_full_length_components() {
+        let max = format!("{}x.bin", "📦".repeat(125));
+        for valid in [".gitignore", ".nomedia", ".github", ".env.local", &max] {
+            assert!(valid_torrent_member(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "..file",
+            ".name.",
+            ".CON",
+            "aux.txt",
+            ".LPT².log",
+            ".a:b",
+            "dir/file",
+            "dir\\file",
+            "x\u{202e}gpj",
+            "x\u{fffd}",
+            " file",
+            "file ",
+            &format!(".{max}"),
+        ] {
+            assert!(!valid_torrent_member(invalid), "{invalid}");
+        }
+        // Preserve the policy for ordinary download names and bundle roots.
+        assert_eq!(sanitize(".gitignore"), "gitignore");
+        assert_eq!(sanitize(&max).encode_utf16().count(), MAX_UNITS);
     }
 
     #[test]

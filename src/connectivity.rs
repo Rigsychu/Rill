@@ -88,16 +88,31 @@ fn test_override(file: impl AsRef<std::path::Path>) -> Option<bool> {
     }
 }
 
-/// Only defer known Internet destinations. Never resolve a name just to
-/// schedule a job. Hostless magnets can use peers on the LAN.
-pub(crate) fn should_wait(url: &str) -> bool {
+/// A local .torrent may contain LAN trackers that don't appear in its
+/// synthetic magnet URL. Let those jobs try the local network.
+pub(crate) fn needs_internet(job: &crate::model::Job) -> bool {
+    !job.torrent.as_ref().is_some_and(|info| info.from_file) && should_wait(&job.url)
+}
+
+/// Never resolve a name just to schedule a job. Magnets without trackers
+/// rely on the public DHT. One local tracker is enough to try a LAN transfer.
+fn should_wait(url: &str) -> bool {
     let Ok(url) = Url::parse(url) else {
         return false;
     };
-    if !matches!(url.scheme(), "http" | "https") {
-        return false;
+    if url.scheme() == "magnet" {
+        return url
+            .query_pairs()
+            .filter(|(k, _)| k == "tr")
+            .all(|(_, tracker)| Url::parse(&tracker).is_ok_and(|address| internet_host(&address)));
     }
-    match url.host() {
+    matches!(url.scheme(), "http" | "https") && internet_host(&url)
+}
+
+fn internet_host(url: &Url) -> bool {
+    // For non-special schemes like udp:, url::Url can return an IPv4
+    // literal as a domain. Run it through the same host parser as HTTP.
+    match url.host_str().and_then(|name| Host::parse(name).ok()) {
         Some(Host::Domain(name)) => {
             let name = name.trim_end_matches('.');
             name.contains('.')
@@ -187,7 +202,8 @@ mod tests {
             "http://[fe80::1]/",
             "http://[fd00::1]/",
             "file://files.example.org/share/",
-            "magnet:?xt=urn:btih:0123456789012345678901234567890123456789",
+            "magnet:?xt=urn:btih:0123456789012345678901234567890123456789&tr=udp://127.0.0.1:8000",
+            "magnet:?tr=https://tracker.example.org/&tr=http%3A%2F%2F10.1.2.3%3A3456%2Fannounce",
             "invalid",
         ] {
             assert!(!should_wait(url), "{url}");
@@ -204,6 +220,8 @@ mod tests {
             "http://100.128.0.1/",
             "https://[2606:4700:4700::1111]/",
             "https://[::ffff:8.8.8.8]/",
+            "magnet:?xt=urn:btih:0123456789012345678901234567890123456789",
+            "magnet:?tr=https://tracker.example.org/&tr=udp://tracker.example.net:1234",
         ] {
             assert!(should_wait(url), "{url}");
         }

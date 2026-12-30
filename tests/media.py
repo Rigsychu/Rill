@@ -33,9 +33,10 @@ def test():
                        f'CODECS="avc1.42c01e,mp4a.40.2"\n{height}.m3u8\n')
         (folder / "variants.m3u8").write_text(master, "ascii")
         hls = ["-f","hls","-hls_time","1","-hls_playlist_type","vod"]
-        for stem, width, height in [("portrait", 540, 960), ("picture", 640, 360)]:
+        # A 1.6-second clip displays as 2s in the quality dialog.
+        for stem, width, height, duration in [("portrait", 540, 960, 1.6), ("picture", 640, 360, 2)]:
             subprocess.run([FFMPEG, "-hide_banner","-v","error","-f","lavfi",
-                "-i",f"testsrc2=size={width}x{height}:rate=15:duration=2",
+                "-i",f"testsrc2=size={width}x{height}:rate=15:duration={duration}",
                 "-c:v","libopenh264","-g","15","-b:v","800k","-an",*hls,stem+".m3u8"],cwd=folder,check=True)
         subprocess.run([FFMPEG,"-hide_banner","-v","error","-f","lavfi","-i","sine=frequency=800:duration=2",
                         "-vn","-c:a","aac",*hls,"audio.m3u8"],cwd=folder,check=True)
