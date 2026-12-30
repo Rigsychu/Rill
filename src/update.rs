@@ -241,7 +241,23 @@ async fn latest(client: &Client) -> Result<Release> {
 }
 
 pub async fn check() -> Result<Value> {
-    latest(&client()?).await?.offer(CURRENT)
+    let release = latest(&client()?).await?;
+    let offer = release.offer(CURRENT)?;
+    #[cfg(target_os = "linux")]
+    if offer["available"] == true && system_install()? {
+        let mut managed = offer;
+        let deb = release.asset("Rill-Linux-x64.deb", 64 * 1024 * 1024)?;
+        managed["size"] = json!(deb.size);
+        managed["managed"] = json!(true);
+        managed.as_object_mut().unwrap().remove("token");
+        return Ok(managed);
+    }
+    Ok(offer)
+}
+
+#[cfg(target_os = "linux")]
+pub fn system_install() -> Result<bool> {
+    Ok(std::env::current_exe()? == std::path::Path::new("/opt/rill/Rill"))
 }
 
 async fn download(

@@ -4,7 +4,7 @@ Use private queues, synthetic ZIPs and a loopback-only byte-range origin.
 """
 
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import io
 import json
 import os
@@ -20,10 +20,10 @@ from unittest.mock import patch
 from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 if __package__:
-    from .fixture import _parse_range, payload
+    from .fixture import LoopbackServer, _parse_range, payload
     from .test_queue import DRIVER
 else:
-    from fixture import _parse_range, payload
+    from fixture import LoopbackServer, _parse_range, payload
     from test_queue import DRIVER
 
 
@@ -83,7 +83,7 @@ class ZipSelection(unittest.TestCase):
         self.modified = None
         self.redirect = self.changed_at = self.wrong_range = None
         self.ignore = self.interrupt = False
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = LoopbackServer(("127.0.0.1", 0), Handler)
         self.server.test = self
         self.url = f"http://127.0.0.1:{self.server.server_port}/package.zip?signed=private"
         server = threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True)

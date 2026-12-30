@@ -19,7 +19,8 @@
       if (ready()) return;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
-    throw new Error(label + " failed at " + innerWidth + "×" + innerHeight);
+    throw new Error(label + " failed at " + innerWidth + "×" + innerHeight +
+      " (mini visible=" + visible("mini-restore") + ", dialog=" + byId("dialog").open + ")");
   }
   function shortcut(key) {
     const mac = window.rillPlatform === "macos";

@@ -31,6 +31,23 @@ test.before(async () => {
     "https://www.x.com/*", "https://www.twitter.com/*", "https://*/*", "http://*/*"]);
 });
 
+test("the Store listing and both privacy notices match the cross-platform extension", () => {
+  const read = path => readFileSync(join(__dirname, "..", path), "utf8").replaceAll("\r\n", "\n");
+  const listing = read("scripts/store/README.md");
+  const page = read("scripts/store/privacy.html");
+  const policy = read("docs/PRIVACY.md");
+  const manifest = JSON.parse(store("manifest.json"));
+  assert.ok(listing.includes(manifest.description));
+  for (const platform of ["Windows", "Linux", "macOS"]) {
+    assert.ok(listing.includes(platform) && policy.includes(platform), platform);
+  }
+  assert.ok(policy.includes(manifest.version));
+  const markdown = policy.trim().replace(/^#+ /gm, "").replaceAll("**", "").replaceAll("`", "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").split(/\n+/);
+  const html = Array.from(page.matchAll(/<(h[12]|p|small)>(.*?)<\/\1>/gs), m => m[2].replace(/<[^>]+>/g, ""));
+  assert.deepEqual(html, markdown);
+});
+
 function event() {
   const listeners = [];
   return { addListener: fn => listeners.push(fn),

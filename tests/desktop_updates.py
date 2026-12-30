@@ -25,6 +25,11 @@ MOCK = r"""() => {
         const msg = JSON.parse(raw);
         if (msg.cmd === '__update_fixture') return token;
         if (msg.cmd === 'check_updates') { checks.push(msg); request = msg; return; }
+        if (msg.cmd === 'open_release') {
+            window.openedRelease = true;
+            window.rill.reply({id:msg.id, value:null});
+            return;
+        }
         if (msg.cmd === 'install_update') {
             if (!msg.confirmed || msg.token !== token || pending) throw Error("Unexpected install");
             pending = msg;
@@ -106,6 +111,16 @@ def exercise(page, online):
     expect(loc("#release-history summary").first).to_be_visible()
     expect(loc("#update-install")).to_be_hidden()
     screenshot(page, "updates-current")
+    loc("#cancel").click()
+
+    # A system-managed installation offers the official release page and
+    # never tries to replace package-manager files or request privileges.
+    loc("#check-updates").click()
+    page.evaluate("updateTest.respond({...updateTest.offer, token: undefined, managed:true})")
+    expect(loc("#update-install")).to_have_text("Open GitHub release")
+    expect(loc("#update-help")).to_contain_text("Rill-Linux-x64.deb")
+    loc("#update-install").click()
+    assert page.evaluate("openedRelease && !updateTest.pending()")
     loc("#cancel").click()
 
     # An outstanding check must never overwrite another dialog.

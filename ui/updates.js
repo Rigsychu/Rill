@@ -87,8 +87,8 @@ window.RillUpdates = function RillUpdates(options) {
     const idle = () => {
       if (!headline.isConnected || working || !offer?.available) return;
       const active = state().jobs.some(job => !["paused", "completed", "failed", "scheduled"].includes(job.status));
-      install.disabled = active || waiting();
-      $("update-idle").hidden = !active;
+      install.disabled = (!offer.managed && active) || waiting();
+      $("update-idle").hidden = !active || !!offer.managed;
     };
     function showError(error) {
       mark("info");
@@ -107,7 +107,10 @@ window.RillUpdates = function RillUpdates(options) {
       info.textContent = "Installed " + state().version + " · " + platform + " · " + fmt.bytes(offer.size);
       install.hidden = false;
       $("update-help").hidden = false;
-      $("update-help").textContent = "Rill will verify the Core package from GitHub and restart. Your queue, settings and optional media tools stay in place.";
+      install.textContent = offer.managed ? "Open GitHub release" : "Update and restart";
+      $("update-help").textContent = offer.managed
+        ? "Your system manages this installation. Download Rill-Linux-x64.deb from the release, quit Rill and install the package to update."
+        : "Rill will verify the Core package from GitHub and restart. Your queue, settings and optional media tools stay in place.";
       idle();
     }
     async function check() {
@@ -145,6 +148,13 @@ window.RillUpdates = function RillUpdates(options) {
     }
     click("update-install", async () => {
       if (working || waiting() || !offer?.available || install.disabled) return;
+      if (offer.managed) {
+        working = install.disabled = true;
+        try { await rpc("open_release"); }
+        catch (error) { showError(error); }
+        finally { working = false; idle(); }
+        return;
+      }
       working = true;
       busy(true);
       $("dialog-close").disabled = true;

@@ -36,7 +36,7 @@ class TorrentTransfers(unittest.TestCase):
         self.exe = shutil.copy(DRIVER, self.root / Path(DRIVER).name)
 
     @contextmanager
-    def driver(self):
+    def driver(self, timeout=60):
         env = {**os.environ, "RILL_DATA_DIR": str(self.state), "RILL_TORRENT_NO_DHT": "1",
                "NO_PROXY": "*", "APPDATA": str(self.root), "LOCALAPPDATA": str(self.root),
                "TEMP": str(self.root), "TMP": str(self.root), "TMPDIR": str(self.root),
@@ -46,7 +46,7 @@ class TorrentTransfers(unittest.TestCase):
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
             self.proc = proc
             # Bound a stalled JSON read, targeting only the child this test created.
-            watchdog = threading.Timer(60, proc.kill)
+            watchdog = threading.Timer(timeout, proc.kill)
             watchdog.start()
             try:
                 yield
@@ -191,18 +191,28 @@ class TorrentTransfers(unittest.TestCase):
     @patch.dict(os.environ, RILL_TEST_TORRENT_STALL_MS="1500")
     def test_large_piece_speed_and_eta_follow_blocks_before_verification(self):
         piece = 8 * 1024 * 1024
-        with torrent_fixture(size=3 * piece, piece_size=piece, delay=0.007) as swarm, self.driver():
+        with torrent_fixture(size=3 * piece, piece_size=piece, delay=0.007) as swarm, self.driver(timeout=160):
             self.settings()
             job_id = self.add(swarm)
             samples = []
             start = None
-            deadline = time.monotonic() + 45
+            deadline = time.monotonic() + 125
+            last_progress = next_report = time.monotonic()
+            previous = 0
             while time.monotonic() < deadline:
                 job = self.call("target", id=job_id)
                 if job["status"] in ("completed", "failed", "verifying"):
                     break
+                now = time.monotonic()
+                if swarm.sent > previous:
+                    previous = swarm.sent
+                    last_progress = now
+                self.assertLess(now - last_progress, 18, f"No block received after {previous} bytes")
+                if now >= next_report:
+                    print(f"peer sent {swarm.sent}, verified {job['done']}, "
+                          f"rate {job['speed']}, ETA {job['eta']}", flush=True)
+                    next_report = now + 5
                 if job["status"] == "downloading" and 0 < swarm.sent < swarm.size:
-                    now = time.monotonic()
                     start = start or now
                     samples.append((now - start, swarm.sent, job["done"], job["speed"], job["eta"]))
                 time.sleep(0.12)

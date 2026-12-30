@@ -17,7 +17,7 @@ async function buildStore() {
   delete manifest.key;
   manifest.optional_host_permissions = manifest.optional_host_permissions.filter((origin) =>
     ["https://*/*", "http://*/*"].includes(origin) || /^https:\/\/(?:www\.)?(?:x|twitter)\.com\/\*$/.test(origin));
-  manifest.description = "Send files, images and X posts to Rill for Windows. Check progress, pause, resume or retry from your toolbar.";
+  manifest.description = "Send files, images and X posts to Rill. Check progress, pause, resume or retry from your toolbar.";
   const result = {
     "manifest.json": JSON.stringify(manifest, null, 2) + "\n",
     "popup.html": read("popup.html").replaceAll("YouTube and X", "X and Twitter"),

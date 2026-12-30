@@ -242,7 +242,7 @@ async function sendPageMedia(message, origin) {
       setup: "Open Rill → Browser extension and enable browser integration.",
       blocked: "The browser blocked Rill. Check its extension settings.",
       update: "Update the Rill desktop app to match the extension.",
-      "media-tools": "Install the full edition of Rill to save videos from posts.",
+      "media-tools": "Install Rill’s optional media tools to save videos from posts.",
       unconfirmed: "Check Rill’s queue first. If the file is missing, open the extension and check its connection.",
     };
     if (Object.hasOwn(reason, result?.code)) return { ok: false, error: reason[result.code] };

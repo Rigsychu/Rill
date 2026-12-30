@@ -137,7 +137,7 @@ function render() {
   byId("hint").textContent = copy
     ? offline
       ? "Paste the link into the desktop app."
-      : "Use the full edition of Rill to save video links."
+      : "Install Rill’s optional media tools to save videos."
     : !site
       ? "Choose the file name and folder in Rill."
       : quality.value === "gif"
@@ -495,7 +495,7 @@ async function copyLink(url) {
     useSource(readLink(url));
     address.focus();
     address.select();
-    feedback("Press Ctrl+C to copy the selected link.", "info");
+    feedback("Copy the selected link with Ctrl+C or ⌘C.", "info");
   }
 }
 

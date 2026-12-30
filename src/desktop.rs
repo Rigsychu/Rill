@@ -256,6 +256,10 @@ async fn handle(service: Service, arg: Value, owner: isize) -> Result<Value> {
             })
             .await?;
         }
+        #[cfg(target_os = "linux")]
+        "open_release" => {
+            tokio::task::spawn_blocking(shell::open_release).await??;
+        }
         "install_extension" => {
             ensure!(
                 registration::store_page().is_some(),

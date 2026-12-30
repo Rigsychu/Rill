@@ -47,7 +47,7 @@ jobs:
           sudo apt-get -q update
           sudo apt-get -qy install --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev \
             libayatana-appindicator3-dev libxdo-dev libssl-dev libdbus-1-dev librsvg2-bin \
-            libwayland-dev libxkbcommon-dev pkg-config xvfb xauth dbus-x11 desktop-file-utils \
+            libwayland-dev libxkbcommon-dev pkg-config xvfb xauth dbus-x11 openbox x11-utils desktop-file-utils \
             ffmpeg gstreamer1.0-plugins-good gstreamer1.0-libav
       - name: Set up the native toolchain
         run: |
@@ -79,12 +79,27 @@ jobs:
         run: node --test tests/*.cjs
       - name: Verify the native WebView and queue
         if: "!cancelled() && steps.build.outcome == 'success'"
+        shell: bash
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- xvfb-run -a python3 tests/native_desktop.py
+            # A window manager is needed for GTK size constraints and restore.
+            LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- xvfb-run -a sh -ec '
+              openbox &
+              wm=$!
+              trap "kill $wm 2>/dev/null || true" EXIT
+              for retry in $(seq 1 80); do
+                xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id" && break
+                sleep .1
+              done
+              xprop -root _NET_SUPPORTING_WM_CHECK | grep "window id"
+              python3 tests/native_desktop.py
+            ' 2>&1 | tee desktop.log
           else
-            python3 tests/native_desktop.py
+            python3 tests/native_desktop.py 2>&1 | tee desktop.log
           fi
+      - name: Report desktop diagnostics
+        if: failure() && hashFiles('desktop.log') != ''
+        run: grep -Ei 'desktop .*fail|AssertionError|TimeoutExpired' desktop.log | head -10 | sed 's/^/::error::/' || true
       - name: Native host registration and delayed handoff
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: |
@@ -95,17 +110,7 @@ jobs:
           fi
       - name: Transfer, restart, limits and torrent tests
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: |
-          python3 tests/fixture.py --self-test
-          python3 tests/torrent_fixture.py --self-test
-          result=0
-          for suite in test_queue connectivity file_limits host_budget test_recovery adaptive_transfers \
-                       connection_tuning mirrors_recovery mirror_selection zip_selection torrent_selection torrent_transfer; do
-            echo "::group::$suite"
-            python3 "tests/$suite.py" || result=1
-            echo "::endgroup::"
-          done
-          exit "$result"
+        run: python3 -u tests/native_transfers.py
       - name: Verify local media and clip generation
         if: "!cancelled() && steps.build.outcome == 'success'"
         shell: bash

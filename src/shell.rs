@@ -39,6 +39,16 @@ pub fn open_store() -> Result<()> {
     platform::browser(url).context("Could not open the Chrome Web Store")
 }
 
+#[cfg(target_os = "linux")]
+pub fn open_release() -> Result<()> {
+    anyhow::ensure!(
+        crate::update::system_install()?,
+        "This copy can update in place"
+    );
+    platform::browser("https://github.com/Rigsychu/Rill/releases/latest".to_owned())
+        .context("Could not open the Rill release page")
+}
+
 /// Read the destination from a captured job. A renderer request can name
 /// only an existing job, never a shell destination.
 pub fn open_source_page(job: &crate::model::Job) -> Result<()> {

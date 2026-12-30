@@ -200,7 +200,11 @@ impl Movie {
             let bitrate = (pixels_per_second * 0.16).clamp(500_000.0, 100_000_000.0);
             cmd.args([
                 "-c:v",
-                if cfg!(windows) { "libopenh264" } else { "libx264" },
+                if cfg!(windows) {
+                    "libopenh264"
+                } else {
+                    "libx264"
+                },
                 "-profile:v",
                 "high",
                 "-pix_fmt",

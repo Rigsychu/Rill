@@ -1,15 +1,52 @@
 # Rill
 
-Rill is a download manager for Windows x64. Core includes the desktop app, browser extension, direct downloads, ZIP file selection, BitTorrent v1 and magnets. The Windows installer offers optional tools for public YouTube videos, playlists and X / Twitter media.
+Rill runs on Windows x64, Linux x64 and macOS on Apple silicon and Intel. Every Core package includes the desktop app, browser extension, direct downloads, ZIP file selection, BitTorrent v1 and magnets. Optional media tools add quality choices, playlists, clips, subtitles, audio extraction and GIFs for supported public videos.
+
+## Installation
+
+Get the package for your system from the [latest GitHub release](https://github.com/Rigsychu/Rill/releases/latest). The release includes `SHA256SUMS.txt`. Check a download with `Get-FileHash` on Windows, `sha256sum` on Linux or `shasum -a 256` on macOS.
+
+### Windows
+
+Run **Rill-Setup.exe** from the [latest release](https://github.com/Rigsychu/Rill/releases/latest). For public videos, playlists, subtitles, trimming, audio and GIFs, select **Add YouTube and X media tools (optional)** before clicking **Install and open Rill**. Setup downloads about 150 MB from GitHub for those tools and checks each file. Core installs offline. Rill installs for your Windows account and adds a Start menu shortcut. For a portable setup, extract the entire Core ZIP into a permanent folder and open `Rill.exe`.
+The Windows desktop uses Microsoft Edge WebView2. If you have Rill already, see [Updating Rill](#updating-rill).
+
+### Linux
+
+The x64 builds target Ubuntu 24.04. In the folder containing the download, install with `sudo apt install ./Rill-Linux-x64.deb`. Start **Rill** from your applications menu. The package installs under `/opt/rill` and offers Rill as a handler for magnet links and torrent files.
+
+For a portable copy, extract `Rill-Core-Linux-x64.zip` into a permanent, writable folder. Keep `Rill`, `rill-bridge` and `extension` together and retain the executable permissions from the ZIP. On Ubuntu 24.04 install the following runtime dependencies and launch the app as your normal user.
+
+```sh
+sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0t64 libxdo3 libayatana-appindicator3-1 \
+    libssl3t64 xdg-utils gstreamer1.0-libav gstreamer1.0-plugins-good
+./Rill/Rill
+```
+
+Tray integration depends on the desktop supporting an AppIndicator or StatusNotifier host. Without a tray, Rill keeps a window available for incoming browser downloads. For saving and resuming files, use a local filesystem with exclusive rename support.
+
+### macOS
+
+Choose `arm64` for Apple silicon or `x64` for Intel. The minimum system version is macOS 13. Open the disk image and drag **Rill** to Applications before launching it. Eject the image. If you use the ZIP, move the entire extracted `Rill.app` to Applications. Leave its contents together.
+
+The app has an ad hoc signature. It has no Developer ID signature or Apple notarization. macOS may block a first launch. Review [Apple’s instructions for safely opening apps](https://support.apple.com/en-us/102445) before deciding whether to open the downloaded copy. You can also [build the app locally](#linux-and-macos-builds).
+
+Use **⌘** instead of **Ctrl** for Rill shortcuts on a Mac. For example, **⌘+N** opens New download.
+
+### Optional media tools on Linux and macOS
+
+Install a current `yt-dlp` with its default components and FFmpeg including `ffprobe`. Add Deno for YouTube. On macOS with Homebrew you can run `brew install yt-dlp ffmpeg deno`. On Linux, install FFmpeg with your package manager and follow the [yt-dlp installation guide](https://github.com/yt-dlp/yt-dlp/wiki/Installation) and [Deno instructions](https://docs.deno.com/runtime/getting_started/installation/). Rill needs a recent version of yt-dlp that supports the JavaScript runtime and remote-component options. FFmpeg should include the libx264 encoder for standard video clips and libsvtav1 for high-bit-depth clips.
+
+Rill looks in `~/.local/bin`, `~/.deno/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin` and `/usr/bin`. Keep `ffmpeg` and `ffprobe` together. Install updates for these tools through their original source. A desktop update leaves them alone.
 
 ## Start
 
-1. Run **Rill-Setup.exe** from the [latest release](https://github.com/Rigsychu/Rill/releases/latest). For public videos, playlists, subtitles, trimming, audio and GIFs, select **Add YouTube and X media tools (optional)** before clicking **Install and open Rill**. Setup downloads about 150 MB from GitHub for those tools and checks each file. Core installs offline. Rill installs for your Windows account and adds a Start menu shortcut. For a portable setup, extract the entire Core ZIP into a permanent folder and open `Rill.exe`.
-2. In **Browser extension**, click **Set up Chrome** (also for Helium) or **Set up Edge instead**. Rill registers the bridge for your account, copies the extensions page address, and selects the extension folder in Explorer.
+1. Open Rill. The browser extension is optional.
+2. In **Browser extension**, click **Set up Chrome** (also for Helium) or **Set up Edge instead**. Rill registers the bridge for your account, copies the extensions page address, and shows the extension folder in your file manager. On macOS it lives in `Rill.app/Contents/Resources/extension`. Browsers installed in containers may lack access to the local host.
 3. Paste the address into the browser and press **Enter**. Turn on **Developer mode** and drag the selected folder onto the page. You can also click **Load unpacked** and select that folder. Chrome requires this step for the local build. If it’s already loaded from this folder, choose **Apply update** in Rill’s toolbar popup or **Reload** on its extensions-page card. Refresh your open tabs.
 4. Pin Rill and open its toolbar popup. **Connected** confirms the bridge works. If the extension is already installed, you can register the bridge manually under **Browser extension → Enable browser integration**. **Take over downloads** starts enabled. Turn on **Download buttons** if you want to save videos and pictures directly from a page.
 
-The desktop requires the Microsoft Edge WebView2 Runtime. You can also use Rill on its own. Press **Ctrl+N** for **New download**, **Ctrl+V** to paste from the clipboard, or **Ctrl+O** to import a UTF-8 text list. Use one HTTP or HTTPS link per line. Rill deduplicates links within a batch.
+Press **Ctrl+N** for **New download**, **Ctrl+V** to paste from the clipboard, or **Ctrl+O** to import a UTF-8 text list. Use one HTTP or HTTPS link per line. Rill deduplicates links within a batch.
 
 ### Start five downloads together
 
@@ -36,9 +73,13 @@ Only **Download** adds the checked rows. The browser handoff accepts up to 1,000
 
 ### Updating Rill
 
-**Rill 0.6.1 or later**. Select **Check for updates** in the left sidebar. Rill shows the installed version, the latest stable version and the release notes. If a new release is available, finish or pause any active and queued downloads, then choose **Update and restart**. You can cancel while the package downloads. After Rill verifies the files and checks the queue again, it saves your queue, replaces Core in the same folder and opens the new version. Preferences, downloads, future schedules and optional media tools stay in place.
+**Windows 0.6.1 or later, portable Linux and macOS**. Select **Check for updates** in the left sidebar. Rill shows the installed version, the latest stable version and the release notes. If a new release is available, finish or pause any active and queued downloads, then choose **Update and restart**. You can cancel while the package downloads. After Rill verifies the files and checks the queue again, it saves your queue, replaces Core in the same folder and opens the new version. Preferences, downloads, future schedules and optional media tools stay in place.
 
-The desktop contacts [GitHub’s public release API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) only when you check or install. It sends an ordinary HTTPS request identifying the Rill version, without your queue, links or GitHub credentials. Rill checks the portable ZIP against the release’s SHA-256 list and [GitHub’s asset digest](https://docs.github.com/en/rest/releases/assets#get-a-release-asset). Both come from GitHub. These packages are unsigned. A changed release requires a new check.
+**Linux Debian packages** use system-managed updates. Choose **Open GitHub release** when Rill finds a new version, download the new `Rill-Linux-x64.deb`, exit Rill and run the same `sudo apt install ./Rill-Linux-x64.deb` command. Rill does not request administrator access.
+
+For portable Linux and Mac updates, keep the application directory and its parent writable. The update exchanges a complete app folder on the same volume. If an installation contains extra files or the volume cannot swap folders, use a fresh copy from the release page instead. Do not store personal files in the application folder.
+
+The desktop contacts [GitHub’s public release API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) only when you check or install. It sends an ordinary HTTPS request identifying the Rill version, without your queue, links or GitHub credentials. Rill checks the portable ZIP against the release’s SHA-256 list and [GitHub’s asset digest](https://docs.github.com/en/rest/releases/assets#get-a-release-asset). Both come from GitHub. Neither check establishes an independent publisher identity. A changed release requires a new check.
 
 **More actions → Changelog** shows the releases included with this copy of Rill, even offline.
 
@@ -56,7 +97,7 @@ Rill checks the original address and initial filename of each new download. The 
 
 Rill starts with the **Obsidian** theme and **Outline** file icons. Upgrading keeps your saved theme. Under **Settings → Appearance → File icons**, choose **Outline**, **Matte** or **Violet**. The queue and file-type menu preview your choice together. Click **Save changes** to keep it.
 
-Open **Settings → Appearance** or **More actions → Themes**. Preview Blurple, Harbor, Vice, Ember, Paper, Obsidian, Inlet or Ocean. The original dark and light themes and **Match Windows** are also available. **Palette Studio** lets you start from any preset, adjust fourteen colors and save a custom palette. A warning flags low contrast. **Cancel** or **Esc** restores the previous look.
+Open **Settings → Appearance** or **More actions → Themes**. Preview Blurple, Harbor, Vice, Ember, Paper, Obsidian, Inlet or Ocean. The original dark and light themes and **Match system** are also available. **Palette Studio** lets you start from any preset, adjust fourteen colors and save a custom palette. A warning flags low contrast. **Cancel** or **Esc** restores the previous look.
 
 Your accent colors the logo, active percentages, progress bars and speed graph. After saving, switch to your browser or open the toolbar popup to apply the same palette to the extension. It keeps the last saved colors locally through temporary disconnects.
 
@@ -72,7 +113,7 @@ Press **Ctrl+M** or choose **More actions → Mini mode** for an always-on-top w
 
 Open **More actions → Download statistics** to compare daily **Count** or **Size** over 7, 30 or 90 days. Point at a bar or use the arrow keys to inspect a day. The chart uses local completion dates and final file sizes. The status, file type and source breakdowns cover all dates. Removing an entry also removes it from these local statistics.
 
-Each active download gets a Windows tray icon showing its percentage or an arrow for unknown size. Its color matches the dot on the file icon in Rill. Hover for the filename, progress and speed, click to find the row, or right-click for queue controls. Check the tray overflow for hidden icons.
+On Windows, each active download gets a tray icon showing its percentage or an arrow for unknown size. Its color matches the dot on the file icon in Rill. Hover for the filename, progress and speed, click to find the row, or right-click for queue controls. Check the tray overflow for hidden icons.
 
 The segments beside each active percentage show overall progress. A repeating pattern means the size is unknown. For parallel HTTP downloads, the left sidebar shows how far each connection has progressed through its range and its current speed. When paused, the panel shows saved progress instead.
 
@@ -98,13 +139,13 @@ When one range slows down and no speed cap is active, a free connection can take
 - To return to the original site, turn on **Remember source pages** in the browser popup before downloading. For eligible files, choose **Get a fresh link → Open source page** in Rill. Request the download again with takeover enabled, or paste a replacement link. Rill can automatically reconnect one unambiguous expired browser download when only its signing parameters changed. A manual pause stays in effect until you resume or explicitly refresh it.
 - **Settings → General** starts with eight **Connections per site** and three **Active downloads**. Direct files share parallel range requests at the final server after redirects. A different server has its own allowance. Initial checks and single-stream downloads are separate. Lowering the setting lets current requests finish. Rill can reduce parallelism after a server asks it to slow down.
 - On long uncapped transfers with at least four connections available, Rill compares the useful bytes received with fewer and more connections. It keeps fewer connections on a near tie and periodically tries more again. The number you choose remains the maximum. A manual change during a transfer takes priority.
-- **Offline** means Windows reports no Internet access. Pending Internet jobs wait without spending retries. Local addresses can still run. Rill resumes the queue automatically when connectivity returns. A long server delay shows **Retry pending** and frees a slot for another file. Open Details for the retry time.
+- **Offline** means Windows reports no Internet access or Linux or macOS cannot find an IP route. Pending Internet jobs wait without spending retries. Local addresses can still run. Rill resumes the queue automatically when connectivity returns. A long server delay shows **Retry pending** and frees a slot for another file. Open Details for the retry time.
 - Right-click a transfer and choose **Finish this first** to give it priority. Rill yields resumable transfers and lets non-resumable streams and media continue. **Restore queue** ends priority early. Manually paused jobs stay paused.
 - Open the speed menu at the bottom for a permanent cap or **1 MB/s for 15 minutes**. The temporary limit clears on exit. Direct files and remote ZIP entries share the overall allowance. Each torrent has its own allowance. Each video helper reads its limit at startup.
 - Use **Speed limit** in New download, or select unfinished downloads and right-click **Speed limit…**. Enter KB/s for each file, or **0** to clear the extra cap. For example, **512** limits each selected file to 512 KB/s. Direct files, ZIP entries and torrents take the change while running. A running video helper takes it on the next start. For a torrent the minimum nonzero cap is 16 KB/s. A file limit can only lower the overall allowance.
-- **Download notifications** in Settings gives you a single count of completed and failed items once a batch has finished. A paused item keeps its batch open. The summary omits names and links. With Rill in the background, the tray uses Windows notification settings.
+- **Download notifications** in Settings gives you a single count of completed and failed items once a batch has finished. A paused item keeps its batch open. The summary omits names and links. With Rill in the background, alerts follow the permissions and notification settings of your desktop.
 - Use **Retry failed downloads** in the queue menu to restart failed jobs together. **Start** can queue a job for later. Rill must be running when the scheduled time arrives. With **Use the system tray** enabled, browser downloads start quietly and closing the window leaves active and scheduled work running. Double-click Rill or use **Show Rill** in the tray to see the queue. **Ctrl+Q** exits completely.
-- **Keep the PC awake while downloading** is off by default. Turn it on to request that Windows stay awake while connecting, downloading or finishing a file. The display may still turn off. Rill releases the request when all work is paused, idle, waiting for a retry or scheduled.
+- **Keep the PC awake while downloading** is off by default. Turn it on to request that the computer stay awake while connecting, downloading or finishing a file. The display may still turn off. Rill releases the request when all work is paused, idle, waiting for a retry or scheduled.
 - Removing an item clears its history and any owned partial data. Rill retries locked temporary files even after a restart. Pausing a stream that cannot resume releases unusable data. Finished files remain on disk. Name collisions receive a numbered suffix.
 
 ## Choose files inside a ZIP
@@ -122,7 +163,7 @@ Selection needs a single-volume archive and a server with byte ranges plus a str
 - **Allow uploads for all active torrents** starts off. Turning it on lets peers request finished pieces during current and future downloads. Under **Settings → General**, set the **Upload cap per torrent**. The default is 256 KB/s per active torrent (256 KiB/s). Enter **0** for unlimited or **16** and above for a limit. A new cap takes effect while downloading. Switching uploads on or off reconnects peers and rechecks partial data. Rill stops sharing when the transfer ends.
 - Peers and trackers can see your IP address even with file uploads off. Magnet links can contain private tracker credentials. Only use links you trust and content you may download and share. Rill uses the supplied trackers to resolve magnets that have them. Trackerless magnets require public DHT lookup. Known private torrents require a tracker and skip DHT. Rill does not request router port forwarding.
 - Click a torrent’s name to see the info hash, file count, connected peers and uploaded bytes. Pause, resume, scheduling and queue priority work as for direct files. When resuming, Rill checks saved pieces against the torrent hashes. The download speed setting applies separately to each torrent with a minimum nonzero limit of 16 KiB/s. The HTTP connections setting has no effect on torrent peers.
-- Rill accepts BitTorrent v1 and the v1 portion of hybrid magnets. It downloads the whole selection into one file or a new folder and leaves existing files in place. Pure v2 links, symlinks, Windows-incompatible names, metadata over 8 MiB and bundles over 10,000 files are unsupported. Rill keeps the source metadata protected for your Windows account while the transfer is pending.
+- Rill accepts BitTorrent v1 and the v1 portion of hybrid magnets. It downloads the whole selection into one file or a new folder and leaves existing files in place. Pure v2 links, symlinks, Windows-incompatible names, metadata over 8 MiB and bundles over 10,000 files are unsupported. Rill stores source metadata in your protected local queue while the transfer is pending.
 - Rill skips padding entries when listing and saving files. If an Internet Archive magnet previously failed at 0 B with “A torrent filename is unsafe on Windows”, choose **Retry** in Rill 0.6.3 or later. If the error appeared in the file picker, reopen the `.torrent` file. Rill still checks the names of all files, including files you deselect.
 
 ## Browser handoff
@@ -162,21 +203,58 @@ Trimming downloads the full source first, then re-encodes the selected interval 
 
 Choose **Animated GIF** for a looping image. Clips up to 15 seconds use up to 720 pixels on the longest edge at 15 fps. Longer clips up to 45 seconds use 540 pixels at 12 fps. Clips up to two minutes use 420 pixels at 10 fps. Rill keeps smaller frames at their original size. **Audio only** produces M4A when audio exists.
 
-Use **Play in Rill** on a finished MP4, WebM or supported audio file to play and seek locally. Playback depends on WebView2 codec support. Right-click a completed item and choose **Open file**. Review the app in the confirmation. For media registered to MPC-HC where Windows resolves to its packaged player, Rill offers MPC-HC directly. To pick another app use **Open with…**. If a launch takes unusually long, check for a pending Windows prompt before trying again.
+Use **Play in Rill** on a finished MP4, WebM or supported audio file to play and seek locally. Playback depends on the codecs available to WebView2 on Windows, WebKitGTK on Linux or WebKit on macOS. Right-click a completed item and choose **Open file**. Review the app in the confirmation. For media registered to MPC-HC where Windows resolves to its packaged player, Rill offers MPC-HC directly. To pick another app use **Open with…**. If a launch takes unusually long, check for a pending Windows prompt before trying again.
 
 Each post link saves one accessible video. Live broadcasts, protected media and videos requiring account access or verification are unsupported. Use content you have permission to save. Sites can change their formats or reject requests. The bundled tools do not import browser sessions.
 
-On first media use in each process, Rill checks the bundled executables and libraries against embedded SHA-256 checksums. If a check fails, restore the complete matching media folder from a verified backup or reinstall with the media option selected. The app keeps those files open and checks the folder contents again before each use. Normal file downloads and extension status checks skip this work.
+On Windows, the first media request in each process checks the bundled executables and libraries against embedded SHA-256 checksums. If a check fails, restore the complete matching media folder from a verified backup or reinstall with the media option selected. The app keeps those files open and checks the folder contents again before each use. Normal file downloads and extension status checks skip this work.
 
 ## Data and removal
 
-Rill stores settings, a Windows user-protected job list and its backup under `%LOCALAPPDATA%\Rill`. The WebView profile lives here too. Work files stay in a per-job `.rill-…` folder on the destination drive. Saved files use ordinary Windows file permissions. Rill attempts to apply Windows’ internet-zone marker on supporting volumes and never opens files automatically. Review downloaded files before opening them.
+Rill stores settings, queue records and their backup in your user profile. Work files stay in a per-job `.rill-…` folder on the destination drive. Rill never opens a completed file automatically. Review downloads before opening them.
+
+| System | Default data folder | Protection of saved job details and browser messages |
+| --- | --- | --- |
+| Windows | `%LOCALAPPDATA%\Rill` | Windows DPAPI for your account |
+| Linux | `$XDG_DATA_HOME/Rill` or `~/.local/share/Rill` | AES-256-GCM with a local key |
+| macOS | `~/Library/Application Support/Rill` | AES-256-GCM with a local key |
+
+On Unix the per-profile `queue.key` file is readable and writable only by its owner. Keep it with the queue when backing up the profile. Losing it prevents recovery of encrypted records. Anyone who can read the key and queue together can read those records. Rill marks downloads with Windows’ internet zone or macOS quarantine where supported. On Linux it removes executable permissions on saved files.
 
 Rill retries brief file locks. It shows a warning if it recovers the queue from the previous snapshot, repairs settings, or skips invalid rows. Older unencrypted queues are upgraded with pending transfers paused. If both queue copies are unreadable, Rill offers to keep the originals in a recovery subfolder and open a fresh queue. Choose **No** to exit without changes.
 
-The bridge accepts only the bundled extension ID and, in paired builds, the publisher’s verified Store ID. Rill starts no web server. The separate `rill://` handler is optional and opens a confirmation dialog. To disconnect, switch off both integrations in Rill and remove the extension from Chrome. To remove the app, exit Rill, then remove the application folder and its Start menu shortcuts. Leave the data folder intact if you want to keep your queue.
+The bridge accepts only the bundled extension ID and, in paired builds, the publisher’s verified Store ID. Rill starts no web server. The separate `rill://` handler is optional and opens a confirmation dialog. To disconnect, switch off both integrations in Rill and remove the extension from Chrome. To remove the app, exit Rill, then remove the application folder and its shortcuts. For a Debian installation use `sudo apt remove rill`. On macOS remove the app from Applications. Leave the data folder intact if you want to keep your queue.
 
 ## Build and test
+
+### Linux and macOS builds
+
+Use a native Rust toolchain, Python 3.11 or newer and Node.js 22 or newer. The [native build recipe](https://github.com/Rigsychu/Rill/blob/main/.github/workflows/native.yml) records the tested versions. On Ubuntu 24.04 install the following packages.
+
+```sh
+sudo apt install build-essential cmake pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
+    libayatana-appindicator3-dev libxdo-dev libssl-dev libdbus-1-dev libwayland-dev \
+    libxkbcommon-dev librsvg2-bin dbus-x11 desktop-file-utils dpkg-dev xvfb xauth unzip
+```
+
+On macOS install the Xcode Command Line Tools and `librsvg` for the app icon. Use the native toolchain for the Mac architecture you want to distribute. Then run the following commands from the repository root.
+
+```sh
+npm ci --ignore-scripts
+cargo build --locked --bins --example driver
+cargo test --locked --all-targets
+node --test tests/*.cjs
+python3 tests/native_desktop.py
+python3 tests/native_bridge.py
+python3 tests/test_queue.py
+python3 tests/torrent_selection.py
+python3 scripts/package_unix.py
+python3 tests/native_package.py
+```
+
+The desktop tests require a graphical session. On a headless Linux machine, prefix each desktop and browser-host command with `dbus-run-session -- xvfb-run -a`. The installer and matching ZIP appear in `dist`. Package tests verify the executable permissions, bridge registration, updater extraction, rollback and replacement in temporary folders. Run `python3 tests/media.py` with media tools installed for generated local clips.
+
+### Windows builds
 
 Use Windows x64, Rust stable with the MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK, WebView2, Python 3.11+ and Node.js 22+ with npm for packaging and tests. Run in a developer PowerShell from the source folder.
 

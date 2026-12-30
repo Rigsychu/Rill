@@ -6,13 +6,18 @@
 
 <p align="center">
   <strong>Download anything, anywhere at <img src="docs/images/maximum.svg" alt="maximum" width="74" height="14"> speed</strong><br>
-  A powerful, modern download accelerator and organizer for <a href="https://github.com/Rigsychu/Rill">Windows</a>
+  A powerful, modern download accelerator and organizer for <a href="https://github.com/Rigsychu/Rill">Windows</a>, Linux and macOS
 </p>
 
 <p align="center">
   <strong><a href="https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Setup.exe">Download for Windows x64</a></strong>
   &nbsp; · &nbsp;
-  <a href="https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Core-Windows-x64.zip">Portable ZIP</a>
+  <strong><a href="https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Linux-x64.deb">Linux x64</a></strong>
+  &nbsp; · &nbsp;
+  <strong><a href="https://github.com/Rigsychu/Rill/releases/latest/download/Rill-macOS-arm64.dmg">Mac (Apple silicon)</a></strong>
+  &nbsp; · &nbsp;
+  <strong><a href="https://github.com/Rigsychu/Rill/releases/latest/download/Rill-macOS-x64.dmg">Mac (Intel)</a></strong><br>
+  <a href="#get-started">Portable builds</a>
   &nbsp; · &nbsp;
   <a href="#connect-your-browser">Browser setup</a>
   &nbsp; · &nbsp;
@@ -21,9 +26,9 @@
 
 ![Rill 0.6.1 in Obsidian with Outline icons, a speed graph and the selected file’s eight connections](docs/images/queue.png)
 
-**New in [Rill 0.6.3](CHANGELOG.md)** · Internet Archive torrents with padding files now open correctly. If a magnet failed at 0 B with “A torrent filename is unsafe on Windows”, choose **Retry** after updating. Direct downloads also get adaptive connections, automatic mirror discovery and steadier speed estimates.
+**New in [Rill 0.7.0](CHANGELOG.md)** · The same queue, parallel downloads, torrents and browser extension now run on Linux and macOS. Long transfers share connections more fairly, torrent speeds follow the bytes received, and Chrome waits for confirmation when Rill starts slowly.
 
-On Rill 0.6.1 or later, choose **Check for updates** in the left sidebar. Pause or finish active and queued downloads, then choose **Update and restart**. Read earlier changes offline in **More actions → Changelog**.
+Already using Rill on Windows? In 0.6.1 or later, choose **Check for updates** in the left sidebar. Pause or finish active and queued downloads, then choose **Update and restart**. Read earlier changes offline in **More actions → Changelog**.
 
 Highlight links in Chrome, review them in Rill and [start five together](docs/GUIDE.md#start-five-downloads-together). Click a file to compare its speed with the total and see each connection. New installations use Obsidian and Outline icons.
 
@@ -31,15 +36,23 @@ Rill shares connections across files from the same server, waits out network out
 
 ## Get started
 
-1. **[Run the Windows installer](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Setup.exe).** Select **Add YouTube and X media tools** if you want video quality choices, audio extraction or GIFs. This downloads about 150 MB from the upstream projects on GitHub and verifies the files. This option gives you the full edition. Core installs offline.
-2. Choose **Install and open Rill**. Press <kbd>Ctrl</kbd> + <kbd>N</kbd> to add a link or a torrent. Paste a batch with <kbd>Ctrl</kbd> + <kbd>V</kbd> or import a text file with <kbd>Ctrl</kbd> + <kbd>O</kbd>.
-3. Want browser downloads to go straight to Rill? [Connect the included extension](#connect-your-browser).
+| Platform | Install | Portable or app archive |
+| --- | --- | --- |
+| Windows x64 | [Run setup](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Setup.exe) | [Windows ZIP](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Core-Windows-x64.zip) |
+| Linux x64 · Ubuntu 24.04 | [Debian package](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Linux-x64.deb) | [Linux ZIP](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Core-Linux-x64.zip) |
+| macOS 13+ · Apple silicon | [Disk image](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-macOS-arm64.dmg) | [Mac arm64 ZIP](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Core-macOS-arm64.zip) |
+| macOS 13+ · Intel | [Disk image](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-macOS-x64.dmg) | [Mac x64 ZIP](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Core-macOS-x64.zip) |
 
-Rill needs Windows x64 and the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). The installer is unsigned and intended for a fresh install. It leaves an existing installation alone. The [portable Core ZIP](https://github.com/Rigsychu/Rill/releases/latest/download/Rill-Core-Windows-x64.zip) includes the extension, direct file downloads, torrents and magnets. Extract the whole folder before running `Rill.exe`. If you already use Rill, follow the [update instructions](docs/GUIDE.md#updating-rill).
+- **Windows** needs [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/). The unsigned installer leaves existing installations alone. Core installs offline. Choose **Add YouTube and X media tools** to download and verify about 150 MB of optional tools.
+- **Linux** users can install the downloaded package with `sudo apt install ./Rill-Linux-x64.deb`. The portable ZIP needs GTK 3 and WebKitGTK 4.1. See the [installation guide](docs/GUIDE.md#installation) for dependencies.
+- **Mac** users can drag Rill into Applications. The Mac builds are ad hoc signed and have no Apple notarization. macOS may block first launch. See [Apple’s guidance](https://support.apple.com/en-us/102445) and check the [published SHA-256 hashes](https://github.com/Rigsychu/Rill/releases/latest/download/SHA256SUMS.txt).
+- **Optional media tools on Linux and Mac** come from your local installation of yt-dlp, FFmpeg and Deno. [See setup details](docs/GUIDE.md#optional-media-tools-on-linux-and-macos).
+
+Open Rill and choose **New download** to add a link or torrent. Paste multiple links with **Ctrl+V** or import a text file with **Ctrl+O**. Use **⌘** in place of **Ctrl** on a Mac. To hand browser downloads straight to Rill, [connect the included extension](#connect-your-browser).
 
 ## Connect your browser
 
-The Windows packages include the full extension. Load it once in Chrome, Edge or Helium. The separate Chrome Web Store edition is awaiting publication and excludes YouTube. Use one copy at a time.
+Every package includes the full extension. Load it once in Chrome, Edge or Helium from its permanent location. On a Mac, move Rill into Applications first. The separate Chrome Web Store edition excludes YouTube. Use one copy at a time.
 
 1. In Rill, open **Browser extension** and choose **Set up Chrome** (also for Helium) or **Set up Edge instead**. Rill copies the extensions page address and selects the right folder in Explorer.
 2. Paste the address into your browser and press **Enter**. Turn on **Developer mode**, then drag the selected folder onto the page. You can also choose **Load unpacked** and select the same folder.
@@ -93,7 +106,7 @@ The Windows packages include the full extension. Load it once in Chrome, Edge or
 | Follow downloads in the background | Each active file gets a tray percentage and a color matching the dot on its file icon. Click it to find that row. |
 | Download a torrent | Paste a v1 magnet or select a `.torrent` file. Uploads are off by default. Enabling them applies to all active torrents, with a per-torrent rate limit. Sharing stops when the download finishes. |
 
-Rill starts with eight parallel range requests shared by files on the same site and three simultaneous files. Parallel transfers and resume depend on the server’s range support and file version. The queue waits through Windows-reported outages and resumes when connectivity returns. Each batch has one completion summary.
+Rill starts with eight parallel range requests shared by files on the same site and three simultaneous files. Parallel transfers and resume depend on the server’s range support and file version. The queue waits through network outages detected by your system and resumes when connectivity returns. Each batch has one completion summary.
 
 ## Videos and playlists
 
@@ -109,7 +122,7 @@ Open **More actions → Download statistics** to see completed files by day over
 
 ## Make it yours
 
-Open **Settings → Appearance**. New installations start with Obsidian and **Outline** file icons. Switch to **Matte** or **Violet** without changing your theme. Pick from ten themes, match Windows or change fourteen colors in **Palette Studio**. Save your changes and switch back to your browser. The toolbar icon, popup, progress and on-page controls follow the desktop theme.
+Open **Settings → Appearance**. New installations start with Obsidian and **Outline** file icons. Switch to **Matte** or **Violet** without changing your theme. Pick from ten themes, match your system or change fourteen colors in **Palette Studio**. Save your changes and switch back to your browser. The toolbar icon, popup, progress and on-page controls follow the desktop theme.
 
 ![Rill’s Appearance settings in Paper, with Outline, Matte and Violet icon previews above the theme swatches](docs/images/appearance.png)
 
@@ -118,7 +131,7 @@ Open **Settings → Appearance**. New installations start with Obsidian and **Ou
 - The extension talks to the local Rill app through native messaging. It sends the addresses needed for a handoff. It does not import browser cookies or authorization headers. Links that rely on a signed-in session can fail.
 - Media tools support public videos, YouTube playlists and X posts. Available resolutions depend on the source. Protected media, live broadcasts and sign-in-only content are unsupported. Only download and share material you have permission to use.
 - Torrent peers and trackers can see your IP address even with uploads disabled. Rill supports BitTorrent v1 and hybrid magnets with a v1 hash.
-- Queue history and settings stay in your Windows profile. The screenshots above use sample files. Read the [extension privacy details](docs/PRIVACY.md) and the [desktop guide](docs/GUIDE.md#data-and-removal).
+- Queue history and settings stay in your local profile. The screenshots above use sample files. Read the [extension privacy details](docs/PRIVACY.md) and the [desktop guide](docs/GUIDE.md#data-and-removal).
 
 ## Build from source
 
@@ -128,6 +141,8 @@ On Windows x64, install Rust stable with the MSVC toolchain, Visual Studio C++ B
 cargo build --locked --bins
 .\target\debug\Rill.exe
 ```
+
+On Linux and macOS, follow the [native build steps](docs/GUIDE.md#linux-and-macos-builds) to install the platform dependencies and package Rill.
 
 The [build and test guide](docs/GUIDE.md#build-and-test) covers local fixtures, the browser bridge, packaging and optional media helpers. See the [changelog](CHANGELOG.md) for release highlights.
 

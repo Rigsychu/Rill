@@ -15,7 +15,7 @@ import argparse
 from contextlib import ExitStack, contextmanager, suppress
 import hashlib
 import http.client
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 import select
 import socket
@@ -25,6 +25,12 @@ import tempfile
 import threading
 import time
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
+
+if __package__:
+    from .fixture import LoopbackServer
+else:
+    from fixture import LoopbackServer
+
 
 HOST = "127.0.0.1"
 BLOCK = 16 * 1024
@@ -258,7 +264,15 @@ class Peer(BaseRequestHandler):
                 if length == 0 or offset + length > len(piece):
                     raise ValueError("Invalid piece request")
                 swarm.requests.append((index, offset, length))
-                if swarm.stopping.wait(swarm.delay):
+                delay = swarm.delay
+                # Short timed condition waits can be rounded up to several
+                # scheduler ticks on macOS. Use a sleep for block pacing,
+                # retaining immediate cancellation for simulated long stalls.
+                if 0 < delay < 0.05:
+                    time.sleep(delay)
+                elif delay:
+                    swarm.stopping.wait(delay)
+                if swarm.stopping.is_set():
                     return
                 conn.sendall(message(7, body[:8] + piece[offset:offset + length]))
                 with swarm.lock:
@@ -327,7 +341,7 @@ def torrent_fixture(*, multi=False, size=4 * 1024 * 1024 + 123, delay=0.01,
     if piece_size <= 0 or (request_upload and piece_size != BLOCK):
         raise ValueError("Expected a positive piece size and single-block pieces for upload tests")
     with ExitStack() as stack:
-        tracker = stack.enter_context(ThreadingHTTPServer((HOST, 0), Tracker))
+        tracker = stack.enter_context(LoopbackServer((HOST, 0), Tracker))
         peers = [stack.enter_context(ThreadingTCPServer((HOST, 0), Peer))]
         if request_upload:
             peers.append(stack.enter_context(ThreadingTCPServer((HOST, 0), Receiver)))

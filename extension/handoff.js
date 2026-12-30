@@ -58,7 +58,7 @@ async function showHandoff() {
     } catch {
       address.focus();
       address.select();
-      statusLine.textContent = "Press Ctrl+C to copy the selected link.";
+      statusLine.textContent = "Copy the selected link with Ctrl+C or ⌘C.";
     }
   });
 }

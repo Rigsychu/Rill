@@ -26,6 +26,7 @@ import argparse
 import hashlib
 import http.client
 import json
+from socketserver import TCPServer
 import threading
 import time
 from collections import Counter
@@ -80,7 +81,15 @@ def _parse_range(value, size):
     return start, stop
 
 
-class Origin(ThreadingHTTPServer):
+class LoopbackServer(ThreadingHTTPServer):
+    """Bind to the numeric loopback address without reverse DNS on the test host."""
+
+    def server_bind(self):
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
+class Origin(LoopbackServer):
     request_queue_size = 64
 
     def __init__(self, port=0):

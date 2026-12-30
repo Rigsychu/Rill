@@ -9,7 +9,13 @@ import shutil
 import subprocess
 import tempfile
 import threading
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import SimpleHTTPRequestHandler
+
+if __package__:
+    from .fixture import LoopbackServer
+else:
+    from fixture import LoopbackServer
+
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FFMPEG = ROOT / ".tools/media/ffmpeg.exe" if os.name == "nt" else shutil.which("ffmpeg")
@@ -66,7 +72,7 @@ def test():
         (folder / "rilltests.html").write_text(
             "<!doctype html><title>Fixture list</title>"
             + "".join(f'<video controls src="sample{i}.mp4"></video>' for i in range(3)), "ascii")
-        with ThreadingHTTPServer(("127.0.0.1",0),functools.partial(LocalHandler,directory=tmp)) as server:
+        with LoopbackServer(("127.0.0.1",0),functools.partial(LocalHandler,directory=tmp)) as server:
             threading.Thread(target=server.serve_forever,daemon=True).start()
             try:
                 subprocess.run(["cargo","test","--offline","--locked","--lib","local_media_fixture","--","--ignored","--nocapture"],

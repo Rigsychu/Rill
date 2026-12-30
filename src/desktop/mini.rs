@@ -249,6 +249,10 @@ impl Mini {
                 topmost: window.is_always_on_top(),
             });
             window.set_maximizable(false);
+            // GTK freezes a non-resizable window at its current allocation.
+            // Equal min/max hints constrain the mini window while still
+            // allowing the programmatic resize to take effect.
+            #[cfg(not(target_os = "linux"))]
             window.set_resizable(false);
             place(window, self.last_mini.as_ref(), COMPACT, true);
             window.set_always_on_top(true);
