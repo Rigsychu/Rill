@@ -242,17 +242,15 @@ async function sendPageMedia(message, origin) {
       setup: "Open Rill → Browser extension and enable browser integration.",
       blocked: "The browser blocked Rill. Check its extension settings.",
       update: "Update the Rill desktop app to match the extension.",
-      "media-tools": "Install Rill’s optional media tools to save videos from posts.",
-      "media-verification": "The site requested a bot check. Rill doesn’t use your browser sign-in. Try later or use the site’s download option if available.",
-      "media-signin": "The site requires sign-in or verification. Rill doesn’t use your browser sign-in.",
-      "media-refused": "The site refused the media request. Try again later.",
-      "media-unavailable": "This video is unavailable or the post has no accessible video.",
       unconfirmed: "Check Rill’s queue first. If the file is missing, open the extension and check its connection.",
     };
-    if (Object.hasOwn(reason, result?.code)) return { ok: false, error: reason[result.code] };
+    if (typeof result?.code === "string" && Object.hasOwn(reason, result.code))
+      return { ok: false, error: reason[result.code] };
     // Rill 0.7.0 returned a fixed sign-in message without a code.
-    if (inspect && result?.error === "The site requires sign-in or verification. Rill only downloads publicly accessible media.")
-      return { ok: false, error: reason["media-signin"] };
+    const code = inspect && result?.error === "The site requires sign-in or verification. Rill only downloads publicly accessible media."
+      ? "media-signin" : result?.code;
+    const error = RillMediaFailure(code);
+    if (error) return { ok: false, code, error };
     return { ok: false, error: message.action === "asset"
       ? "Rill couldn’t verify this file. It may require sign-in or use a streaming format."
       : "Rill couldn’t open this video. Check that it’s public and media tools are available." };

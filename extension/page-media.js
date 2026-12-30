@@ -159,6 +159,8 @@
     .trigger::before, strong::before { content:""; width:16px; height:16px; background:currentColor;
       clip-path:polygon(38% 6%,62% 6%,62% 54%,83% 33%,100% 50%,50% 100%,0 50%,17% 33%,38% 54%); }
     .split[data-compact=true] .trigger::before { display:none; }
+    .split[data-state=warning] .trigger { font-size:11px; background:var(--elev,#141c2a); color:var(--yellow,#ffca80); }
+    .split[data-state=warning] .trigger::before { display:none; }
     .split .options { width:33px; border-radius:0 6px 6px 0; border-left:1px solid color-mix(in srgb,currentColor 25%,transparent); }
     .options::before { content:""; width:7px; height:7px; margin-top:-3px;
       border:solid currentColor; border-width:0 2px 2px 0; transform:rotate(45deg); }
@@ -206,13 +208,16 @@
     .choices .best { grid-column:1/-1; background:var(--button,#4bd6ff); color:var(--button-text,#04141e); border-color:transparent; }
     .choices .best:not([aria-disabled=true]):hover { background:var(--button-hover,#86e7ff);
       border-color:transparent; box-shadow:0 0 0 4px var(--tint-hover,#43c8ff36); }
-    .inspect { margin-top:6px; color:var(--accent,#62dcff); width:100%; }
-    .inspect:hover, .manual { background:var(--tint,#43c8ff21); }
+    .notice { display:block; margin:0 2px 8px; color:var(--yellow,#ffca80); }
+    .check { display:flex; margin-top:6px; gap:4px; }
+    .check button { flex:1; color:var(--accent,#62dcff); }
+    .check button:hover, .manual { background:var(--tint,#43c8ff21); }
+    .public-note { display:block; margin:2px 3px; }
     .manual { margin-top:8px; width:100%; color:var(--accent,#62dcff); }
     .manual:hover { background:var(--tint-hover,#43c8ff36); }
     .manual-note { display:block; margin-top:5px; }
     .qualities { margin-top:4px; }
-    .status { margin-bottom:0; }
+    .status { margin-bottom:0; user-select:text; }
     .status.error { color:var(--danger,#ff8b8d); } .status.sent { color:var(--green,#5bdcae); }
     @media (forced-colors:active) {
       .split button, .choices .best, .reason, button, section { border:1px solid ButtonText; }
@@ -232,6 +237,10 @@
   dismiss.setAttribute("aria-label", "Close Rill");
   const title = make(panel, "div", "title");
   title.dir = "auto";
+  const notice = make(panel, "small", "notice");
+  notice.id = "rill-access";
+  notice.setAttribute("role", "status");
+  notice.hidden = true;
   const choices = make(panel, "div", "choices");
   const option = (parent, label, quality) => {
     const button = make(parent, "button", quality, label);
@@ -241,10 +250,14 @@
   const best = option(choices, "Best video", "best");
   option(choices, "Animated GIF", "gif").title = "Convert a clip up to 2 minutes long to an animated GIF";
   option(choices, "Audio only", "audio");
-  const inspect = make(panel, "button", "inspect", "Check qualities");
+  const check = make(panel, "div", "check");
+  const inspect = make(check, "button", "inspect", "Check qualities");
+  const copy = make(check, "button", "copy", "Copy link");
+  copy.hidden = true;
   const qualities = make(panel, "div", "qualities");
   qualities.id = "rill-qualities";
   inspect.setAttribute("aria-controls", qualities.id);
+  const publicNote = make(panel, "small", "public-note", "Public videos only. Rill doesn’t use your browser sign-in.");
   const feedback = make(panel, "div", "status");
   feedback.setAttribute("role", "status");
   feedback.setAttribute("aria-live", "polite");
@@ -254,6 +267,9 @@
   // A send belongs to the public URL, not to a transient panel or feed cell.
   // Closing the menu or replacing a player cannot start a second copy.
   const transfers = new Map();
+  // A temporary hint, never an automatic retry or a ban on a manual send.
+  // Use the public URL so reused feed cells don't inherit another clip's state.
+  const warnings = new Map();
   const targets = new Map();
   const triggers = new WeakMap();
   const listeners = new AbortController();
@@ -264,17 +280,42 @@
     return transfer?.state === "sending" || (transfer?.state === "sent" && quality === transfer.quality);
   }
 
+  function setWarning(url, code) {
+    const previous = warnings.get(url);
+    if (previous) {
+      clearTimeout(previous.timer);
+      warnings.delete(url);
+    }
+    if (code) {
+      const reason = code === "media-verification" ? "a bot check" : "sign-in or verification";
+      const text = "Likely blocked. The site requested " + reason + " from Rill. Your browser sign-in doesn’t apply. " +
+        "Use the site’s download option if available.";
+      warnings.set(url, { text, timer: setTimeout(() => setWarning(url), 3 * 60 * 1000) });
+    }
+    for (const target of targets.values()) {
+      if (target.url === url && target.button) renderButton(target);
+    }
+    if (current?.url === url) updateChoices();
+  }
+
+  function needsVerification(reply) {
+    return reply?.code === "media-verification" || reply?.code === "media-signin";
+  }
+
   function renderButton(target) {
     const { button, group, url } = target;
     const transfer = transfers.get(url);
-    if (target.rendered === transfer) return;
-    target.rendered = transfer;
+    const warning = warnings.get(url);
+    const rendered = transfer || warning;
+    if (target.rendered === rendered) return;
+    target.rendered = rendered;
     if (transfer) group.dataset.state = transfer.state;
+    else if (warning) group.dataset.state = "warning";
     else delete group.dataset.state;
-    const labels = { sending: "Sending…", sent: "Sent", error: "Try again" };
+    const labels = { sending: "Sending…", sent: "Queued", error: "Try again" };
     target.reason.textContent = transfer?.state === "error" ? transfer.text : "";
-    button.textContent = labels[transfer?.state] || "Download";
-    button.title = transfer?.text || "Download best quality with Rill";
+    button.textContent = labels[transfer?.state] || (warning ? "Likely blocked" : "Download");
+    button.title = transfer?.text || (warning ? "Download best quality with Rill · " + warning.text : "Download best quality with Rill");
     button.setAttribute("aria-label", button.title);
     button.setAttribute("aria-disabled", String(blocked(transfer, "best")));
   }
@@ -327,15 +368,24 @@
 
   function updateChoices() {
     const transfer = transfers.get(current.url);
+    const warning = warnings.get(current.url);
+    notice.hidden = copy.hidden = !warning;
+    if (notice.textContent !== (warning?.text || "")) notice.textContent = warning?.text || "";
+    publicNote.hidden = !!warning;
+    const checkLabel = warning ? "Retry check" : "Check qualities";
+    if (inspect.textContent !== checkLabel) inspect.textContent = checkLabel;
+    manual.hidden = manualNote.hidden = !!warning || current.tone !== "error";
     for (const button of panel.querySelectorAll("button")) {
+      if (button.dataset.quality) button.setAttribute("aria-describedby", warning ? notice.id : "");
       if (button !== dismiss) button.setAttribute("aria-disabled",
-        String(blocked(transfer, button.dataset.quality) || (button === inspect && !!current.checking)));
+        String(blocked(transfer, button.dataset.quality) || ((button === inspect || button === copy) && !!current.checking)));
     }
   }
   function report(text, tone = "") {
+    current.copying = null;
     feedback.className = "status " + tone;
     feedback.textContent = text;
-    manual.hidden = manualNote.hidden = tone !== "error";
+    current.tone = tone;
     updateChoices();
     positionPanel();
   }
@@ -353,7 +403,7 @@
     panel.hidden = false;
     panel.scrollTop = 0;
     const transfer = transfers.get(target.url);
-    report(transfer?.text || "", transfer?.state);
+    report(transfer?.verification ? "" : transfer?.text || "", transfer?.state);
     best.focus({ preventScroll: true });
   }
 
@@ -377,7 +427,7 @@
     if (current?.url !== url) return;
     if (!transfer) return updateChoices();
     current.checking = null;
-    report(transfer.text, transfer.state);
+    report(transfer.verification ? "" : transfer.text, transfer.state);
   }
 
   function errorText(reply) {
@@ -392,9 +442,11 @@
     showTransfer(url, pending);
     const reply = await request({ type: "rill-media", action: "media", url, quality });
     if (signal.aborted || transfers.get(url) !== pending) return;
+    const verification = reply?.ok !== true && needsVerification(reply);
+    if (verification) setWarning(url, reply.code);
     const result = reply?.ok === true
-      ? { state: "sent", text: "Sent to Rill", quality }
-      : { state: "error", text: errorText(reply) || "No confirmation. Check Rill before retrying.", quality };
+      ? { state: "sent", text: "Added to queue", quality }
+      : { state: "error", text: errorText(reply) || "No confirmation. Check Rill before retrying.", quality, verification };
     showTransfer(url, result);
     result.timer = setTimeout(() => showTransfer(url, null), result.state === "sent" ? 2500 : 10000);
   }
@@ -408,9 +460,17 @@
     const reply = await request(message);
     if (current !== session || session.checking !== message) return;
     session.checking = null;
-    if (reply?.ok !== true) {
+    if (needsVerification(reply) && reply?.ok !== true) {
+      setWarning(url, reply.code);
+      report("");
+    } else if (reply?.ok !== true) {
       report(errorText(reply) || "Couldn’t check qualities. Try Best video.", "error");
     } else {
+      if (warnings.has(url)) setWarning(url);
+      if (transfers.get(url)?.verification) {
+        clearTimeout(transfers.get(url).timer);
+        showTransfer(url, null);
+      }
       if (typeof reply.title === "string") title.textContent = reply.title.trim().slice(0, 180);
       const heights = Array.isArray(reply.heights) ? [...new Set(reply.heights)]
         .filter(n => Number.isInteger(n) && n > 0 && n <= 16384).sort((a, b) => b - a) : [];
@@ -419,6 +479,16 @@
       inspect.setAttribute("aria-expanded", String(heights.length > 0));
       report(heights.length ? "Choose a resolution to download." : "No resolutions found. Try Best video.");
       if (root.activeElement === inspect) qualities.firstElementChild?.focus();
+    }
+  }
+
+  async function copyLink(session) {
+    const attempt = session.copying = {};
+    try {
+      await navigator.clipboard.writeText(session.url);
+      if (current === session && session.copying === attempt) report("Link copied.");
+    } catch {
+      if (current === session && session.copying === attempt) report("Copy this link manually. " + session.url);
     }
   }
 
@@ -561,7 +631,9 @@
       schedule();
       return;
     }
-    if (button === manual) {
+    if (button === copy) {
+      if (current?.url === fresh && !current.checking && warnings.has(fresh)) void copyLink(current);
+    } else if (button === manual) {
       // Only the revalidated, public post/watch URL can reach the optional
       // confirmation dialog. No automatic launch or clipboard access.
       if (current?.target !== target || manual.hidden || panel.hidden) return;
@@ -684,6 +756,8 @@
     close();
     for (const transfer of transfers.values()) clearTimeout(transfer.timer);
     transfers.clear();
+    for (const warning of warnings.values()) clearTimeout(warning.timer);
+    warnings.clear();
     targets.clear();
     host.remove();
     delete globalThis.__rillMedia;

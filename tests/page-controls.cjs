@@ -578,7 +578,27 @@ test("quality checks explain separate browser sign-in without forwarding helper 
     const reply = await f.request({ ...media, action: "inspect" });
     assert.equal(reply.ok, false);
     assert.match(reply.error, /browser sign-in/);
+    assert.equal(reply.code, result.code || "media-signin");
     assert.doesNotMatch(reply.error, /PRIVATE/);
+  }
+});
+
+test("only known media reasons are passed to the overlay, using fixed descriptions", async () => {
+  const f = setup();
+  await f.enable();
+  const cases = [
+    ["media-refused", /refused/], ["media-unavailable", /unavailable/],
+    ["media-format", /format/], ["media-network", /connection/], ["media-disk", /disk space/],
+    ["media-protected", /protected/], ["media-error", /media tool/], ["media-tools", /Install/],
+    ["PRIVATE", null], [["media-disk"], null], ["constructor", null],
+  ];
+  for (const [code, pattern] of cases) {
+    f.chrome.runtime.sendNativeMessage = async () => ({ ok: false, code, error: "PRIVATE" });
+    const reply = await f.request({ ...media, action: "inspect" });
+    assert.equal(reply.ok, false);
+    assert.equal(reply.code, pattern ? code : undefined);
+    if (pattern) assert.match(reply.error, pattern);
+    assert.doesNotMatch(JSON.stringify(reply), /PRIVATE/);
   }
 });
 

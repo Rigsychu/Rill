@@ -1,6 +1,6 @@
 # How Rill handles your data
 
-**Rill browser extension 0.7.0 for Windows, Linux and macOS**
+**Rill browser extension 0.7.1 for Windows, Linux and macOS**
 
 The extension connects your browser to Rill on this computer through native messaging. This policy covers the Chrome Web Store edition and the unpacked extension bundled with Rill for Windows, Linux and macOS. Rill has no cloud account, advertising or analytics service. Rill does not sell your information.
 
@@ -30,11 +30,13 @@ If you send a magnet link, Rill receives the complete link, including any privat
 
 The toolbar checks the local connection and available features. The default queue summary reports only the active count, combined progress and speed across the desktop app.
 
-When you choose **Downloads** in a regular window, the popup requests up to 24 active, queued, paused or failed files from the running app. This can include downloads added outside the browser. The Store edition excludes YouTube jobs from this list and its controls. Each row contains a random job ID, file name, status, byte counts and speed. The list excludes source links, folder paths, error messages, scheduled downloads and completed history.
+When you choose **Downloads** in a regular window, the popup requests up to 24 active, queued, paused or failed files from the running app. This can include downloads added outside the browser. The Store edition excludes YouTube jobs from this list and its controls. Each row contains a random job ID, file name, status, byte counts and speed. Failed media jobs also include a fixed reason code, such as a network error or a sign-in requirement. The list excludes source links, folder paths, raw error messages, scheduled downloads and completed history.
 
 The list refreshes while work is in progress. If the connection drops, the popup keeps the last list visible with controls disabled and retries the read up to twice. **Pause**, **Resume** and **Retry** send only the selected job ID and operation to the local app. The extension clears the list when you choose **Back** or hide the popup. It does not save the list in browser storage or share it with websites or page scripts. The ↗ shortcut opens the desktop queue.
 
 ## What stays on your computer
+
+After a sign-in or verification check fails, the video button keeps a warning for that public video address in the tab for up to three minutes. It does not retry automatically.
 
 **Browser storage** holds download preferences, page button settings and a local copy of the theme colors and light or dark mode. The extension can check the local theme on installation, browser startup, window focus and popup opening. A theme check sends no page address. The one-download exception and pending permission choices use temporary browser session storage. The extension keeps up to 256 recent browser download IDs in memory to prevent duplicate handoffs.
 

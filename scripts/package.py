@@ -77,8 +77,10 @@ def crate_notices(package, key):
         yield name, notice
 
 
-def rust_notices(target=TARGET, platform="Windows x64"):
+def rust_notices(target=TARGET, platform="Windows x64", *, http3=False):
     args = ["cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", target]
+    if http3:
+        args.extend(["--features", "http3"])
     packages = json.loads(subprocess.check_output(args, cwd=ROOT))["packages"]
     groups = defaultdict(list)
     lines = [f"Rill — Rust dependencies for {platform}",
@@ -183,12 +185,13 @@ def media_files():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core-only", action="store_true", help="Skip the optional media helpers.")
+    parser.add_argument("--http3", action="store_true", help="Include dependency notices for a build made with --features http3.")
     args = parser.parse_args()
     DIST.mkdir(exist_ok=True)
     core = {f: ROOT / "target/release" / f for f in ("Rill.exe","rill-bridge.exe")}
     extension = extension_files()
     core.update(extension)
-    core["THIRD-PARTY-NOTICES.txt"] = rust_notices()
+    core["THIRD-PARTY-NOTICES.txt"] = rust_notices(http3=args.http3)
     core["README.md"] = ROOT / "docs" / "GUIDE.md"
     core["LICENSE"] = ROOT / "LICENSE"
     if set(core) != set((ROOT/"assets/core-files.txt").read_text("ascii").splitlines()):

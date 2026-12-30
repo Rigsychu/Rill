@@ -1,5 +1,23 @@
 "use strict";
 
+// The overlay and the private popup share a fixed vocabulary. Never use
+// helper output, account details or a file path as an on-page error.
+function RillMediaFailure(code) {
+  switch (code) {
+    case "media-tools": return "Install Rill’s optional media tools to save videos from posts.";
+    case "media-verification": return "The site requested a bot check. Rill doesn’t use your browser sign-in. Try later or use the site’s download option if available.";
+    case "media-signin": return "The site requires sign-in or verification. Rill doesn’t use your browser sign-in.";
+    case "media-refused": return "The site refused the media request. Try again later.";
+    case "media-unavailable": return "This video is unavailable or the post has no accessible video.";
+    case "media-format": return "That format is unavailable. Check qualities or try Best video.";
+    case "media-network": return "Rill couldn’t reach the site. Check your connection and try again.";
+    case "media-disk": return "There isn’t enough disk space. Free some space and try again.";
+    case "media-protected": return "Rill can’t download protected media.";
+    case "media-error": return "The media tool couldn’t process this video. Check the link and your media tools.";
+    default: return "";
+  }
+}
+
 // One ID per gesture, generated here in the extension, never by a web page.
 // Only media / assets support receipts. Add, magnets and automatic Chrome
 // takeover have different consent or fallback behavior and are never replayed.

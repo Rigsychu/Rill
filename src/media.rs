@@ -146,13 +146,7 @@ impl Tools {
         Some(Self { root, programs })
     }
     pub fn required() -> Result<Self> {
-        #[cfg(windows)]
-        let missing =
-            "Media tools are missing. Keep Rill with the media folder from the full package.";
-        #[cfg(unix)]
-        let missing =
-            "Install a current yt-dlp and FFmpeg (including ffprobe). Add Deno for YouTube.";
-        Self::find().context(missing)
+        Self::find().context(MISSING_TOOLS)
     }
 
     async fn verify(&self) -> Result<()> {
@@ -273,7 +267,7 @@ impl Tools {
         ]);
         let bytes = timeout(Duration::from_secs(50), capture(&mut cmd))
             .await
-            .context("The site took too long to list formats")??;
+            .context(INSPECTION_TIMEOUT)??;
         quality::metadata(std::str::from_utf8(&bytes).context("Unreadable video details")?)
     }
 
@@ -409,9 +403,7 @@ impl Tools {
                             && crate::destination::free_space(&folder)
                                 .is_some_and(|n| n < remaining)
                         {
-                            return Err(io::Error::other(
-                                "Not enough disk space for this media file",
-                            ));
+                            return Err(io::Error::other(DISK_FULL));
                         }
                         last_space_check = Some(std::time::Instant::now());
                     }
@@ -696,7 +688,7 @@ impl TrackProgress {
     }
 }
 /// Only these fixed messages and codes may leave the native host on inspection failure.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct MediaFailure {
     pub code: &'static str,
     message: &'static str,
@@ -713,17 +705,74 @@ const VERIFY: &str = "The site requires sign-in or verification. Rill only downl
 const BOT_CHECK: &str = "YouTube requested a bot check. Rill doesn’t use your browser sign-in. Try again later or use YouTube’s own download option if available.";
 const REFUSED: &str = "The site refused the media request. Try again later.";
 const UNAVAILABLE: &str = "This video is unavailable or the post has no accessible video.";
+const FORMAT: &str = "That format is unavailable. Check qualities or try Best available.";
+const NETWORK: &str = "Could not reach this media. Check the link and network, then retry.";
+const DISK_FULL: &str = "Not enough disk space for this media file";
+const PROTECTED: &str = "Protected media is unavailable";
+const GENERIC: &str = "Could not save this video. Check that the post has public media and the media tools are current.";
+const INSPECTION_TIMEOUT: &str = "The site took too long to list formats";
+#[cfg(windows)]
+const MISSING_TOOLS: &str =
+    "Media tools are missing. Keep Rill with the media folder from the full package.";
+#[cfg(unix)]
+const MISSING_TOOLS: &str =
+    "Install a current yt-dlp and FFmpeg (including ffprobe). Add Deno for YouTube.";
+
+// A saved error can contain arbitrary paths, URLs and chained diagnostics.
+// Only match complete, known messages. Never classify queue data as helper stderr.
+const REASONS: &[(&str, &str)] = &[
+    (BOT_CHECK, "media-verification"),
+    (VERIFY, "media-signin"),
+    (
+        "The site requires sign-in or verification. Rill only downloads publicly accessible media.",
+        "media-signin",
+    ),
+    (REFUSED, "media-refused"),
+    (UNAVAILABLE, "media-unavailable"),
+    ("No video in this post", "media-unavailable"),
+    (FORMAT, "media-format"),
+    (NETWORK, "media-network"),
+    (INSPECTION_TIMEOUT, "media-network"),
+    (DISK_FULL, "media-disk"),
+    (PROTECTED, "media-protected"),
+    (MISSING_TOOLS, "media-tools"),
+    (GENERIC, "media-error"),
+];
+
+pub fn failure_code(message: &str) -> Option<&'static str> {
+    MediaFailure::lookup(message).map(|reason| reason.code)
+}
+
+pub fn known_failure_code(code: &str) -> bool {
+    REASONS.iter().any(|&(_, known)| known == code)
+}
+
+impl MediaFailure {
+    fn lookup(text: &str) -> Option<Self> {
+        REASONS
+            .iter()
+            .find_map(|&(message, code)| (message == text).then_some(Self { code, message }))
+    }
+
+    fn sanitized(text: &str) -> Self {
+        Self::lookup(text).unwrap_or(Self {
+            code: "media-error",
+            message: GENERIC,
+        })
+    }
+
+    /// Return a fixed reason for the browser even for metadata, I/O or timeout
+    /// errors that didn't originate from a helper's diagnostic stream.
+    pub fn for_inspection(err: &anyhow::Error) -> Self {
+        if let Some(reason) = err.downcast_ref::<Self>() {
+            return *reason;
+        }
+        Self::sanitized(&err.to_string())
+    }
+}
 
 fn helper_error(diag: &[u8]) -> anyhow::Error {
-    let message = failure(diag);
-    let code = match message {
-        BOT_CHECK => "media-verification",
-        VERIFY => "media-signin",
-        REFUSED => "media-refused",
-        UNAVAILABLE => "media-unavailable",
-        _ => "media-error",
-    };
-    MediaFailure { code, message }.into()
+    MediaFailure::sanitized(failure(diag)).into()
 }
 
 fn failure(diag: &[u8]) -> &'static str {
@@ -735,8 +784,11 @@ fn failure(diag: &[u8]) -> &'static str {
         .rev()
         .find(|line| line.trim_start().starts_with("error:"))
         .unwrap_or(&output);
-    if msg.contains("no space left") || msg.contains("not enough space") {
-        return "Not enough disk space for this media file";
+    if msg.contains("no space left")
+        || msg.contains("not enough space")
+        || msg.contains("disk full")
+    {
+        return DISK_FULL;
     }
     if msg.contains("[youtube") && msg.contains("sign in to confirm") && msg.contains("not a bot") {
         return BOT_CHECK;
@@ -750,13 +802,19 @@ fn failure(diag: &[u8]) -> &'static str {
         || msg.contains("cookies are required")
     {
         VERIFY
+    } else if msg
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| matches!(word, "drm" | "protected"))
+    {
+        PROTECTED
+    } else if msg.contains("requested format") || msg.contains("no video formats") {
+        FORMAT
     } else if msg.contains("video is unavailable")
+        || msg.contains("video unavailable")
         || msg.contains("no video could be found")
         || msg.contains("not available") && msg.contains("tweet")
     {
         UNAVAILABLE
-    } else if msg.contains("requested format") || msg.contains("no video formats") {
-        "That format is unavailable. Check qualities or try Best available."
     } else if [
         "http error 403",
         "http error 429",
@@ -770,12 +828,16 @@ fn failure(diag: &[u8]) -> &'static str {
     .any(|pattern| msg.contains(pattern))
     {
         REFUSED
-    } else if msg.contains("unable to download") || msg.contains("network") {
-        "Could not reach this media. Check the link and network, then retry."
-    } else if msg.contains("drm") || msg.contains("protected") {
-        "Protected media is unavailable"
+    } else if msg.contains("unable to download")
+        || msg.contains("network")
+        || msg.contains("timed out")
+        || msg.contains("connection refused")
+        || msg.contains("connection reset")
+        || msg.contains("failed to resolve")
+    {
+        NETWORK
     } else {
-        "Could not save this video. Check that the post has public media and the media tools are current."
+        GENERIC
     }
 }
 
@@ -1064,6 +1126,106 @@ mod tests {
             failure(b"ERROR: this video is unavailable\nWARNING: Use --cookies")
                 .contains("unavailable")
         );
+    }
+
+    #[test]
+    fn helper_failures_keep_their_fixed_code_across_inspection_and_queue() {
+        for (fixture, message, code) in [
+            (
+                "[youtube] id: Sign in to confirm you're not a bot",
+                BOT_CHECK,
+                "media-verification",
+            ),
+            (
+                "Private video. Sign in if granted access",
+                VERIFY,
+                "media-signin",
+            ),
+            (
+                "[twitter] Login required to view this post",
+                VERIFY,
+                "media-signin",
+            ),
+            (
+                "[youtube] aDRM123: Video unavailable",
+                UNAVAILABLE,
+                "media-unavailable",
+            ),
+            (
+                "[youtube] id: This video is unavailable",
+                UNAVAILABLE,
+                "media-unavailable",
+            ),
+            (
+                "[twitter] No video could be found in this tweet",
+                UNAVAILABLE,
+                "media-unavailable",
+            ),
+            (
+                "Unable to download webpage: HTTP Error 403: Forbidden",
+                REFUSED,
+                "media-refused",
+            ),
+            ("HTTP 429 Too Many Requests", REFUSED, "media-refused"),
+            ("Requested format is not available", FORMAT, "media-format"),
+            ("No video formats found!", FORMAT, "media-format"),
+            (
+                "Unable to download video: This video is DRM protected",
+                PROTECTED,
+                "media-protected",
+            ),
+            (
+                "[Errno 28] No space left on device",
+                DISK_FULL,
+                "media-disk",
+            ),
+            (
+                "There is not enough space on the disk",
+                DISK_FULL,
+                "media-disk",
+            ),
+            (
+                "[Errno 10054] Connection reset by peer",
+                NETWORK,
+                "media-network",
+            ),
+            ("The read operation timed out", NETWORK, "media-network"),
+            ("Unexpected processing issue", GENERIC, "media-error"),
+        ] {
+            let diag = format!(
+                "ERROR: obsolete network error\nERROR: {fixture} https://private.invalid\nWARNING: use --cookies"
+            );
+            let err = helper_error(diag.as_bytes());
+            assert_eq!(format!("{err:#}"), message, "{fixture}");
+            assert_eq!(failure_code(&format!("{err:#}")), Some(code), "{fixture}");
+            let reason = MediaFailure::for_inspection(&err.context("private path"));
+            assert_eq!(reason.code, code, "{fixture}");
+            assert_eq!(reason.to_string(), message, "{fixture}");
+            assert!(known_failure_code(code));
+        }
+    }
+
+    #[test]
+    fn queue_and_inspection_only_recognize_complete_public_messages() {
+        for &(message, code) in REASONS {
+            assert_eq!(failure_code(message), Some(code));
+            assert!(known_failure_code(code));
+            assert_eq!(failure_code(&format!("{message}: private path")), None);
+            assert!(!known_failure_code(&format!("{code}-extra")));
+        }
+        assert_eq!(failure_code("ERROR: [youtube] id: sign in"), None);
+        assert_eq!(failure_code(""), None);
+        assert!(!known_failure_code("HTTP Error 403"));
+        for (text, code) in [
+            (INSPECTION_TIMEOUT, "media-network"),
+            ("No video in this post", "media-unavailable"),
+            (MISSING_TOOLS, "media-tools"),
+            ("private path: https://private.invalid", "media-error"),
+        ] {
+            let reason = MediaFailure::for_inspection(&anyhow::anyhow!(text));
+            assert_eq!(reason.code, code);
+            assert!(!reason.to_string().contains("private"));
+        }
     }
 
     #[test]

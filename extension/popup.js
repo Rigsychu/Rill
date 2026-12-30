@@ -22,6 +22,7 @@ let hasControls = false;
 let hasSourcePages = false;
 let viewingQueue = false;
 let inspection = null;
+let blockedReason = "";
 let sending = false;
 let sent = false;
 
@@ -112,7 +113,9 @@ function render() {
   byId("clear").hidden = !address.value || sending;
   byId("media").hidden = !site || copy;
   byId("inspect").disabled = !!inspection || sending || sent || connection !== "online";
-  byId("inspect-label").textContent = inspection ? "Checking…" : "Check qualities";
+  const blocked = !!blockedReason && !sent && !copy;
+  byId("inspect-label").textContent = inspection ? "Checking…" : blocked ? "Retry check" : "Check qualities";
+  byId("copy-media").hidden = !blocked || sending || !!inspection;
   quality.disabled = sending;
 
   const action = sent ? "done" : copy ? "copy" : site ? "download" : "open";
@@ -124,9 +127,9 @@ function render() {
         ? "Copying…"
         : "Sending…"
       : {
-          done: "Sent to Rill",
+          done: site ? "Added to queue" : "Sent to Rill",
           copy: "Copy link",
-          download: "Download in Rill",
+          download: blocked ? "Queue anyway" : "Download in Rill",
           open: "Open in Rill",
         }[action],
   );
@@ -134,20 +137,24 @@ function render() {
     || (!!site && !copy && !quality.value);
   submit.toggleAttribute("data-sent", sent);
   const video = quality.value !== "gif" && quality.value !== "audio";
-  byId("hint").textContent = copy
-    ? offline
-      ? "Paste the link into the desktop app."
-      : "Install Rill’s optional media tools to save videos."
-    : !site
-      ? "Choose the file name and folder in Rill."
-      : quality.value === "gif"
-        ? "For clips up to 2 minutes · Saves to your default folder."
-        : (video ? "MP4 preferred · " : "") + "Saves to your default folder.";
+  let hint;
+  if (sent && site) hint = hasControls
+    ? "Choose Downloads to check progress or see why a transfer failed."
+    : "Check progress in Rill’s desktop queue.";
+  else if (blocked) hint = "All formats are likely blocked for this link.";
+  else if (copy) hint = offline
+    ? "Paste the link into the desktop app."
+    : "Install Rill’s optional media tools to save videos.";
+  else if (!site) hint = "Choose the file name and folder in Rill.";
+  else if (quality.value === "gif") hint = "For clips up to 2 minutes · Saves to your default folder.";
+  else hint = (video ? "MP4 preferred · " : "") + "Saves to your default folder.";
+  updateText("hint", hint);
 }
 
 function useSource(next) {
   source = next;
   inspection = null;
+  blockedReason = "";
   sent = false;
   address.removeAttribute("aria-invalid");
   feedback();
@@ -291,6 +298,7 @@ function newRow(id) {
     progress: item.querySelector("progress"),
     state: item.querySelector(".queue-state"),
     stats: item.querySelector(".queue-stats"),
+    reason: item.querySelector(".queue-reason"),
   };
   row.button.addEventListener("click", event => {
     if (event.isTrusted && rows.get(id) === row) void controlDownload(id, row);
@@ -324,6 +332,9 @@ function displayRows(items, more = false) {
     row.item.dataset.state = job.status;
     row.name.textContent = row.name.title = job.name;
     row.state.textContent = status;
+    const reason = job.status === "failed" ? RillMediaFailure(job.reason) : "";
+    row.reason.textContent = reason;
+    row.reason.hidden = !reason;
     row.operation = action?.toLowerCase();
     row.button.textContent = action || "Wait…";
     row.button.disabled = !action;
@@ -462,8 +473,14 @@ async function inspect() {
   // The user can edit the link or start a download while this is in flight.
   if (inspection !== request) return;
   inspection = null;
+  blockedReason = "";
   if (reply?.ok !== true) {
-    failure(reply, "Couldn’t check qualities. You can still try a download.");
+    // Older native hosts returned this one fixed sign-in message with no code.
+    const code = reply?.error === "The site requires sign-in or verification. Rill only downloads publicly accessible media."
+      ? "media-signin" : reply?.code;
+    const reason = RillMediaFailure(code);
+    if (code === "media-verification" || code === "media-signin") blockedReason = reason;
+    feedback(reason || "Couldn’t check qualities. Check your connection to Rill and try again.");
   } else {
     if (typeof reply.title === "string" && reply.title.trim()) showTitle(reply.title.trim());
     const heights = Array.isArray(reply.heights)
@@ -488,8 +505,10 @@ async function inspect() {
 async function copyLink(url) {
   try {
     await navigator.clipboard.writeText(url);
+    if (source?.url !== url) return;
     feedback("Link copied.", "success");
   } catch {
+    if (source?.url !== url) return;
     address.value = url;
     useSource(readLink(url));
     address.focus();
@@ -646,11 +665,14 @@ byId("switch").addEventListener("click", () => {
 });
 quality.addEventListener("change", () => {
   sent = false;
-  feedback();
+  feedback(blockedReason);
   render();
 });
 byId("retry").addEventListener("click", connect);
 byId("inspect").addEventListener("click", inspect);
+byId("copy-media").addEventListener("click", event => {
+  if (event.isTrusted && !byId("copy-media").hidden && source?.site) void copyLink(source.url);
+});
 byId("download").addEventListener("submit", send);
 
 void loadCapture();

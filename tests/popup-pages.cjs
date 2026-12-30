@@ -226,6 +226,89 @@ async function toolbar(items = [], options = {}) {
   return { ...fixture, state, e, toggle: e["queue-toggle"], refresh: e["queue-refresh"], note: e["queue-note"] };
 }
 
+test("blocked quality checks offer a manual retry, copy link and honest queue feedback", async () => {
+  const url = "https://x.com/news/status/123456789";
+  let inspection = { ok: false, code: "media-verification", error: "PRIVATE helper output" };
+  const p = await popup({ url, bridge: ({ action }) => {
+    if (action === "inspect") return inspection;
+    return { ok: true, queue: true, controls: true, media: true };
+  } });
+  const e = p.elements;
+  assert.match(e["media-note"].textContent, /browser sign-in/);
+  await click(e.inspect);
+  assert.match(e.feedback.textContent, /bot check/);
+  assert.doesNotMatch(e.feedback.textContent, /PRIVATE/);
+  assert.equal(e["inspect-label"].textContent, "Retry check");
+  assert.equal(e["action-label"].textContent, "Queue anyway");
+  assert.ok(!e["copy-media"].hidden && !e.submit.disabled);
+  await click(e["copy-media"], false);
+  assert.deepEqual(p.copies, []);
+  await click(e["copy-media"]);
+  assert.deepEqual(p.copies, [url]);
+  e.quality.value = "audio";
+  e.quality.change();
+  assert.match(e.hint.textContent, /likely blocked/);
+  assert.deepEqual(p.native.map(m => m.action), ["ping", "inspect"]);
+  inspection = { ok: true, heights: [720] };
+  await click(e.inspect);
+  assert.equal(e["action-label"].textContent, "Download in Rill");
+  assert.ok(e["copy-media"].hidden);
+  await e.download.submit({ preventDefault() {} });
+  assert.equal(e["action-label"].textContent, "Added to queue");
+  assert.match(e.hint.textContent, /Downloads/);
+  assert.equal(p.native.filter(m => m.action === "media").length, 1);
+  assert.ok(!p.native.some(m => m.action === "queue"));
+});
+
+test("a legacy verification warning clears on a different link", async () => {
+  const p = await popup({ url: "https://x.com/test/status/123", bridge: ({ action }) => action === "inspect"
+    ? { ok: false, error: "The site requires sign-in or verification. Rill only downloads publicly accessible media." }
+    : { ok: true, media: true } });
+  const e = p.elements;
+  await click(e.inspect);
+  assert.equal(e["action-label"].textContent, "Queue anyway");
+  e.url.value = "https://x.com/test/status/456";
+  e.url.input();
+  assert.ok(e["copy-media"].hidden);
+  assert.equal(e.feedback.textContent, "");
+  assert.equal(e["action-label"].textContent, "Download in Rill");
+});
+
+test("the queue displays only fixed media reasons and clears them when progress resumes", async () => {
+  const job = file("downloading", { error: "PRIVATE", reason: "media-verification" });
+  const p = await toolbar([job]);
+  await click(p.toggle);
+  const reason = p.rows[0].querySelector(".queue-reason");
+  assert.ok(reason.hidden);
+  job.status = "failed";
+  for (const [code, expected] of [
+    ["verification", /bot check/], ["signin", /sign-in/], ["refused", /refused/],
+    ["unavailable", /unavailable/], ["network", /connection/], ["disk", /space/],
+    ["format", /format/], ["tools", /tools/], ["protected", /protected/], ["error", /process/],
+  ]) {
+    job.reason = "media-" + code;
+    await click(p.refresh);
+    assert.ok(!reason.hidden);
+    assert.match(reason.textContent, expected);
+    assert.doesNotMatch(reason.textContent, /PRIVATE/);
+    assert.equal(p.rows[0].querySelector("button").textContent, "Retry");
+  }
+  for (const unknown of ["PRIVATE", "constructor", undefined]) {
+    job.reason = unknown;
+    await click(p.refresh);
+    assert.ok(reason.hidden);
+    assert.equal(reason.textContent, "");
+  }
+  job.reason = "media-network";
+  await click(p.refresh);
+  job.status = "connecting";
+  await click(p.rows[0].querySelector("button"));
+  assert.ok(reason.hidden);
+  assert.equal(reason.textContent, "");
+  assert.deepEqual(p.native.filter(m => m.action === "control"), [{ action: "control", operation: "retry", id: job.id }]);
+  assert.deepEqual(p.messages, [command]);
+});
+
 test("the popup asks for filenames only on a trusted click and clears them on Back", async () => {
   const items = [
     file("downloading", { name: "A & B.zip", speed: 1024 }),

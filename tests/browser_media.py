@@ -117,7 +117,7 @@ chrome.runtime.sendNativeMessage = async (host, request) => {
                     assert "stopped" in states.values()
                 point = controls.click(label)
                 page.mouse.click(*point)
-                controls.box("Sent to Rill", "trigger")
+                controls.box("Added to queue", "trigger")
                 assert OPTIONS in controls.names()
         finally:
             ctx.close()

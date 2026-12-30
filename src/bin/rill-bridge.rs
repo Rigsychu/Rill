@@ -231,12 +231,8 @@ async fn handle(request: Request, store: bool) -> Result<Value> {
             let meta = match tools.inspect(&url).await {
                 Ok(meta) => meta,
                 Err(err) => {
-                    if let Some(reason) = err.downcast_ref::<rill::media::MediaFailure>() {
-                        return Ok(
-                            json!({"ok":false, "code":reason.code, "error":reason.to_string()}),
-                        );
-                    }
-                    return Err(err);
+                    let reason = rill::media::MediaFailure::for_inspection(&err);
+                    return Ok(json!({"ok":false, "code":reason.code, "error":reason.to_string()}));
                 }
             };
             return Ok(

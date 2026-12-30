@@ -170,6 +170,7 @@ progress:indeterminate::-webkit-progress-bar {
   font-variant-numeric: tabular-nums;
 }
 .queue-state { font-weight: 500; color: var(--accent); }
+.queue-reason { grid-column: 1 / -1; color: var(--sub); font-size: 12px; }
 li[data-state=paused] .queue-state, li[data-state=pausing] .queue-state { color: var(--yellow); }
 li[data-state=failed] .queue-state { color: var(--danger); }
 li[data-state=queued] .queue-state { color: var(--sub); }

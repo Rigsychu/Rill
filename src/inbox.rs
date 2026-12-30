@@ -95,6 +95,9 @@ struct QueueRow {
     done: u64,
     total: Option<u64>,
     speed: u64,
+    // Optional for older desktop builds. Never send raw helper diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 // Build a small projection on the queue owner. Never request a full desktop
@@ -121,6 +124,13 @@ pub(crate) fn queue_view(jobs: &[Job], store: bool) -> serde_json::Value {
             done: j.done,
             total: j.total,
             speed: j.speed,
+            reason: (j.status == Status::Failed && j.quality.is_some()).then(|| {
+                j.error
+                    .as_deref()
+                    .and_then(crate::media::failure_code)
+                    .unwrap_or("media-error")
+                    .to_owned()
+            }),
         })
         .collect();
     serde_json::json!(QueueView {
@@ -138,6 +148,9 @@ impl QueueView {
                     (row.status.active()
                         || matches!(row.status, Status::Queued | Status::Paused | Status::Failed))
                         && names::sanitize(&row.name) == row.name
+                        && row.reason.as_deref().is_none_or(|code| {
+                            row.status == Status::Failed && crate::media::known_failure_code(code)
+                        })
                 }),
             "Invalid queue reply"
         );
@@ -798,6 +811,51 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_exposes_only_fixed_media_failure_codes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut job = paused_input(temp.path())
+            .prepare(&Default::default())?
+            .pop()
+            .unwrap();
+        job.status = Status::Failed;
+        job.url = "https://www.youtube.com/watch?v=12345678901".into();
+        job.quality = Some("best".into());
+        job.error = Some("The site requires sign-in or verification. Rill only downloads publicly accessible media.".into());
+        let view = queue_view(std::slice::from_ref(&job), false);
+        assert_eq!(view["items"][0]["reason"], "media-signin");
+        assert!(!view.to_string().contains("sign-in"));
+        let protected = crate::privacy::encode(&view)?;
+        let decoded = QueueView::decode(&protected)?;
+        assert_eq!(serde_json::to_value(decoded)?, view);
+        assert_eq!(
+            queue_view(std::slice::from_ref(&job), true)["items"],
+            json!([])
+        );
+
+        let mut invalid = view;
+        invalid["items"][0]["reason"] = json!("private");
+        assert!(QueueView::decode(&crate::privacy::encode(&invalid)?).is_err());
+        job.error = Some("private path or URL".into());
+        let redacted = queue_view(std::slice::from_ref(&job), false);
+        assert_eq!(redacted["items"][0]["reason"], "media-error");
+        assert!(!redacted.to_string().contains("private"));
+        job.status = Status::Queued;
+        assert!(
+            queue_view(std::slice::from_ref(&job), false)["items"][0]
+                .get("reason")
+                .is_none()
+        );
+        job.status = Status::Failed;
+        job.quality = None;
+        assert!(
+            queue_view(&[job], false)["items"][0]
+                .get("reason")
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn malformed_desktop_rows_cannot_be_relayed() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let jobs = paused_input(temp.path()).prepare(&Default::default())?;
@@ -809,6 +867,7 @@ mod tests {
             ("status", json!("scheduled")),
             ("id", json!(Uuid::nil())),
             ("url", json!("private")),
+            ("reason", json!("media-network")),
         ] {
             let mut malformed = view.clone();
             malformed["items"][0][key] = value;

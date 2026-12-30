@@ -1,5 +1,12 @@
 # Rill releases
 
+## [0.7.1](docs/GUIDE.md#rill-labs)
+
+- This experimental build adds Rill Labs, Download Doctor and deadlines. The optional network experiments start off.
+- Fusion verifies blocks from a local copy, direct links and compatible torrents. Rill LAN shares a selected file with a paired device on a private network.
+- Download recipes save reusable file lists. Instant Play can start supported videos while they download.
+- The extension distinguishes queue acceptance from a finished download and explains sign-in, verification and other media failures. Rill continues to use separate requests without your browser sign-in.
+
 ## [0.7.0](docs/GUIDE.md#installation)
 
 - Rill now runs on Linux and macOS, including Intel and Apple Silicon Macs. These editions use system media tools and keep their own queue and settings in your profile.
