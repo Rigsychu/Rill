@@ -54,7 +54,7 @@ Open Rill and choose **New download** to add a link or torrent. Paste multiple l
 
 Every package includes the full extension. Load it once in Chrome, Edge or Helium from its permanent location. On a Mac, move Rill into Applications first. The separate Chrome Web Store edition excludes YouTube. Use one copy at a time.
 
-1. In Rill, open **Browser extension** and choose **Set up Chrome** (also for Helium) or **Set up Edge instead**. Rill copies the extensions page address and selects the right folder in Explorer.
+1. In Rill, open **Browser extension** and choose **Set up Chrome** (also for Helium) or **Set up Edge instead**. Rill copies the extensions page address and shows the extension folder in your file manager.
 2. Paste the address into your browser and press **Enter**. Turn on **Developer mode**, then drag the selected folder onto the page. You can also choose **Load unpacked** and select the same folder.
 3. Pin Rill and open the toolbar popup. Look for **Connected**. Enable **Download buttons**, choose **YouTube and X** or **All websites**, then refresh the tabs you want to use.
 

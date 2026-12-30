@@ -2,7 +2,6 @@
 //! public library API only. Every fixture is synthetic and lives in a discarded
 //! temporary folder. The only network peer is a loopback listener owned by the
 //! test. No media helper is started and no torrent session is opened.
-#![cfg(windows)]
 
 use std::{
     fs,
@@ -28,6 +27,32 @@ use tempfile::tempdir;
 use uuid::Uuid;
 
 const MAGNET: &str = "magnet:?xt=urn:btih:0123456789012345678901234567890123456789";
+
+// The Unix profile key is shared by downloads and the bridge. Give each
+// integration test its own profile before the Rust runtime starts, without
+// changing the environment of parallel tests or touching a real user's key.
+#[cfg(unix)]
+fn run_in_child(case: &str) -> bool {
+    const MARKER: &str = "RILL_TEST_SAFEGUARD";
+    if std::env::var(MARKER).as_deref() == Ok(case) {
+        return false;
+    }
+    let profile = tempdir().unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", case, "--nocapture"])
+        .env(MARKER, case)
+        .env("RILL_DATA_DIR", profile.path())
+        .env("RILL_TORRENT_NO_DHT", "1")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success() && profile.path().join("queue.key").is_file(),
+        "{case} failed in its temporary profile\n{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    true
+}
 
 /// Sorted entry names. Staging folders are the hidden `.rill-<job id>` ones.
 fn names(dir: &Path) -> Vec<String> {
@@ -212,6 +237,10 @@ fn link(url: &str, folder: &Path) -> Add {
 
 #[test]
 fn jobs_stage_privately_and_publish_only_their_own_finished_file() {
+    #[cfg(unix)]
+    if run_in_child("jobs_stage_privately_and_publish_only_their_own_finished_file") {
+        return;
+    }
     let base = tempdir().unwrap();
     let folder = base.path().join("downloads");
     let settings = Settings::default();
@@ -295,6 +324,10 @@ fn jobs_stage_privately_and_publish_only_their_own_finished_file() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupted_transfer_resumes_verifies_and_publishes_beside_an_existing_file() {
+    #[cfg(unix)]
+    if run_in_child("interrupted_transfer_resumes_verifies_and_publishes_beside_an_existing_file") {
+        return;
+    }
     let base = tempdir().unwrap();
     let (data, folder) = (base.path().join("state"), base.path().join("downloads"));
     fs::create_dir(&folder).unwrap();
@@ -333,10 +366,27 @@ async fn interrupted_transfer_resumes_verifies_and_publishes_beside_an_existing_
         "{ranges:?}"
     );
 
+    #[cfg(windows)]
     if done.note.is_none() {
         let mut zone = saved.clone().into_os_string();
         zone.push(":Zone.Identifier");
         assert!(fs::read_to_string(zone).unwrap().contains("ZoneId=3"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&saved).unwrap().permissions().mode() & 0o111,
+            0
+        );
+        assert_eq!(
+            fs::metadata(rill::app_dir().unwrap().join("queue.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
     }
 
     // The staging folder goes once the completion is committed to the queue.
@@ -354,6 +404,10 @@ async fn interrupted_transfer_resumes_verifies_and_publishes_beside_an_existing_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_transfers_publish_nothing_and_keep_no_unusable_bytes() {
+    #[cfg(unix)]
+    if run_in_child("failed_transfers_publish_nothing_and_keep_no_unusable_bytes") {
+        return;
+    }
     let base = tempdir().unwrap();
     let (data, folder) = (base.path().join("state"), base.path().join("downloads"));
     fs::create_dir(&folder).unwrap();
@@ -417,6 +471,10 @@ fn ticket(preview: &Value) -> Uuid {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn torrent_upload_stays_off_until_a_confirmed_torrent_enables_it() {
+    #[cfg(unix)]
+    if run_in_child("torrent_upload_stays_off_until_a_confirmed_torrent_enables_it") {
+        return;
+    }
     let base = tempdir().unwrap();
     let (data, folder) = (base.path().join("state"), base.path().join("downloads"));
     let picked = base.path().join("picked");
@@ -559,6 +617,10 @@ async fn torrent_upload_stays_off_until_a_confirmed_torrent_enables_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn engine_keeps_settings_limits_and_batches_within_their_bounds() {
+    #[cfg(unix)]
+    if run_in_child("engine_keeps_settings_limits_and_batches_within_their_bounds") {
+        return;
+    }
     let base = tempdir().unwrap();
     let (data, folder) = (base.path().join("state"), base.path().join("downloads"));
     let Some((service, settings)) = start(&data, &folder, 3).await else {
@@ -651,7 +713,7 @@ async fn engine_keeps_settings_limits_and_batches_within_their_bounds() {
 }
 
 #[tokio::test]
-async fn media_jobs_need_a_supported_page_and_the_bundled_tools() {
+async fn media_jobs_need_a_supported_page_and_local_tools() {
     let base = tempdir().unwrap();
     let settings = Settings::default();
     let request = |url: &str, quality: Option<&str>| {
@@ -692,7 +754,13 @@ async fn media_jobs_need_a_supported_page_and_the_bundled_tools() {
         }
         None => {
             let error = media::Tools::required().err().unwrap().to_string();
+            #[cfg(windows)]
             assert!(error.contains("Media tools are missing"), "{error}");
+            #[cfg(unix)]
+            assert!(
+                error.contains("yt-dlp") && error.contains("FFmpeg"),
+                "{error}"
+            );
         }
     }
     assert!(names(base.path()).is_empty());

@@ -234,10 +234,10 @@ Use a native Rust toolchain, Python 3.11 or newer and Node.js 22 or newer. The [
 ```sh
 sudo apt install build-essential cmake pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
     libayatana-appindicator3-dev libxdo-dev libssl-dev libdbus-1-dev libwayland-dev \
-    libxkbcommon-dev librsvg2-bin dbus-x11 desktop-file-utils dpkg-dev xvfb xauth unzip
+    libxkbcommon-dev librsvg2-bin dbus-x11 desktop-file-utils dpkg-dev xvfb xauth openbox x11-utils unzip
 ```
 
-On macOS install the Xcode Command Line Tools and `librsvg` for the app icon. Use the native toolchain for the Mac architecture you want to distribute. Then run the following commands from the repository root.
+On macOS install the Xcode Command Line Tools and either `librsvg` or the `resvg` command for the app icon. Use the native toolchain for the Mac architecture you want to distribute. Then run the following commands from the repository root.
 
 ```sh
 npm ci --ignore-scripts
@@ -246,13 +246,12 @@ cargo test --locked --all-targets
 node --test tests/*.cjs
 python3 tests/native_desktop.py
 python3 tests/native_bridge.py
-python3 tests/test_queue.py
-python3 tests/torrent_selection.py
+RILL_TORRENT_NO_DHT=1 python3 tests/native_transfers.py
 python3 scripts/package_unix.py
-python3 tests/native_package.py
+python3 tests/native_package.py --desktop
 ```
 
-The desktop tests require a graphical session. On a headless Linux machine, prefix each desktop and browser-host command with `dbus-run-session -- xvfb-run -a`. The installer and matching ZIP appear in `dist`. Package tests verify the executable permissions, bridge registration, updater extraction, rollback and replacement in temporary folders. Run `python3 tests/media.py` with media tools installed for generated local clips.
+The desktop tests require a graphical session. On a headless Linux machine, use the native build recipe to start Xvfb and Openbox for window sizing tests. The browser-host and packaged app tests can use `dbus-run-session -- xvfb-run -a` as a prefix. The installer and matching ZIP appear in `dist`. The `--desktop` option runs a download through the packaged bridge and app. Package tests also verify the executable permissions, bridge registration, updater extraction, rollback and replacement in temporary folders. Run `python3 tests/media.py` with media tools installed for generated local clips.
 
 ### Windows builds
 

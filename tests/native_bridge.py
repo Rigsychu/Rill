@@ -2,6 +2,7 @@
 
 Run with no argument for the debug desktop lifecycle test. Pass a directory
 containing Rill and rill-bridge for registration and packaged host checks.
+Append --desktop to exercise cold start and downloading in the packaged app.
 """
 
 import base64
@@ -108,14 +109,14 @@ def registration(folder, env, config):
     print("Verified private browser registration, upgrade, host ping and cleanup", version)
 
 
-def handoff(root, env, origin):
+def handoff(root, env, origin, binaries):
     state = Path(env["RILL_DATA_DIR"])
     files = root / "downloads"
     files.mkdir()
-    settings = dict(folder=str(files), retries=0, tray=True, keep_awake=False, notifications=False)
+    # A release build must create the WebView even when started by the bridge.
+    settings = dict(folder=str(files), retries=0, tray=False, keep_awake=False, notifications=False)
     queue = state / "queue.json"
     queue.write_text(json.dumps({"settings": settings, "jobs": []}), "utf-8")
-    binaries = ROOT / "target/debug"
     folder = root / "slow startup"
     folder.mkdir()
     bridge = shutil.copy2(binaries / "rill-bridge", folder / "rill-bridge")
@@ -195,9 +196,9 @@ def main():
         if sys.platform == "darwin":
             config = home / "Library/Application Support"
         registration(folder, env, config)
-        if debug:
+        if debug or sys.argv[2:] == ["--desktop"]:
             with fixture() as origin:
-                handoff(root, env, origin)
+                handoff(root, env, origin, folder)
 
 
 if __name__ == "__main__":

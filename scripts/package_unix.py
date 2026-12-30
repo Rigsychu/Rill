@@ -74,12 +74,16 @@ def populate(bin_dir, resources, target, label):
 def mac_icon(tmp: Path, dest: Path):
     icons = tmp / "Rill.iconset"
     icons.mkdir()
+    resvg = shutil.which("resvg")
     for points in (16, 32, 128, 256, 512):
         for scale in (1, 2):
             suffix = "@2x" if scale == 2 else ""
             out = icons / f"icon_{points}x{points}{suffix}.png"
             pixels = str(points * scale)
-            run("rsvg-convert", "-w", pixels, "-h", pixels, "-o", out, ROOT / "assets/rill.svg")
+            if resvg:
+                run(resvg, "-w", pixels, "-h", pixels, ROOT / "assets/rill.svg", out)
+            else:
+                run("rsvg-convert", "-w", pixels, "-h", pixels, "-o", out, ROOT / "assets/rill.svg")
     run("iconutil", "-c", "icns", icons, "-o", dest)
 
 

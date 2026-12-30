@@ -75,7 +75,9 @@ def main():
                 assert (installed / name).read_bytes() == (bins / name).read_bytes()
                 assert "not found" not in sp.check_output(["ldd", installed / name], text=True)
             run(sys.executable, "tests/native_bridge.py", installed)
-        run(sys.executable, "tests/native_bridge.py", bins)
+        # A display is optional when verifying archives on a headless builder.
+        desktop = ["--desktop"] if sys.argv[1:] == ["--desktop"] else []
+        run(sys.executable, "tests/native_bridge.py", bins, *desktop)
         ext = (app / "Contents/Resources" if mac else bins) / "extension/manifest.json"
         assert json.loads(ext.read_text("utf-8"))["version"] == VERSION
     run("cargo", "test", "--locked", "--lib", "update::tests::local_release_matches_updater",
