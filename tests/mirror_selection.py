@@ -81,44 +81,88 @@ class Tests(queue.QueueTests):
             self.assertEqual((result["matched_mirrors"], result["sha256"]), (2, DIGEST))
 
     def test_two_inflight_failures_retire_one_source_and_keep_both_prefixes(self):
+        self.check_recovery(assist=False)
+
+    def test_slow_mirror_replacement_lends_only_an_unwritten_suffix(self):
+        self.check_recovery(assist=True)
+
+    def check_recovery(self, assist):
         with fixture() as broken, fixture() as healthy:
             self.configure(connections=6, retries=0)
             release = threading.Event()
+            helper = threading.Event()
+            gate = threading.Lock()
+            failed_ends = set()
+            slowed = None
             prefix = 384 * 1024
 
             def serve(request):
+                nonlocal slowed
                 start, end = offsets(request)
                 if end - start <= 4096:
                     return
                 if request.server is broken:
+                    with gate:
+                        failed_ends.add(end)
                     begin(request, start, end)
                     request.wfile.write(DATA[start:start + prefix])
                     release.wait(10)
                     return True  # Close with a short body on both connections.
                 release.wait(10)
+                if assist:
+                    # Hold one replacement open long enough to qualify for
+                    # help. A later request can share its end, never its start.
+                    with gate:
+                        slow = end in failed_ends and slowed is None
+                        if slow:
+                            slowed = (start, end)
+                        elif slowed and end == slowed[1] and start > slowed[0]:
+                            helper.set()
+                    if slow:
+                        begin(request, start, end)
+                        cursor = start
+                        for _ in range(24):
+                            stop = min(cursor + 128 * 1024, end + 1)
+                            request.wfile.write(DATA[cursor:stop])
+                            cursor = stop
+                            if helper.wait(0.25) or cursor == end + 1:
+                                break
+                        request.wfile.write(DATA[cursor:end + 1])
+                        return True
                 return body(request, DATA, tag=TAG)
 
             for server in (self.origin, broken, healthy):
                 server.before_request = serve
             try:
+                # A configured cap disables adaptive splitting for the
+                # exact-request-count case, even on a busy test host.
                 job, = self.add(PATH, mirrors=[broken.base_url + PATH, healthy.base_url + PATH],
-                                sha256=DIGEST)
+                                sha256=DIGEST, speed_limit=0 if assist else 64 * MIB)
                 # Only the broken source has sent any data. More than one
                 # prefix proves both its requests made progress before failure.
                 self.wait_job(job, "downloading", min_done=prefix + 1)
                 self.assertEqual(len(large(broken)), 2)
             finally:
                 release.set()
+            if assist:
+                self.assertTrue(helper.wait(8), "No helper for the slow replacement")
             result = self.completed(job, SIZE)
             self.assertEqual(result["sha256"], DIGEST)
             self.assertEqual(len(large(broken)), 2, "A retired mirror got another request")
             survivors = large(self.origin) + large(healthy)
+            helpers = 0
             for failed in large(broken):
                 start, end = map(int, failed["range"][6:].split("-"))
                 replacements = [r for r in survivors if r["range"].endswith(f"-{end}")]
-                self.assertEqual(len(replacements), 1)
-                resumed = int(replacements[0]["range"][6:].split("-")[0])
-                self.assertTrue(start < resumed <= start + prefix, (failed, replacements))
+                if not assist:
+                    self.assertEqual(len(replacements), 1, (failed, replacements))
+                starts = [int(r["range"][6:].split("-")[0]) for r in replacements]
+                self.assertEqual(len(set(starts)), len(starts), (failed, replacements))
+                self.assertTrue(all(start < s <= end for s in starts), (failed, replacements))
+                self.assertEqual(sum(s <= start + prefix for s in starts), 1, (failed, replacements))
+                helpers += len(starts) - 1
+            self.assertEqual(helpers > 0, assist)
+            self.assertLessEqual(helpers, result["assists"])
 
 
 def load_tests(loader, tests, pattern):

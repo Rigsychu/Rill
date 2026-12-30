@@ -112,8 +112,17 @@ jobs:
             python3 tests/native_bridge.py
           fi
       - name: Transfer, restart, limits and torrent tests
+        id: transfers
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 -u tests/native_transfers.py
+        shell: bash
+        run: python3 -u tests/native_transfers.py 2>&1 | tee transfer-tests.log
+      - name: Retain failed transfer output while the installer builds
+        if: failure() && steps.transfers.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: transfer-tests-${{ matrix.os }}-${{ github.run_attempt }}
+          path: transfer-tests.log
+          retention-days: 2
       - name: Prepare Intel Mac test and icon tools
         if: "!cancelled() && steps.build.outcome == 'success' && runner.os == 'macOS' && matrix.arch == 'x86_64'"
         shell: bash
