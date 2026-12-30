@@ -136,7 +136,7 @@ When one range slows down and no speed cap is active, a free connection can take
 
 ## How Rill compares
 
-Choosing a download manager often comes down to what happens when a transfer slows down or a file needs repair. These examples compare documented features with workflows you can try in Rill's experimental 0.7.1 build. They aren't speed rankings or claims of exclusivity.
+Choosing a download manager often comes down to what happens when a transfer slows down or a file needs repair. These examples compare documented features with workflows you can try in Rill 0.7.2. They aren't speed rankings or claims of exclusivity.
 
 | Familiar feature | What you can do in Rill |
 | --- | --- |
@@ -146,7 +146,7 @@ Choosing a download manager often comes down to what happens when a transfer slo
 
 ## Rill Labs
 
-The features in this section are available in the development build after 0.7.0. Open **… → Rill Labs** to change the optional experiments. All start off. Compare the result on your own transfers with **right-click → Download Doctor**. A server can impose a fixed speed limit regardless of connection count.
+The features in this section are available in Rill 0.7.2. Open **… → Rill Labs** to change the optional experiments. All start off. Compare the result on your own transfers with **right-click → Download Doctor**. A server can impose a fixed speed limit regardless of connection count.
 
 | Control | What changes |
 | --- | --- |
@@ -246,7 +246,7 @@ Right-click the Rill toolbar icon and check **Keep next download in Chrome** to 
 
 ## Video, playlists, audio and GIFs
 
-If **Check qualities** reports a sign-in or bot check, the site requested verification from Rill's media tool. Your browser can still be signed in, because Rill's media tool makes its own requests. For YouTube, click **Use my YouTube sign-in** where the blocked check appears, or turn on the same switch in the bundled extension's popup. Answer the browser's prompt and Rill checks the video again. The extension then passes this browser's YouTube cookies to Rill on this computer for YouTube videos you send. Rill keeps them protected for your account for up to 30 days and uses them only for YouTube. Downloads then count as activity on your Google account, so avoid bulk use. Turn the switch off to revoke the permission and delete the saved copy. See the [privacy notice](PRIVACY.md). For other sites, retry later or use the site's own download option where available.
+If **Check qualities** reports a sign-in or bot check, the site requested verification from Rill's media tool. Your browser can still be signed in. Rill does not copy browser cookies. Retry later or use the site's own download option where available.
 
 With **Download buttons** enabled, hover over a video or photo on X, or a YouTube video. Click **Download** to send it straight to the queue. For YouTube or X videos, the main button selects the best available quality. Click the arrow next to it for resolutions, GIF or audio. You can choose **All websites** to include direct public images and videos on other HTTP and HTTPS pages. Chrome asks before granting that wider access. Refresh tabs after enabling. Buttons skip small icons and embedded frames. Generic pages need a direct file address, so a player using a `blob:` stream may have no button.
 

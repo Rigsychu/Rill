@@ -254,16 +254,10 @@
   const inspect = make(check, "button", "inspect", "Check qualities");
   const copy = make(check, "button", "copy", "Copy link");
   copy.hidden = true;
-  // Bundled YouTube only. Opens the extension's own consent window.
-  const signIn = typeof RILL_STORE_BUILD === "undefined" && youtube
-    ? make(panel, "button", "manual sign-in", "Use my YouTube sign-in") : null;
-  if (signIn) signIn.hidden = true;
   const qualities = make(panel, "div", "qualities");
   qualities.id = "rill-qualities";
   inspect.setAttribute("aria-controls", qualities.id);
-  const publicNote = make(panel, "small", "public-note", typeof RILL_STORE_BUILD === "undefined"
-    ? "Public videos only, unless you turn on your browser sign-in for YouTube in the Rill extension."
-    : "Public videos only. Rill doesn’t use your browser sign-in.");
+  const publicNote = make(panel, "small", "public-note", "Public videos only. Rill doesn’t use your browser sign-in.");
   const feedback = make(panel, "div", "status");
   feedback.setAttribute("role", "status");
   feedback.setAttribute("aria-live", "polite");
@@ -294,10 +288,8 @@
     }
     if (code) {
       const reason = code === "media-verification" ? "a bot check" : "sign-in or verification";
-      const text = "Likely blocked. The site requested " + reason + " from Rill. " +
-        (typeof RILL_STORE_BUILD === "undefined"
-          ? "For YouTube, turn on your browser sign-in in the Rill extension and try again, or use the site’s download option."
-          : "Your browser sign-in doesn’t apply. Use the site’s download option if available.");
+      const text = "Likely blocked. The site requested " + reason + " from Rill. Your browser sign-in doesn’t apply. " +
+        "Use the site’s download option if available.";
       warnings.set(url, { text, timer: setTimeout(() => setWarning(url), 3 * 60 * 1000) });
     }
     for (const target of targets.values()) {
@@ -378,7 +370,6 @@
     const transfer = transfers.get(current.url);
     const warning = warnings.get(current.url);
     notice.hidden = copy.hidden = !warning;
-    if (signIn) signIn.hidden = !warning;
     if (notice.textContent !== (warning?.text || "")) notice.textContent = warning?.text || "";
     publicNote.hidden = !!warning;
     const checkLabel = warning ? "Retry check" : "Check qualities";
@@ -499,21 +490,6 @@
     } catch {
       if (current === session && session.copying === attempt) report("Copy this link manually. " + session.url);
     }
-  }
-
-  // The grant needs a click in an extension window. This page only asks the
-  // worker to open it, then checks again once the preference turns on.
-  async function askSignIn(session) {
-    const reply = await request({ type: "rill-session" });
-    if (current !== session) return;
-    if (reply?.ok !== true) return report(errorText(reply) || "Open the Rill extension and turn on “Use my YouTube sign-in”.", "error");
-    if (reply.enabled) signedIn();
-    else report("Answer the Rill window that just opened.");
-  }
-
-  function signedIn() {
-    for (const url of [...warnings.keys()]) setWarning(url);
-    if (current && !current.checking) void checkQualities();
   }
 
   let frame = 0;
@@ -657,8 +633,6 @@
     }
     if (button === copy) {
       if (current?.url === fresh && !current.checking && warnings.has(fresh)) void copyLink(current);
-    } else if (signIn && button === signIn) {
-      if (current?.url === fresh && !current.checking && warnings.has(fresh)) void askSignIn(current);
     } else if (button === manual) {
       // Only the revalidated, public post/watch URL can reach the optional
       // confirmation dialog. No automatic launch or clipboard access.
@@ -772,8 +746,6 @@
   document.addEventListener("fullscreenchange", schedule, { signal });
   const preferences = chrome.storage.local.onChanged;
   function disable(changed) {
-    if (typeof RILL_STORE_BUILD === "undefined" && youtube && changed.youtubeSession?.newValue === true &&
-        warnings.size) signedIn();
     if (changed.pageButtons?.newValue !== false) return;
     listeners.abort();
     preferences.removeListener(disable);

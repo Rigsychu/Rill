@@ -135,10 +135,7 @@ kbd {
 #open { flex-grow: 1.5; background: var(--button); border-color: transparent; color: var(--button-text); }
 #open:hover { background: var(--button-hover); box-shadow: 0 0 0 4px var(--tint-hover); }
 #open:active { background: var(--button); box-shadow: 0 0 0 2px var(--tint-hover); }
-#status, #consent-status { margin-top: 12px; color: var(--muted); }
-#consent { margin-top: 14px; }
-#enable { flex-grow: 1; background: var(--button); border-color: transparent; color: var(--button-text); }
-#enable:hover { background: var(--button-hover); box-shadow: 0 0 0 4px var(--tint-hover); }
+#status { margin-top: 12px; color: var(--muted); }
 @media (prefers-reduced-motion: no-preference) {
   button, textarea { transition: background-color .14s, border-color .14s, box-shadow .18s; }
 }

@@ -1,9 +1,6 @@
 //! One Chrome Native Messaging frame per call. Lengths count UTF-8 payload bytes.
 
-use crate::{
-    links,
-    media::session::{self, Cookie},
-};
+use crate::links;
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -120,19 +117,10 @@ pub enum Request {
         quality: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery: Option<Uuid>,
-        /// Opt-in YouTube cookies. The native host saves them protected and
-        /// never forwards them to the desktop inbox.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session: Option<Vec<Cookie>>,
     },
     Inspect {
         url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session: Option<Vec<Cookie>>,
     },
-    /// Delete the saved browser sign-in when the user turns it off.
-    #[serde(deserialize_with = "empty_fields")]
-    Forget,
 }
 
 fn is_zero(count: &usize) -> bool {
@@ -192,19 +180,10 @@ impl Request {
                     }
                 });
             }
-            Self::Inspect { url, session } => session::clean(url.trim(), session),
             Self::Media {
-                url,
-                session,
-                delivery,
-                ..
-            } => {
-                session::clean(url.trim(), session);
-                if let Some(id) = delivery {
-                    ensure!(valid_job_id(*id), "Invalid delivery ID");
-                }
+                delivery: Some(id), ..
             }
-            Self::Asset {
+            | Self::Asset {
                 delivery: Some(id), ..
             }
             | Self::Receipt { delivery: id } => ensure!(valid_job_id(*id), "Invalid delivery ID"),
@@ -219,7 +198,7 @@ impl Request {
             Self::Add { url }
             | Self::Asset { url, .. }
             | Self::Media { url, .. }
-            | Self::Inspect { url, .. } => excluded(url),
+            | Self::Inspect { url } => excluded(url),
             Self::ReviewLinks { urls, .. } => urls.iter().any(|url| excluded(url)),
             Self::Capture {
                 url,
@@ -369,58 +348,6 @@ mod tests {
 
     fn read_value(value: Value) -> Result<Request> {
         read(&frame(&serde_json::to_vec(&value).unwrap())[..])
-    }
-
-    #[test]
-    fn browser_sign_in_is_accepted_only_for_youtube_media_and_is_never_printed() -> Result<()> {
-        let cookie = |domain: &str| json!({"domain":domain,"name":"SID","value":"private-token","path":"/","secure":true});
-        let video = "https://www.youtube.com/watch?v=abCD12_34-x";
-        let kept = |request: Value| -> Result<usize> {
-            let request = read_value(request)?;
-            assert!(!format!("{request:?}").contains("private-token"));
-            Ok(match request {
-                Request::Media { session, .. } | Request::Inspect { session, .. } => {
-                    session.map_or(0, |cookies| cookies.len())
-                }
-                _ => panic!(),
-            })
-        };
-        let session = json!([
-            cookie(".youtube.com"),
-            cookie(".google.com"),
-            cookie("www.youtube.com")
-        ]);
-        assert_eq!(
-            kept(json!({"action":"media","url":video,"quality":"best","session":session}))?,
-            2
-        );
-        assert_eq!(
-            kept(json!({"action":"inspect","url":video,"session":session}))?,
-            2
-        );
-        assert_eq!(
-            kept(json!({"action":"inspect","url":"https://x.com/a/status/1","session":session}))?,
-            0
-        );
-        assert_eq!(
-            kept(json!({"action":"inspect","url":video,"session":[]}))?,
-            0
-        );
-        assert!(matches!(
-            read_value(json!({"action":"forget"}))?,
-            Request::Forget
-        ));
-        for bad in [
-            json!({"action":"forget","url":video}),
-            json!({"action":"add","url":video,"session":session}),
-            json!({"action":"capture","url":video,"session":session}),
-            json!({"action":"inspect","url":video,"session":[{"domain":".youtube.com","name":"SID","value":"private-token","path":"/","secure":true,"extra":1}]}),
-            json!({"action":"inspect","url":video,"session":"private-token"}),
-        ] {
-            let error = read_value(bad).unwrap_err();
-            assert!(!format!("{error:#}").contains("private-token"));
-        }
-        Ok(())
     }
 
     #[test]

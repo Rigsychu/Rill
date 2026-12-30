@@ -15,18 +15,13 @@ async function buildStore() {
     throw new Error("Run npm ci --ignore-scripts before building the Store edition.");
   const manifest = JSON.parse(read("manifest.json"));
   delete manifest.key;
-  // The optional YouTube sign-in is a bundled-only feature.
-  delete manifest.optional_permissions;
   manifest.optional_host_permissions = manifest.optional_host_permissions.filter((origin) =>
     ["https://*/*", "http://*/*"].includes(origin) || /^https:\/\/(?:www\.)?(?:x|twitter)\.com\/\*$/.test(origin));
   manifest.description = "Send files, images and X posts to Rill. Check progress, pause, resume or retry from your toolbar.";
   const result = {
     "manifest.json": JSON.stringify(manifest, null, 2) + "\n",
-    "popup.html": read("popup.html").replaceAll("YouTube and X", "X and Twitter")
-      .replace(/[ \t]*<!-- bundled-only -->[\s\S]*?<!-- \/bundled-only -->\r?\n/g, ""),
+    "popup.html": read("popup.html").replaceAll("YouTube and X", "X and Twitter"),
   };
-  if (/cookies/i.test(result["manifest.json"]) || /session-row|bundled-only/.test(result["popup.html"]))
-    throw new Error("Bundled-only sign-in retained in the Store edition");
   for (const name of ["capture.js", "routes.js", "worker.js", "popup.js", "page-controls.js", "page-media.js", "hover.js"]) {
     const input = read(name);
     if (!input.includes("RILL_STORE_BUILD")) throw new Error("Missing edition check in " + name);
@@ -41,7 +36,7 @@ async function buildStore() {
   // Block regressions that put player support or a dead edition flag in the
   // upload. Domain names in the explicit exclusion filters are intentional.
   for (const [name, source] of Object.entries(result)) {
-    if (/RILL_STORE_BUILD|YouTube|RillSession\.|\.cookies\b|youtubePlayer|youtubeUrl|yt-navigate-finish|ytd-reel-|\/watch\?v=|\/shorts\//.test(source))
+    if (/RILL_STORE_BUILD|YouTube|youtubePlayer|youtubeUrl|yt-navigate-finish|ytd-reel-|\/watch\?v=|\/shorts\//.test(source))
       throw new Error("Bundled-only feature retained in " + name);
   }
   return result;

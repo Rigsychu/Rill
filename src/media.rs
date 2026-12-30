@@ -25,7 +25,6 @@ mod edit;
 #[cfg(windows)]
 mod integrity;
 mod playlist;
-pub mod session;
 #[cfg(unix)]
 mod system;
 pub use edit::Options;
@@ -246,13 +245,6 @@ impl Tools {
         cmd.args(["--no-playlist", "--playlist-items", "1"]);
         cmd
     }
-    /// Add the opt-in YouTube sign-in before the URL arguments. Keep the
-    /// returned guard until the helper exits. Dropping it deletes the file.
-    fn sign_in(cmd: &mut Command, url: &str) -> Option<session::Jar> {
-        let jar = session::Jar::for_url(url)?;
-        cmd.arg("--cookies").arg(&jar.path);
-        Some(jar)
-    }
     pub async fn inspect(&self, url: &str) -> Result<quality::Metadata> {
         ensure!(
             quality::supported(url),
@@ -263,7 +255,6 @@ impl Tools {
     async fn metadata(&self, url: &str) -> Result<quality::Metadata> {
         self.verify().await?;
         let mut cmd = self.extractor();
-        let _jar = Self::sign_in(&mut cmd, url);
         cmd.args([
             "--dump-single-json",
             "--skip-download",
@@ -305,7 +296,6 @@ impl Tools {
         self.verify().await?;
         let folder = job.temp();
         let mut cmd = self.extractor();
-        let _jar = Self::sign_in(&mut cmd, &job.url);
         cmd.current_dir(&folder)
             .args([
                 "--no-simulate",
@@ -711,8 +701,8 @@ impl std::fmt::Display for MediaFailure {
 }
 impl std::error::Error for MediaFailure {}
 
-const VERIFY: &str = "The site requires sign-in or verification. For YouTube, turn on “Use my YouTube sign-in” in the Rill browser extension, then send the video again.";
-const BOT_CHECK: &str = "YouTube requested a bot check. Turn on “Use my YouTube sign-in” in the Rill browser extension, then send the video again from YouTube.";
+const VERIFY: &str = "The site requires sign-in or verification. Rill only downloads publicly accessible media and doesn’t use your browser sign-in.";
+const BOT_CHECK: &str = "YouTube requested a bot check. Rill doesn’t use your browser sign-in. Try again later or use YouTube’s own download option if available.";
 const REFUSED: &str = "The site refused the media request. Try again later.";
 const UNAVAILABLE: &str = "This video is unavailable or the post has no accessible video.";
 const FORMAT: &str = "That format is unavailable. Check qualities or try Best available.";
@@ -733,15 +723,6 @@ const MISSING_TOOLS: &str =
 const REASONS: &[(&str, &str)] = &[
     (BOT_CHECK, "media-verification"),
     (VERIFY, "media-signin"),
-    // Messages saved in the queue by Rill 0.7.1.
-    (
-        "YouTube requested a bot check. Rill doesn’t use your browser sign-in. Try again later or use YouTube’s own download option if available.",
-        "media-verification",
-    ),
-    (
-        "The site requires sign-in or verification. Rill only downloads publicly accessible media and doesn’t use your browser sign-in.",
-        "media-signin",
-    ),
     (
         "The site requires sign-in or verification. Rill only downloads publicly accessible media.",
         "media-signin",
@@ -1251,9 +1232,6 @@ mod tests {
     fn titles_cannot_control_output_type_or_path() {
         assert_eq!(output_name("A / B", "gif"), "A  -  B.gif");
         assert!(output_name(&"a".repeat(400), "m4a").ends_with(".m4a"));
-        assert_eq!(
-            failure(b"Sign in at https://user:pass@example.test"),
-            VERIFY
-        );
+        assert!(failure(b"Sign in at https://user:pass@example.test").contains("publicly"));
     }
 }

@@ -27,12 +27,6 @@ test.before(async () => {
   const manifest = JSON.parse(store("manifest.json"));
   assert.equal(manifest.key, undefined);
   assert.ok(JSON.parse(local("manifest.json")).key);
-  // The Store edition has no browser sign-in: no permission, switch or code.
-  assert.equal(manifest.optional_permissions, undefined);
-  assert.deepEqual(JSON.parse(local("manifest.json")).optional_permissions, ["cookies"]);
-  for (const name of ["routes.js", "popup.js", "page-controls.js", "worker.js", "popup.html", "manifest.json"])
-    assert.doesNotMatch(store(name), /cookies|youtubeSession|session-row/i, name);
-  assert.match(store("routes.js"), /const RillSession = null;/);
   assert.deepEqual(manifest.optional_host_permissions, ["https://x.com/*", "https://twitter.com/*",
     "https://www.x.com/*", "https://www.twitter.com/*", "https://*/*", "http://*/*"]);
 });

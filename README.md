@@ -28,7 +28,7 @@
 
 ![Rill 0.6.1 in Obsidian with Outline icons, a speed graph and the selected file’s eight connections](docs/images/queue.png)
 
-**New in [Rill 0.7.0](CHANGELOG.md)** · The same queue, parallel downloads, torrents and browser extension now run on Linux and macOS. Long transfers share connections more fairly, torrent speeds follow the bytes received, and Chrome waits for confirmation when Rill starts slowly.
+**New in [Rill 0.7.2](CHANGELOG.md)** ? Paste Base64-encoded magnets directly, try extra trackers for stalled public magnets and choose a Gaming mode preset to keep other apps responsive.
 
 Already using Rill on Windows? In 0.6.1 or later, choose **Check for updates** in the left sidebar. Pause or finish active and queued downloads, then choose **Update and restart**. Read earlier changes offline in **More actions → Changelog**.
 
@@ -38,7 +38,7 @@ Already using Rill on Windows? In 0.6.1 or later, choose **Check for updates** i
 
 **In our [repair test](tests/fusion_transfer.py), Rill downloaded just one 64 KiB block** to fix a damaged file. It reused all seven intact blocks, verified the new copy and left the original untouched.
 
-The features pictured above and listed below are in the **experimental 0.7.1 build**. Network experiments are off by default. If you're using **0.7.0**, you can already [refresh an expired link](docs/GUIDE.md#transfer-settings-and-recovery) without losing compatible partial data and [start five downloads together](docs/GUIDE.md#start-five-downloads-together) with a shared connection budget per server.
+The features pictured above and listed below are in **Rill 0.7.2**. Network experiments are off by default. If you're using **0.7.0**, you can already [refresh an expired link](docs/GUIDE.md#transfer-settings-and-recovery) without losing compatible partial data and [start five downloads together](docs/GUIDE.md#start-five-downloads-together) with a shared connection budget per server.
 
 | When you want to… | Try this in Rill |
 | --- | --- |
@@ -125,7 +125,7 @@ Every package includes the full extension. Load it once in Chrome, Edge or Heliu
 
 Rill starts with eight parallel range requests shared by files on the same site and three simultaneous files. Parallel transfers and resume depend on the server’s range support and file version. The queue waits through network outages detected by your system and resumes when connectivity returns. Each batch has one completion summary.
 
-In experimental 0.7.1, open **… → [Download recipes](docs/GUIDE.md#play-repeat-or-share)** to save a recurring list with checksums, folders and optional verified ZIP extraction. To send a file directly to a nearby computer, choose **… → [Rill LAN](docs/GUIDE.md#play-repeat-or-share)** and share a private, 30-minute invitation.
+In Rill 0.7.2, open **… → [Download recipes](docs/GUIDE.md#play-repeat-or-share)** to save a recurring list with checksums, folders and optional verified ZIP extraction. To send a file directly to a nearby computer, choose **… → [Rill LAN](docs/GUIDE.md#play-repeat-or-share)** and share a private, 30-minute invitation.
 
 ## Videos and playlists
 
@@ -147,8 +147,8 @@ Open **Settings → Appearance**. New installations start with Obsidian and **Ou
 
 ## Privacy and limits
 
-- The extension talks to the local Rill app through native messaging. It sends the addresses needed for a handoff. It does not import authorization headers. It reads browser cookies only if you turn on **Use my YouTube sign-in** in the bundled extension, and then only YouTube cookies for YouTube videos you send to Rill. Other links that rely on a signed-in session can fail.
-- Media tools support public videos, YouTube playlists and X posts. Available resolutions depend on the source. Protected media and live broadcasts are unsupported. Sign-in-only content is unsupported except for YouTube with the optional sign-in. Only download and share material you have permission to use.
+- The extension talks to the local Rill app through native messaging. It sends the addresses needed for a handoff. It does not import browser cookies or authorization headers. Links that rely on a signed-in session can fail.
+- Media tools support public videos, YouTube playlists and X posts. Available resolutions depend on the source. Protected media, live broadcasts and sign-in-only content are unsupported. Only download and share material you have permission to use.
 - A site may ask Rill for verification even when the same video plays in your signed-in browser. Rill makes its own request without your browser session.
 - Torrent peers and trackers can see your IP address even with uploads disabled. Rill supports BitTorrent v1 and hybrid magnets with a v1 hash.
 - Queue history and settings stay in your local profile. The screenshots above use sample files. Read the [extension privacy details](docs/PRIVACY.md) and the [desktop guide](docs/GUIDE.md#data-and-removal).

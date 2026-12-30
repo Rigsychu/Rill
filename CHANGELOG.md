@@ -1,12 +1,13 @@
 # Rill releases
 
-## [0.7.1](docs/GUIDE.md#rill-labs)
+## [0.7.2](docs/GUIDE.md#rill-labs)
 
-- This experimental build adds Rill Labs, Download Doctor and deadlines. The optional network experiments start off.
+- Paste Base64-encoded magnet links to review them before downloading. Rill can try up to three more trackers when public magnets stall. For unfamiliar trackers, choose **Retry with public trackers** only if you know the torrent is public.
+- Gaming mode offers three presets and a custom delay. Slow HTTP ranges get help sooner.
+- Try Rill Labs, Download Doctor and deadlines. The optional network experiments start off.
 - Fusion verifies blocks from a local copy, direct links and compatible torrents. Rill LAN shares a selected file with a paired device on a private network.
 - Download recipes save reusable file lists. Instant Play can start supported videos while they download.
-- The extension distinguishes queue acceptance from a finished download and explains sign-in, verification and other media failures.
-- The bundled extension adds **Use my YouTube sign-in**, off by default. When enabled, it passes this browser's YouTube cookies to Rill on this computer so YouTube downloads run as your account. Rill stores them protected and uses them only for YouTube. The Chrome Web Store edition has no cookie access.
+- The extension distinguishes queue acceptance from a finished download and explains sign-in, verification and other media failures. Rill continues to use separate requests without your browser sign-in.
 
 ## [0.7.0](docs/GUIDE.md#installation)
 

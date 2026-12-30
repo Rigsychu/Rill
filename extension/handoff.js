@@ -22,27 +22,6 @@ async function showHandoff() {
     [heading.textContent, detail.textContent] = selectionNotices[data.notice];
     return;
   }
-  // Bundled extension only. The page button cannot show Chrome's permission
-  // prompt, so the click that grants access happens in this window.
-  const session = typeof RillSession !== "undefined" && RillSession?.available ? RillSession : null;
-  if (data?.notice === "session" && session) {
-    const enable = document.getElementById("enable");
-    const note = document.getElementById("consent-status");
-    heading.textContent = session.prompt.heading;
-    detail.textContent = session.prompt.detail;
-    enable.textContent = session.label;
-    document.getElementById("consent").hidden = false;
-    enable.addEventListener("click", async (event) => {
-      if (!event.isTrusted || enable.disabled) return;
-      enable.disabled = true;
-      const on = await session.turnOn().catch(() => false);
-      note.textContent = on ? session.prompt.done : session.prompt.refused;
-      enable.disabled = on;
-      if (on) setTimeout(() => window.close(), 900);
-    });
-    enable.focus();
-    return;
-  }
   if (data?.notice === "unsupported") {
     heading.textContent = "Rill can’t open this link";
     detail.textContent = "Choose an HTTP or HTTPS link, or a BitTorrent v1 magnet link with a valid info hash.";

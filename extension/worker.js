@@ -389,7 +389,7 @@ async function showHandoff(data, incognito) {
       focused: true,
       incognito,
       width: 464,
-      height: data.notice === "session" ? 372 : data.notice ? 264 : 438,
+      height: data.notice ? 264 : 438,
     })
     .catch(() => {
       pending.delete(ticket);
