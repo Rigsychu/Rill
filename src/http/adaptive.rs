@@ -1,4 +1,5 @@
-//! A helper is allowed to take only the unwritten suffix of a slow range.
+//! Tune parallelism using the aggregate written byte count. An idle helper
+//! is allowed to take only the unwritten suffix of a slow range.
 //! The coordinator and all writes run in the same task, so changing a boundary
 //! cannot interleave with a synchronous write and counter update.
 use super::{Arc, AtomicU64, CancellationToken, Duration, Instant, Relaxed, Span};
@@ -10,6 +11,160 @@ use std::{
 
 pub(super) const MAX_BLOCKS: usize = 2048;
 const MIN_TAIL: u64 = 256 * 1024;
+
+/// Take a short baseline at half capacity before trying the full allowance.
+/// Measure useful file bytes rather than the sum of noisy per-lane speeds.
+/// The scheduler changes admissions only, never interrupts an active request.
+pub(super) struct Tuner {
+    pub lanes: usize,
+    ceiling: usize,
+    start: Option<(Instant, u64)>,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Baseline,
+    Trial {
+        previous: usize,
+        rate: f64,
+        short_requests: usize,
+    },
+    Stable {
+        rate: f64,
+        slow: bool,
+        windows: u8,
+    },
+}
+
+impl Tuner {
+    pub fn new(ceiling: usize, pending: usize) -> Option<Self> {
+        // Short transfers need their full allowance immediately. There must
+        // be enough work for several complete batches of range requests.
+        (ceiling >= 4 && pending >= 4 * ceiling).then_some(Self {
+            lanes: ceiling.div_ceil(2),
+            ceiling,
+            start: None,
+            phase: Phase::Baseline,
+        })
+    }
+
+    /// On long segments the additional lanes could take minutes to drain
+    /// after a failed trial. Give these requests about six seconds' worth of
+    /// real work at the previous rate. Their suffixes remain resumable.
+    pub fn request_size(&mut self, active: usize) -> Option<u64> {
+        match &mut self.phase {
+            Phase::Trial {
+                previous,
+                rate,
+                short_requests,
+            } if active >= *previous && *short_requests > 0 => {
+                *short_requests -= 1;
+                Some(((*rate * 6. / *previous as f64) as u64).max(2 * MIN_TAIL))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn observe(&mut self, now: Instant, done: u64, active: usize, comparable: bool) {
+        // Let the shared site budget and rate limiters control admission
+        // during contention or speed caps. When another file leaves, its
+        // slots are available immediately, even if no new bytes arrived.
+        if !comparable {
+            self.start = None;
+            self.phase = Phase::Baseline;
+            self.lanes = self.ceiling;
+            return;
+        }
+        if active != self.lanes {
+            self.start = None;
+            return;
+        }
+        let (start, before) = *self.start.get_or_insert((now, done));
+        let elapsed = now.saturating_duration_since(start);
+        let bytes = done.saturating_sub(before);
+        let window = match self.phase {
+            Phase::Baseline if bytes >= self.lanes as u64 * 4 * 1024 * 1024 => 2,
+            Phase::Baseline => 4,
+            _ => 12,
+        };
+        // Tokio may deliver the periodic tick a few milliseconds earlier
+        // than the previous tick. Don't add a whole period for that jitter.
+        if elapsed + Duration::from_millis(100) < Duration::from_secs(window) {
+            return;
+        }
+        self.start = Some((now, done));
+        // A sleeping PC or a full outage isn't a useful throughput reading.
+        if elapsed > Duration::from_secs(30) || bytes == 0 {
+            self.phase = Phase::Baseline;
+            return;
+        }
+        let rate = bytes as f64 / elapsed.as_secs_f64();
+        match self.phase {
+            Phase::Baseline if self.lanes < self.ceiling => self.trial(self.ceiling, rate),
+            Phase::Baseline => self.stable(rate),
+            Phase::Trial {
+                previous,
+                rate: reference,
+                ..
+            } => {
+                // More requests must give a meaningful gain. Give a smaller
+                // count the benefit of the doubt on a near tie.
+                let threshold = if self.lanes > previous { 1.08 } else { 0.97 };
+                if rate < reference * threshold {
+                    self.lanes = previous;
+                    self.stable(reference);
+                } else {
+                    self.stable(rate);
+                }
+            }
+            Phase::Stable {
+                rate: reference,
+                slow,
+                windows,
+            } => {
+                let dipped = rate < reference * 0.65;
+                if dipped && slow && self.lanes > 2 {
+                    // Two consecutive poor windows justify trying fewer
+                    // requests. Revert if that costs throughput.
+                    self.trial(self.lanes.div_ceil(2), rate);
+                } else if self.lanes < self.ceiling && windows >= 9 && !dipped {
+                    // Revisit earlier decisions after two steady minutes.
+                    self.trial(self.ceiling, rate);
+                } else {
+                    self.phase = Phase::Stable {
+                        rate: if dipped && !slow {
+                            reference
+                        } else {
+                            0.75 * reference + 0.25 * rate
+                        },
+                        slow: dipped,
+                        windows: windows.saturating_add(1),
+                    };
+                }
+            }
+        }
+    }
+
+    fn trial(&mut self, lanes: usize, rate: f64) {
+        self.phase = Phase::Trial {
+            previous: self.lanes,
+            rate,
+            // A sudden speedup after a slow baseline must not create an
+            // unbounded series of small requests. Allow just two batches.
+            short_requests: 2 * lanes.saturating_sub(self.lanes),
+        };
+        self.lanes = lanes;
+    }
+
+    fn stable(&mut self, rate: f64) {
+        self.phase = Phase::Stable {
+            rate,
+            slow: false,
+            windows: 0,
+        };
+    }
+}
 
 /// One entry per outstanding HTTP range, including a helper that has taken
 /// the unwritten tail of a larger range. Sampling reads the existing atomic
@@ -112,6 +267,13 @@ impl Block {
     }
     pub fn done(&self) -> u64 {
         self.written.load(Relaxed)
+    }
+    pub fn request(&self, size: Option<u64>) -> Option<Span> {
+        let mut rest = self.span().remaining(self.done())?;
+        if let Some(size) = size {
+            rest.end = rest.end.min(rest.start.saturating_add(size - 1));
+        }
+        Some(rest)
     }
     pub fn remaining(&self) -> u64 {
         self.length.load(Relaxed) - self.done()
@@ -248,6 +410,135 @@ impl Balancer {
 mod tests {
     use super::*;
     const M: u64 = 1024 * 1024;
+
+    #[test]
+    fn tuning_requires_multiple_full_batches_and_never_exceeds_the_setting() {
+        for ceiling in 1..=16 {
+            assert!(Tuner::new(ceiling, ceiling * 4 - 1).is_none());
+            let Some(mut t) = Tuner::new(ceiling, 1024) else {
+                assert!(ceiling < 4);
+                continue;
+            };
+            let start = Instant::now();
+            assert_eq!(t.lanes, ceiling.div_ceil(2));
+            t.observe(start, 500 * M, t.lanes, true);
+            t.observe(start + Duration::from_millis(1998), 540 * M, t.lanes, true);
+            assert_eq!(t.lanes, ceiling);
+            t.observe(start + Duration::from_secs(14), 900 * M, t.lanes, true);
+            assert_eq!(t.lanes, ceiling);
+            assert_eq!(t.request_size(ceiling - 1), None);
+        }
+    }
+
+    #[test]
+    fn a_bursty_flat_server_can_use_fewer_lanes_and_recover_later() {
+        let mut t = Tuner::new(16, 1024).unwrap();
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        t.observe(at(0), 0, 8, true);
+        t.observe(at(4), 4 * M, 8, true);
+        assert_eq!(t.lanes, 16);
+        assert_eq!(t.request_size(7), None);
+        assert_eq!(t.request_size(8), Some(3 * M / 4));
+        // All active lanes can appear idle for several seconds. Evaluate
+        // the whole trial including the bursts rather than the last tick.
+        for (s, mb) in [(6, 4), (8, 10), (10, 10), (12, 11), (14, 11)] {
+            t.observe(at(s), mb * M, 16, true);
+            assert_eq!(t.lanes, 16);
+        }
+        t.observe(at(16), 16 * M, 16, true);
+        assert_eq!(t.lanes, 8);
+        // Waiting for outstanding ranges to finish must not train the next trial.
+        t.observe(at(18), 17 * M, 14, true);
+        for i in 0..=10 {
+            t.observe(at(20 + i * 12), (20 + i * 12) * M, 8, true);
+            assert_eq!(t.lanes, if i < 10 { 8 } else { 16 });
+        }
+        t.observe(at(152), 162 * M, 16, true);
+        assert_eq!(t.lanes, 16);
+        assert_eq!(t.request_size(15), None);
+    }
+
+    #[test]
+    fn a_single_dip_is_ignored_and_a_failing_downshift_is_reversed() {
+        let mut t = Tuner::new(8, 256).unwrap();
+        let start = Instant::now();
+        let mut observe = |s, mb| {
+            t.observe(start + Duration::from_secs(s), mb * M, t.lanes, true);
+            t.lanes
+        };
+        assert_eq!(observe(0, 0), 4);
+        assert_eq!(observe(4, 8), 8);
+        assert_eq!(observe(16, 56), 8);
+        assert_eq!(observe(28, 68), 8);
+        assert_eq!(observe(40, 116), 8);
+        assert_eq!(observe(52, 128), 8);
+        assert_eq!(observe(64, 140), 4);
+        assert_eq!(observe(76, 146), 8);
+    }
+
+    #[test]
+    fn a_sudden_speedup_cannot_turn_a_trial_into_unbounded_small_requests() {
+        let mut t = Tuner::new(16, 1024).unwrap();
+        let start = Instant::now();
+        t.observe(start, 0, 8, true);
+        t.observe(start + Duration::from_secs(4), 128 * 1024, 8, true);
+        assert_eq!(t.lanes, 16);
+        for _ in 0..16 {
+            assert_eq!(t.request_size(15), Some(M / 2));
+        }
+        assert_eq!(t.request_size(15), None);
+    }
+
+    #[test]
+    fn pauses_contention_and_rate_caps_invalidate_comparisons() {
+        let mut t = Tuner::new(8, 256).unwrap();
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        t.observe(at(0), 0, 4, true);
+        t.observe(at(4), 0, 4, true);
+        t.observe(at(60), 2 * M, 4, true);
+        t.observe(at(64), 3 * M, 3, true);
+        assert_eq!(t.lanes, 4);
+        t.observe(at(68), 4 * M, 4, false);
+        assert_eq!(t.lanes, 8);
+        t.observe(at(70), 4 * M, 8, true);
+        t.observe(at(74), 10 * M, 8, true);
+        t.observe(at(80), 11 * M, 8, false);
+        assert_eq!(t.request_size(6), None);
+        t.observe(at(82), 12 * M, 8, true);
+        t.observe(at(94), 13 * M, 8, true);
+        assert_eq!(t.lanes, 8);
+    }
+
+    #[test]
+    fn trial_ranges_continue_exactly_at_the_first_unwritten_byte() {
+        let span = Span {
+            start: 25 * M,
+            end: 50 * M - 1,
+        };
+        let block = Block::new(0, span, 5 * M);
+        let first = block.request(Some(M)).unwrap();
+        assert_eq!(
+            first,
+            Span {
+                start: 30 * M,
+                end: 31 * M - 1
+            }
+        );
+        block.written.fetch_add(first.length(), Relaxed);
+        let rest = block.request(None).unwrap();
+        assert_eq!(
+            rest,
+            Span {
+                start: first.end + 1,
+                end: span.end
+            }
+        );
+        assert_eq!(block.request(Some(40 * M)), Some(rest));
+        block.written.fetch_add(rest.length(), Relaxed);
+        assert_eq!(block.request(Some(M)), None);
+    }
 
     #[test]
     fn connection_readings_follow_splits_and_expire_with_the_fetch() {

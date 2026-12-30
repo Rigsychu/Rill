@@ -1,6 +1,6 @@
 # How Rill handles your data
 
-**Rill browser extension 0.6.1 for Windows**
+**Rill browser extension 0.6.3 for Windows**
 
 The extension connects your browser to Rill on this computer through native messaging. This policy covers the Chrome Web Store edition and the separate unpacked extension included with Rill for Windows. Rill has no cloud account, advertising or analytics service. Rill does not sell your information.
 
@@ -22,7 +22,7 @@ Turn off **Take over downloads**, set a minimum size or right-click the toolbar 
 
 **Download buttons** are off by default. You can grant site access for **X and Twitter** in the Store edition or **YouTube and X** in the bundled extension. **All websites** adds broad access to HTTP and HTTPS pages so the extension can find direct images and videos on eligible sites. On permitted pages it examines media elements, links and pointer activity locally to place controls. A click can send the chosen address to Rill for a download or quality check. Results may include a title and video resolutions. Turn off **Download buttons** to remove optional site access.
 
-The Windows app and its optional media tools contact the selected sites, redirects, delivery networks, mirrors and media services needed to check or download a file. These services can see your IP address and the requests they receive. HTTP requests travel without encryption. Checks can contact a site before a file is saved. Resuming or retrying can contact those services again.
+The Windows app and its optional media tools contact the selected sites, redirects, delivery networks, mirrors and media services needed to check or download a file. These services can see your IP address and the requests they receive. HTTP requests travel without encryption. Checks can contact a site before a file is saved. Resuming or retrying can contact those services again. For eligible public Internet Archive files, Rill can ask archive.org for the item’s storage directory and available servers using the item identifier. For other files, Rill can check matching copies announced by the same HTTPS site when you supply a matching SHA-256. Turn off Find alternate download sources in the desktop app’s General settings to skip these checks. Alternate links you enter yourself are still used.
 
 If you send a magnet link, Rill receives the complete link, including any private tracker parameters. The desktop app asks you to confirm before downloading files. **Choose files** can contact the network for torrent metadata before confirmation. Trackers, peers and distributed lookup participants may see your IP address and the torrent identifier. Uploading file pieces is off by default.
 

@@ -17,6 +17,27 @@ pub fn build() -> anyhow::Result<Client> {
 }
 
 pub fn build_for_browser(store: bool) -> anyhow::Result<Client> {
+    with_redirects(Policy::custom(move |attempt| {
+        if store && crate::registration::store_excluded(attempt.url().as_str()) {
+            return attempt.error("Unsupported Store destination");
+        }
+        match check_redirect(attempt.url(), attempt.previous()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    }))
+}
+
+/// A discovered URL is authorized for that exact destination only. Do not
+/// follow redirects even during the one-byte probe or later range requests.
+pub(crate) fn direct_client() -> Option<&'static Client> {
+    static DIRECT: std::sync::OnceLock<Option<Client>> = std::sync::OnceLock::new();
+    DIRECT
+        .get_or_init(|| with_redirects(Policy::none()).ok())
+        .as_ref()
+}
+
+fn with_redirects(redirects: Policy) -> anyhow::Result<Client> {
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 
@@ -34,15 +55,7 @@ pub fn build_for_browser(store: bool) -> anyhow::Result<Client> {
         .no_deflate()
         .no_zstd()
         .referer(false)
-        .redirect(Policy::custom(move |attempt| {
-            if store && crate::registration::store_excluded(attempt.url().as_str()) {
-                return attempt.error("Unsupported Store destination");
-            }
-            match check_redirect(attempt.url(), attempt.previous()) {
-                Ok(()) => attempt.follow(),
-                Err(reason) => attempt.error(reason),
-            }
-        }))
+        .redirect(redirects)
         .connect_timeout(Duration::from_secs(15))
         // Only time out stalled reads. A large transfer has no overall deadline.
         .read_timeout(Duration::from_secs(60))

@@ -1,5 +1,6 @@
 //! Discover the selected HTTP representation and validate responses before writing bytes.
 
+mod duplicates;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{
     Client, Response, StatusCode, Url,
@@ -20,6 +21,7 @@ pub struct Probe {
     pub suggested: Option<String>,
     pub attachment: bool,
     pub mime: Option<String>,
+    pub(crate) duplicates: Option<duplicates::Copies>,
 }
 
 /// Probe with a one-byte GET. HEAD and Accept-Ranges alone cannot establish
@@ -52,6 +54,7 @@ pub async fn open(client: &Client, url: &str) -> Result<(Probe, Option<Response>
                     suggested: None,
                     attachment: false,
                     mime: None,
+                    duplicates: None,
                 },
                 None,
             ));
@@ -80,6 +83,7 @@ pub async fn open(client: &Client, url: &str) -> Result<(Probe, Option<Response>
                 .eq_ignore_ascii_case("attachment")
         }),
         mime: media_type(headers)?.map(str::to_ascii_lowercase),
+        duplicates: duplicates::read(response.url(), headers),
     };
     let full = (response.status() != StatusCode::PARTIAL_CONTENT).then_some(response);
     Ok((meta, full))

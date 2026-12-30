@@ -66,6 +66,8 @@ Click a row to see its progress, speed, source, save location and available acti
 
 The graph above the queue shows the last minute. The top line is the combined speed of every download, even those hidden by filters. The shaded area follows the active file in the left sidebar. Point at the graph or focus it and use **←** and **→** to inspect a sample. **Esc** returns to live readings.
 
+Speed is smoothed over a few seconds. **Time left** waits for about five seconds of progress and uses a longer history so that short gaps have less effect. If no bytes arrive for three seconds, the speed falls to zero and the estimate clears until enough new data arrives. The overall estimate covers active downloads and waits for each of them to have an estimate.
+
 Press **Ctrl+M** or choose **More actions → Mini mode** for an always-on-top window. Use the left and right arrows to switch downloads, then pause, resume or retry the displayed item. Click its name to find it in the full queue. **Esc** or **Ctrl+M** restores the full window.
 
 Open **More actions → Download statistics** to compare daily **Count** or **Size** over 7, 30 or 90 days. Point at a bar or use the arrow keys to inspect a day. The chart uses local completion dates and final file sizes. The status, file type and source breakdowns cover all dates. Removing an entry also removes it from these local statistics.
@@ -76,9 +78,16 @@ The segments beside each active percentage show overall progress. A repeating pa
 
 ## Direct downloads and mirrors
 
+**Settings → General → Find alternate download sources** is on by default. Rill starts the original transfer while checking for copies. You can turn discovery off for future starts and resumes. Adding your own alternate links skips discovery.
+
+- For a public Internet Archive file, Rill sends the item identifier to the [Archive metadata API](https://archive.org/developers/md-read.html) to get the storage directory and [available data nodes](https://archive.org/developers/md-record.html). It checks only those nodes and skips signed links.
+- For other sites, Rill can use a limited set of [Metalink/HTTP duplicate links](https://datatracker.ietf.org/doc/html/rfc6249). The links must use HTTPS on the same origin, keep the filename and omit queries. The server’s whole-file SHA-256 must match the hash you entered.
+
 For a single direct file, open **New download → Mirrors & SHA-256**. Under **Alternate links**, paste up to four different links to identical copies, one per line. Use HTTPS mirrors for an HTTPS source. For a whole-file check, paste the publisher’s 64-digit hash under **Verify with SHA-256**. Rill discards the download if the hash differs.
 
 Rill checks mirrors for files of at least 1 MiB that support parallel downloads. Each server must support byte ranges and provide a strong ETag or stable Last-Modified date. Rill compares file sizes and 4 KiB samples from the beginning, middle and end. Without a supplied hash, it also requires matching strong ETags. Rill skips unsuitable mirrors and can continue with the original link.
+
+Open **Details** to see how many mirrors matched. Rill measures incoming bytes and gives faster sources more of the remaining work. It occasionally tries slower ones again. If a mixed download fails SHA-256 verification and retries are enabled, Rill makes a clean attempt with the original link alone.
 
 When one range slows down and no speed cap is active, a free connection can take over part of the remaining work. Saved bytes stay in place. Actual speed depends on the server, network and storage.
 
@@ -88,6 +97,7 @@ When one range slows down and no speed cap is active, a free connection can take
 - If a direct link expires, right-click the paused or failed partial transfer and choose **Refresh download link**. Paste a fresh link to the same file. Rill checks the file path, size, strong ETag, range support and samples of saved bytes. A mismatch leaves the partial download in place.
 - To return to the original site, turn on **Remember source pages** in the browser popup before downloading. For eligible files, choose **Get a fresh link → Open source page** in Rill. Request the download again with takeover enabled, or paste a replacement link. Rill can automatically reconnect one unambiguous expired browser download when only its signing parameters changed. A manual pause stays in effect until you resume or explicitly refresh it.
 - **Settings → General** starts with eight **Connections per site** and three **Active downloads**. Direct files share parallel range requests at the final server after redirects. A different server has its own allowance. Initial checks and single-stream downloads are separate. Lowering the setting lets current requests finish. Rill can reduce parallelism after a server asks it to slow down.
+- On long uncapped transfers with at least four connections available, Rill compares the useful bytes received with fewer and more connections. It keeps fewer connections on a near tie and periodically tries more again. The number you choose remains the maximum. A manual change during a transfer takes priority.
 - **Offline** means Windows reports no Internet access. Pending Internet jobs wait without spending retries. Local addresses can still run. Rill resumes the queue automatically when connectivity returns. A long server delay shows **Retry pending** and frees a slot for another file. Open Details for the retry time.
 - Right-click a transfer and choose **Finish this first** to give it priority. Rill yields resumable transfers and lets non-resumable streams and media continue. **Restore queue** ends priority early. Manually paused jobs stay paused.
 - Open the speed menu at the bottom for a permanent cap or **1 MB/s for 15 minutes**. The temporary limit clears on exit. Direct files and remote ZIP entries share the overall allowance. Each torrent has its own allowance. Each video helper reads its limit at startup.
@@ -113,6 +123,7 @@ Selection needs a single-volume archive and a server with byte ranges plus a str
 - Peers and trackers can see your IP address even with file uploads off. Magnet links can contain private tracker credentials. Only use links you trust and content you may download and share. Rill uses the supplied trackers to resolve magnets that have them. Trackerless magnets require public DHT lookup. Known private torrents require a tracker and skip DHT. Rill does not request router port forwarding.
 - Click a torrent’s name to see the info hash, file count, connected peers and uploaded bytes. Pause, resume, scheduling and queue priority work as for direct files. When resuming, Rill checks saved pieces against the torrent hashes. The download speed setting applies separately to each torrent with a minimum nonzero limit of 16 KiB/s. The HTTP connections setting has no effect on torrent peers.
 - Rill accepts BitTorrent v1 and the v1 portion of hybrid magnets. It downloads the whole selection into one file or a new folder and leaves existing files in place. Pure v2 links, symlinks, Windows-incompatible names, metadata over 8 MiB and bundles over 10,000 files are unsupported. Rill keeps the source metadata protected for your Windows account while the transfer is pending.
+- Rill skips padding entries when listing and saving files. If an Internet Archive magnet previously failed at 0 B with “A torrent filename is unsafe on Windows”, choose **Retry** in Rill 0.6.3 or later. If the error appeared in the file picker, reopen the `.torrent` file. Rill still checks the names of all files, including files you deselect.
 
 ## Browser handoff
 

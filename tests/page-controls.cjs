@@ -134,7 +134,8 @@ function checkScripts(f, scope) {
 }
 
 test("the extension keeps the installed Rill identity with both scopes strictly optional", () => {
-  assert.equal(manifest.version, "0.6.1");
+  const desktopVersion = readFileSync(join(__dirname, "../Cargo.toml"), "utf8").match(/^version = "(\d+\.\d+\.\d+)"$/m);
+  assert.equal(manifest.version, desktopVersion[1]);
   const id = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex")
     .slice(0, 32).replace(/./g, (c) => String.fromCharCode(97 + parseInt(c, 16)));
   assert.equal(id, "joglebllcdmmpbppaflklabiapnckobb");

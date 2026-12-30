@@ -5,7 +5,7 @@ use crate::{
     http::{Pool, renewal},
     limiter::Limiter,
     model::{Add, Job, Live, Queue, Settings, Status, now},
-    speed::{self, Speed},
+    speed::Speed,
     storage, transfer,
     work::{self, Published},
 };
@@ -256,6 +256,21 @@ struct Manager {
 
 fn receipt(job: &Job, id: Uuid) -> bool {
     job.id == id || job.renewal.as_ref().and_then(|r| r.delivery) == Some(id)
+}
+
+fn update_meter(job: &mut Job, meter: &mut Speed, now: Instant) {
+    if job.status == Status::Downloading {
+        job.speed = meter.sample(now, job.done);
+        job.eta = job
+            .total
+            .and_then(|n| meter.eta(n.saturating_sub(job.done)));
+    } else {
+        // Reconnecting can restore a checkpoint or verified pieces.
+        // Never count those bytes as new network traffic.
+        *meter = Speed::default();
+        job.speed = 0;
+        job.eta = None;
+    }
 }
 
 fn complete(job: &mut Job, record: Published) {
@@ -1010,15 +1025,7 @@ impl Manager {
                     continue;
                 }
                 let mut latest = a.live.get();
-                let speed = a.meter.sample(t, latest.done);
-                latest.speed = if latest.status == Status::Downloading {
-                    speed
-                } else {
-                    0
-                };
-                latest.eta = latest
-                    .total
-                    .and_then(|n| speed::eta(n.saturating_sub(latest.done), latest.speed));
+                update_meter(&mut latest, &mut a.meter, t);
                 *job = latest;
             }
         }
@@ -1309,6 +1316,42 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnects_ignore_restored_bytes_and_restart_the_forecast() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut job = Add {
+            urls: "https://example.invalid/file.bin".into(),
+            folder: Some(root.path().into()),
+            ..Add::default()
+        }
+        .prepare(&Settings::default())?
+        .remove(0);
+        let mut meter = Speed::default();
+        let mut now = Instant::now();
+        for status in [Status::Connecting, Status::Retrying, Status::Verifying] {
+            job.status = status;
+            update_meter(&mut job, &mut meter, now);
+            assert_eq!((job.speed, job.eta), (0, None));
+
+            job.status = Status::Downloading;
+            job.done += 1_000_000;
+            job.total = None;
+            for i in 0..=5 {
+                now += Duration::from_secs(1);
+                if i > 0 {
+                    job.done += 100;
+                }
+                update_meter(&mut job, &mut meter, now);
+                assert_eq!(job.speed, if i == 0 { 0 } else { 100 });
+                assert_eq!(job.eta, None);
+            }
+            job.total = Some(job.done + 1000);
+            update_meter(&mut job, &mut meter, now);
+            assert_eq!(job.eta, Some(10));
+        }
+        Ok(())
+    }
 
     #[test]
     fn empty_commands_only_accept_their_tag() {

@@ -2231,7 +2231,8 @@
       <div class="pref-grid">${numberSelect("concurrent", "Active downloads", 12, s.concurrent)}
         ${numberSelect("connections", "Connections per site", 16, s.connections)}
         ${numberSelect("retries", "Retries", 10, s.retries, 0)}</div>
-      <p class="hint">Files from the same site share these parallel connections. Rill adjusts each share as downloads start and finish.</p>
+      <p class="hint">Files from the same site share this maximum. On large downloads, Rill compares speeds and adjusts the number of connections as it goes.</p>
+      ${toggle("auto-mirrors", "Find alternate download sources", "Check supported sites for matching copies when a download starts or resumes. Links you add yourself take priority.", s.auto_mirrors !== false)}
       <div><label class="lbl" for="cap">Speed limit <span>0 for unlimited</span></label>
         <div class="flex"><input id="cap" type="number" min="0" max="10485760" step="1" value="${Math.round(s.limit / 1024)}">
           <span>KB/s</span></div>
@@ -2331,6 +2332,7 @@
           limit: Number($("cap").value) * 1024,
           concurrent: Number($("concurrent").value),
           connections: Number($("connections").value),
+          auto_mirrors: $("auto-mirrors").checked,
           retries: Number($("retries").value),
           auto_resume: $("auto").checked,
           tray: $("tray-setting").checked,
@@ -2570,7 +2572,7 @@
             : "Single stream · restarts from the beginning";
       text($("detail-mode"), [
         mode,
-        j.mirrors?.length && j.matched_mirrors ? plural(j.matched_mirrors, "matching mirror") : "",
+        j.matched_mirrors ? plural(j.matched_mirrors, j.mirrors?.length ? "matching mirror" : "automatic mirror") : "",
         j.assists ? plural(j.assists, "range split") : "",
         j.renewal ? "Link refreshed" : "",
       ].filter(Boolean).join(" · "));

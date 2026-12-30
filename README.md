@@ -21,7 +21,9 @@
 
 ![Rill 0.6.1 in Obsidian with Outline icons, a speed graph and the selected file’s eight connections](docs/images/queue.png)
 
-**New in [Rill 0.6.1](CHANGELOG.md)** · The left sidebar puts **New download**, file details and settings in one place. Choose **Check for updates** to review a GitHub release and install it when the queue is idle. Read previous changes offline in **More actions → Changelog**.
+**New in [Rill 0.6.3](CHANGELOG.md)** · Internet Archive torrents with padding files now open correctly. If a magnet failed at 0 B with “A torrent filename is unsafe on Windows”, choose **Retry** after updating. Direct downloads also get adaptive connections, automatic mirror discovery and steadier speed estimates.
+
+On Rill 0.6.1 or later, choose **Check for updates** in the left sidebar. Pause or finish active and queued downloads, then choose **Update and restart**. Read earlier changes offline in **More actions → Changelog**.
 
 Highlight links in Chrome, review them in Rill and [start five together](docs/GUIDE.md#start-five-downloads-together). Click a file to compare its speed with the total and see each connection. New installations use Obsidian and Outline icons.
 

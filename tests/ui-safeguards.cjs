@@ -345,6 +345,26 @@ test("names, folders, notes, errors and warnings are shown literally on every de
   literal(a);
 });
 
+test("overview uses active file estimates and never extrapolates a burst or a queued file", async () => {
+  const file = job({ status: "downloading", done: 0, total: 1024, speed: 1024, eta: null });
+  const queued = job({ id: "waiting", status: "queued", done: 0, total: 1e9, eta: 3000 });
+  const a = await app({ jobs: [file, queued] });
+  const summary = () => a.get("summary").textContent;
+  assert.equal(summary(), "1 KB left");
+  file.eta = 120;
+  a.tick([file]);
+  assert.equal(summary(), "1 KB left, about 2m 00s");
+  const other = { ...file, id: "other", speed: 10, eta: 180 };
+  await a.push({ jobs: [other, file, queued] });
+  assert.equal(summary(), "2 KB left, about 3m 00s");
+  a.tick([{ ...other, speed: 0, eta: null }, file]);
+  assert.equal(summary(), "2 KB left");
+  await a.push({ jobs: [file, { ...other, status: "retrying" }] });
+  assert.equal(summary(), "2 KB left");
+  await a.push({ jobs: [file, { ...other, total: null }] });
+  assert.equal(summary(), "2 active downloads · Size unknown");
+});
+
 test("an unsaved theme survives both kinds of live update, then Cancel restores the saved one", async () => {
   const a = await appearance({ jobs: [job({ status: "downloading", done: 1 })] });
   const saved = a.style();
@@ -377,6 +397,21 @@ test("typed settings and an open download form are not reset by live updates", a
   await a.push({ jobs: [] });
   assert.equal(a.get("urls").value, "https://example.test/a");
   assert.equal(a.get("filename").value, "mine.zip");
+});
+
+test("automatic mirrors default on for older installations and can be switched off independently", async () => {
+  const a = await app();
+  await a.click("settings");
+  assert.equal(a.get("auto-mirrors").checked, true);
+  a.get("auto-mirrors").checked = false;
+  await a.click("accept");
+  const { settings: next } = a.sent("settings")[0];
+  assert.equal(next.auto_mirrors, false);
+  assert.equal(next.connections, 8);
+  assert.equal(next.auto_resume, true);
+  const restored = await app({ saved: next });
+  await restored.click("settings");
+  assert.equal(restored.get("auto-mirrors").checked, false);
 });
 
 test("Save sends fourteen plain hex colors and leaves unrelated preferences alone", async () => {

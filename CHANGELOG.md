@@ -1,5 +1,17 @@
 # Rill releases
 
+## [0.6.3](docs/GUIDE.md#torrents-and-magnet-links)
+
+- Fixed a false “A torrent filename is unsafe on Windows” error for Internet Archive torrents and magnets. Rill recognizes their padding entries and leaves them out of the file list, saved folder and progress total.
+- Choose **Retry** on a magnet that failed at 0 B, or reopen the `.torrent` file if it failed during preview.
+
+## [0.6.2](docs/GUIDE.md#direct-downloads-and-mirrors)
+
+- Adaptive connections compare how many bytes arrive at different connection counts on long downloads. Rill favors fewer connections when extra ones do little and tests again as conditions change.
+- Find alternate download sources automatically for supported public Internet Archive files. Set your preference under **Settings → General**. Your own alternate links take priority.
+- Rill sends more work to faster matching mirrors, rechecks slower ones and keeps written bytes when a source fails.
+- The speed meter smooths short bursts. Time left uses a longer history, waits for an initial reading and clears when a transfer stalls.
+
 ## [0.6.1](https://github.com/Rigsychu/Rill/releases/tag/v0.6.1)
 
 - Find **New download**, file types, the selected file’s details, browser integration and settings together on the left. The speed graph and queue stay on the right.

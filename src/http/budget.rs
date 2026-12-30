@@ -172,6 +172,27 @@ impl<'a> Turn<'a> {
         self.alarm = None;
     }
 
+    // A second file starting, sharing or waiting at any of our origins can
+    // change observed throughput independently of a connection-count trial.
+    pub fn contended(&self) -> bool {
+        let sites = self
+            .pool
+            .budget
+            .sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sites.values().any(|site| {
+            let ours = site.count(&self.file);
+            ours > 0
+                && (site.starting > 0
+                    || ours < site.active.len()
+                    || site
+                        .waiting
+                        .iter()
+                        .any(|(id, _)| !Arc::ptr_eq(id, &self.file)))
+        })
+    }
+
     // Only split a slow range for a helper if there is idle capacity. A
     // queued file needs that slot more. Admission still rechecks the limit.
     pub fn has_spare(&self, origin: &Origin) -> bool {
@@ -270,6 +291,28 @@ mod tests {
         url::Url::parse("https://example.test/file")
             .unwrap()
             .origin()
+    }
+
+    #[test]
+    fn tuning_ignores_unrelated_sites_but_waits_for_its_competitors() {
+        let pool = Pool::new(reqwest::Client::new(), 0, 2);
+        let origin = site();
+        let other = url::Url::parse("https://other.test/").unwrap().origin();
+        let mut turn = Turn::new(&pool);
+        let _ours = turn.try_enter(&origin).unwrap();
+        let mut peer = Turn::new(&pool);
+        let _elsewhere = peer.try_enter(&other).unwrap();
+        assert!(!turn.contended());
+        peer.starting(origin.clone());
+        assert!(turn.contended());
+        let theirs = peer.try_enter(&origin).unwrap();
+        assert!(turn.contended());
+        let mut waiting = Turn::new(&pool);
+        assert!(waiting.try_enter(&origin).is_none());
+        drop(theirs);
+        assert!(turn.contended());
+        drop(waiting);
+        assert!(!turn.contended());
     }
 
     #[tokio::test(start_paused = true)]

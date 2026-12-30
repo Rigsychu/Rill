@@ -16,10 +16,14 @@ window.RillOverview = function RillOverview(options) {
   });
 
   function summary(jobs, counts) {
-    let remaining = 0, unknown = false, rate = 0;
+    let remaining = 0, unknown = false, rate = 0, longest = 0;
     for (const job of jobs) {
       if (!active(job)) continue;
       if (job.status === "downloading") rate += job.speed || 0;
+      // Concurrent transfers finish when the last one does. Withhold the
+      // combined estimate while any active transfer has no reliable ETA.
+      if (job.status !== "downloading" || !(job.eta > 0)) longest = null;
+      else if (longest !== null) longest = Math.max(longest, job.eta);
       if (job.total == null) unknown = true;
       else remaining += Math.max(0, job.total - job.done);
     }
@@ -33,7 +37,7 @@ window.RillOverview = function RillOverview(options) {
         if (unknown) description += " · Size unknown";
       } else {
         description = fmt.bytes(remaining) + " left";
-        if (rate) description += ", about " + fmt.duration(remaining / rate);
+        if (longest) description += ", about " + fmt.duration(longest);
       }
     } else if (counts.queued) description = counts.queued + " queued";
     else if (counts.paused) description = counts.paused + " paused";
@@ -41,7 +45,7 @@ window.RillOverview = function RillOverview(options) {
     else if (counts.failed) description = counts.failed + " failed";
     else description = counts.completed ? "All downloads complete" : "No active downloads";
     text($("summary"), description);
-    $("summary").title = counts.active ? "Remaining data across active downloads at the current speed" : description;
+    $("summary").title = counts.active ? "Remaining data and time for active downloads only" : description;
   }
 
   // One bar per active request, including mirrors and split ranges. When no
@@ -52,6 +56,9 @@ window.RillOverview = function RillOverview(options) {
     if (downloading && live?.length) {
       lines = live.map(lane => [lane.total ? lane.done / lane.total : 0, fmt.speed(lane.speed)]);
       title = live.length === 1 ? "1 connection" : live.length + " connections";
+      if (job.matched_mirrors > 0) {
+        title += " · " + (job.matched_mirrors === 1 ? "1 mirror" : job.matched_mirrors + " mirrors");
+      }
     } else if (job.parts?.length && job.status !== "completed" && job.status !== "failed") {
       const stride = Math.ceil(job.parts.length / 12);
       for (let i = 0; i < job.parts.length; i += stride) {

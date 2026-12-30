@@ -188,8 +188,16 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Manifest> {
                 index < MAX_COMPONENTS && units <= 512,
                 "Torrent path is too long"
             );
+            // BEP 47 marks padding by attribute, not by directory name. Allow
+            // one leading dot on these virtual paths (e.g. .pad or Internet
+            // Archive's .____padding_file), still checking every component.
+            let checked = if attrs.padding {
+                component.strip_prefix('.').unwrap_or(&component)
+            } else {
+                &component
+            };
             ensure!(
-                valid_component(&component) || (attrs.padding && component == ".pad"),
+                valid_component(checked),
                 "A torrent filename is unsafe on Windows"
             );
             path.push(component.as_ref());
@@ -410,6 +418,37 @@ mod tests {
                 (PathBuf::from("empty"), 0, 4, 7)
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn padding_prefixes_are_virtual_and_require_the_padding_attribute() -> Result<()> {
+        let first = "d6:lengthi1e4:pathl3:oneee";
+        let last = "d6:lengthi2e4:pathl3:twoee";
+        let entry = |attr: &str, name: &str| {
+            let pad = format!("d{attr}6:lengthi4e4:pathl{}:{name}1:0ee", name.len());
+            parse(&bundle(&format!("{first}{pad}{last}")))
+        };
+        for dir in [".____padding_file", ".pad", ".other-padding"] {
+            let meta = entry("4:attr1:p", dir)?;
+            assert_eq!(meta.files.len(), 2);
+            assert_eq!((meta.files[1].id, meta.files[1].offset), (2, 5));
+            assert_eq!(meta.total, 7);
+            assert!(entry("", dir).is_err(), "{dir}");
+            assert!(entry("4:attr2:pl", dir).is_err(), "{dir}");
+        }
+        for invalid in [
+            ".",
+            "..",
+            "../x",
+            ".x\\y",
+            ".x:y",
+            ".x.",
+            ".x\u{202e}y",
+            "CON",
+        ] {
+            assert!(entry("4:attr1:p", invalid).is_err(), "{invalid}");
+        }
         Ok(())
     }
 

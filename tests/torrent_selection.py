@@ -17,7 +17,7 @@ else:
     from torrent_fixture import BLOCK, bencode, decode, torrent_fixture
 
 
-def split_bundle(swarm, members):
+def split_bundle(swarm, members, *, archive_padding=False):
     """Change the synthetic file boundaries before making any tracker requests.
 
     A None path is BEP 47 padding and therefore consumes zero-filled wire bytes
@@ -31,7 +31,10 @@ def split_bundle(swarm, members):
     for name, size in members:
         entry = {b"length": size}
         if name is None:
-            entry.update({b"attr": b"p", b"path": [b".pad", str(size).encode()]})
+            # Internet Archive uses numbered entries instead of .pad/<length>.
+            path = ([b".____padding_file", str(len(swarm.files) - 1).encode()]
+                    if archive_padding else [b".pad", str(size).encode()])
+            entry.update({b"attr": b"p", b"path": path})
             data[offset:offset + size] = bytes(size)
         else:
             entry[b"path"] = name.encode().split(b"/")
@@ -102,6 +105,22 @@ class TorrentSelection(unittest.TestCase):
         expected_dirs = {str(folder) for name in chosen for folder in Path(name).parents}
         self.assertEqual({str(p.relative_to(self.rill.folder)) for p in output.rglob("*")
                           if p.is_dir()}, expected_dirs - {".", swarm.name})
+
+    def test_archive_padding_in_a_direct_magnet(self):
+        with torrent_fixture(multi=True, size=3 * BLOCK) as swarm, self.rill.driver():
+            split_bundle(swarm, [("bundle.7z", 2 * BLOCK - 17), (None, 17),
+                                 ("thumb.jpg", 311), (None, BLOCK - 311)], archive_padding=True)
+            self.rill.settings()
+            self.check_output(swarm, self.rill.add(swarm), [0, 1], range(3))
+            self.assertGreater(swarm.metadata_requests, 0)
+
+    def test_archive_padding_before_and_after_a_selected_file(self):
+        with torrent_fixture(multi=True, size=2 * BLOCK) as swarm, self.rill.driver():
+            split_bundle(swarm, [("skip.bin", BLOCK - 9), (None, 9),
+                                 ("keep.bin", 111), (None, BLOCK - 111)], archive_padding=True)
+            self.rill.settings()
+            job = self.add(self.preview(swarm), [1])
+            self.check_output(swarm, job, [1], [1])
 
     def test_file_selection_is_ticket_bound_and_only_requests_needed_pieces(self):
         with torrent_fixture(multi=True, size=12 * BLOCK + 21, delay=0.003) as swarm, self.rill.driver():

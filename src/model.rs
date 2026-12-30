@@ -89,6 +89,8 @@ pub struct Settings {
     pub rules: Vec<crate::routing::Rule>,
     pub concurrent: usize,
     pub connections: usize,
+    /// Check public sites for alternate copies when starting a direct transfer.
+    pub auto_mirrors: bool,
     pub retries: u32,
     /// Bytes per second for the shared HTTP pool. Zero is unlimited.
     pub limit: u64,
@@ -109,6 +111,7 @@ impl Default for Settings {
             rules: Vec::new(),
             concurrent: 3,
             connections: 8,
+            auto_mirrors: true,
             retries: 3,
             limit: 0,
             auto_resume: true,
@@ -189,6 +192,7 @@ impl Settings {
         }
         read!(concurrent);
         read!(connections);
+        read!(auto_mirrors);
         read!(retries);
         read!(limit);
         read!(auto_resume);
@@ -384,6 +388,10 @@ pub struct Job {
     pub assists: usize,
     #[serde(default)]
     pub matched_mirrors: usize,
+    /// A failed mixed-file checksum forces this job to stay on the original
+    /// source, even across a pause or a deferred retry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary_only: bool,
     #[serde(default)]
     pub expired: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -737,6 +745,7 @@ impl Add {
                     connections: 0,
                     assists: 0,
                     matched_mirrors: 0,
+                    primary_only: false,
                     expired: false,
                     renewal: None,
                     resumable: false,
@@ -794,6 +803,17 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_discovery_is_backward_compatible_and_restores_explicit_opt_out() {
+        let (old, repaired) = Settings::restore(serde_json::json!({"connections":16}));
+        assert!(old.auto_mirrors && !repaired);
+        assert_eq!(old.connections, 16);
+        let (custom, repaired) = Settings::restore(serde_json::json!({"auto_mirrors":false}));
+        assert!(!custom.auto_mirrors && !repaired);
+        let saved = serde_json::to_value(custom).unwrap();
+        assert!(!Settings::restore(saved).0.auto_mirrors);
+    }
 
     #[test]
     fn file_icons_preserve_existing_themes_and_default_to_outline() {

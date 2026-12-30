@@ -33,7 +33,7 @@ pub(crate) struct Control {
 }
 
 pub(crate) async fn run(
-    pool: http::Pool,
+    mut pool: http::Pool,
     job: &Job,
     live: &Live,
     settings: Settings,
@@ -51,9 +51,10 @@ pub(crate) async fn run(
             .await
             .map(|result| result.map_or(Outcome::Paused, Outcome::Finished));
     }
+    pool.auto_mirrors = settings.auto_mirrors && !job.primary_only;
     let result = file_transfer(&pool, job, live, &settings, &mut control).await;
     if result.as_ref().is_err_and(|e| e.is::<WrongChecksum>())
-        && !job.mirrors.is_empty()
+        && !job.primary_only
         && settings.retries > 0
         && (job.matched_mirrors > 0 || live.get().matched_mirrors > 0)
         && !control.cancel.is_cancelled()
@@ -61,11 +62,14 @@ pub(crate) async fn run(
         // A publisher hash can catch a difference outside our sampled bytes.
         // Give the primary one clean attempt, with no mixed checkpoint.
         let mut primary = job.clone();
+        pool.auto_mirrors = false;
+        primary.primary_only = true;
         primary.mirrors.clear();
         primary.done = 0;
         primary.matched_mirrors = 0;
         live.update(|j| {
             j.sha256 = None;
+            j.primary_only = true;
             j.matched_mirrors = 0;
             j.status = Status::Retrying;
             j.note = Some("Checksum mismatch. Retrying the original link alone.".into());

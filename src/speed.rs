@@ -1,8 +1,54 @@
 use std::time::{Duration, Instant};
 
 const MIN_INTERVAL: Duration = Duration::from_millis(100);
-const SMOOTHING_SECONDS: f64 = 1.0;
+const STARTUP_SECONDS: f64 = 1.5;
+const SMOOTHING_SECONDS: f64 = 5.0;
 const STALL_TIMEOUT: Duration = Duration::from_secs(3);
+const ETA_WINDOW: Duration = Duration::from_secs(5);
+const HISTORY_SECONDS: f64 = 30.0;
+
+/// Timed byte counts keep a burst and the quiet time before it together.
+/// The ETA uses a longer history than the displayed speed, without storing
+/// samples or repeatedly averaging already-rounded speeds.
+#[derive(Debug, Default)]
+struct Forecast {
+    elapsed: Duration,
+    bytes: u64,
+    previous: Option<(f64, f64)>, // elapsed seconds and rate of the previous window
+    history: f64,
+    rate: f64,
+}
+
+impl Forecast {
+    /// Return a new display baseline after startup or a sustained rate change.
+    fn progress(&mut self, elapsed: Duration, bytes: u64) -> Option<f64> {
+        self.elapsed += elapsed;
+        self.bytes += bytes;
+        if self.elapsed < ETA_WINDOW {
+            return None;
+        }
+        let seconds = std::mem::take(&mut self.elapsed).as_secs_f64();
+        let rate = std::mem::take(&mut self.bytes) as f64 / seconds;
+        let Some((last_seconds, last_rate)) = self.previous.replace((seconds, rate)) else {
+            self.history = seconds;
+            self.rate = rate;
+            return Some(rate);
+        };
+
+        // A single slow or fast window is common with segmented transfers.
+        // Require two independent windows on the same side of a 1.5x change.
+        if rate.min(last_rate) > self.rate * 1.5 || rate.max(last_rate) * 1.5 < self.rate {
+            self.history = last_seconds + seconds;
+            self.rate = (last_rate * last_seconds + rate * seconds) / self.history;
+            return Some(self.rate);
+        }
+
+        // Start with the actual mean, then age out old data gradually.
+        self.history = (self.history + seconds).min(HISTORY_SECONDS);
+        self.rate += (rate - self.rate) * (seconds / self.history);
+        None
+    }
+}
 
 /// A smoothed transfer rate for one cumulative download counter.
 #[derive(Debug, Default)]
@@ -11,6 +57,7 @@ pub struct Speed {
     last_received: u64,
     last_progress: Option<Instant>,
     bytes_per_second: f64,
+    forecast: Forecast,
 }
 
 impl Speed {
@@ -33,21 +80,46 @@ impl Speed {
         let bytes = received - before;
         let seconds = elapsed.as_secs_f64();
         let rate = bytes as f64 / seconds;
-        if self
-            .last_progress
-            .is_none_or(|t| now.saturating_duration_since(t) >= STALL_TIMEOUT)
+        // An observed stall or a long gap in sampling (e.g. sleep) invalidates
+        // the forecast. A short pause between packets still counts as time.
+        if elapsed >= STALL_TIMEOUT
+            || (bytes == 0
+                && self
+                    .last_progress
+                    .is_some_and(|t| now.saturating_duration_since(t) >= STALL_TIMEOUT))
         {
-            // Seed immediately on progress and discard stale rates on stalls.
+            self.last_progress = None;
+            self.forecast = Forecast::default();
+        }
+        if self.last_progress.is_none() {
             self.bytes_per_second = rate;
         } else {
-            // Weight by elapsed time so UI refresh jitter doesn't change the decay.
-            let weight = 1.0 - (-seconds / SMOOTHING_SECONDS).exp();
+            // Let the first packet's influence fade quickly until we have
+            // a full window. Time weighting keeps refresh jitter out.
+            let smoothing = if self.forecast.previous.is_none() {
+                STARTUP_SECONDS
+            } else {
+                SMOOTHING_SECONDS
+            };
+            let weight = 1.0 - (-seconds / smoothing).exp();
             self.bytes_per_second += weight * (rate - self.bytes_per_second);
         }
         if bytes > 0 {
-            self.last_progress = Some(now);
+            let last = self.last_progress.replace(now).unwrap_or(start);
+            if elapsed < STALL_TIMEOUT
+                && let Some(mean) = self
+                    .forecast
+                    .progress(now.saturating_duration_since(last), bytes)
+            {
+                self.bytes_per_second = mean;
+            }
         }
         self.bytes_per_second.round() as u64
+    }
+
+    /// Withhold a prediction until a full window has been measured.
+    pub fn eta(&self, remaining: u64) -> Option<u64> {
+        eta(remaining, self.forecast.rate.round() as u64)
     }
 }
 
@@ -133,6 +205,107 @@ mod tests {
         assert_eq!(speed.sample(start + TICK, 1600), 4000);
         assert_eq!(speed.sample(start + TICK, 1200), 0);
         assert_eq!(speed.sample(start + TICK * 2, 1450), 1000);
+    }
+
+    #[test]
+    fn eta_waits_for_new_data_after_start_stall_reset_and_sleep() {
+        let mut speed = Speed::default();
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        speed.sample(start, 5_000);
+        for second in 1..5 {
+            speed.sample(at(second), 5_000 + second * 1_000);
+            assert_eq!(speed.eta(60_000), None);
+        }
+        speed.sample(at(5), 10_000);
+        assert_eq!(speed.eta(60_000), Some(60));
+        assert!(speed.sample(at(7), 10_000) > 500);
+        assert_eq!(speed.eta(60_000), Some(60));
+        assert_eq!(speed.sample(at(8), 10_000), 0);
+        assert_eq!(speed.eta(60_000), None);
+        assert_eq!(speed.eta(0), Some(0));
+        for second in 9..=13 {
+            assert_eq!(speed.sample(at(second), 10_000 + (second - 8) * 500), 500);
+        }
+        assert_eq!(speed.eta(60_000), Some(120));
+        assert_eq!(speed.sample(at(13), 0), 0);
+        assert_eq!(speed.eta(60_000), None);
+        for second in 14..=18 {
+            speed.sample(at(second), (second - 13) * 200);
+        }
+        assert_eq!(speed.eta(60_000), Some(300));
+        speed.sample(at(100), 2_000);
+        assert_eq!(speed.eta(60_000), None);
+    }
+
+    #[test]
+    fn bursts_keep_their_quiet_intervals_in_the_forecast() {
+        let mut speed = Speed::default();
+        let start = Instant::now();
+        speed.sample(start, 0);
+        // Uneven delivery with two-second gaps, averaging one thousand bytes/s.
+        let mut done = 0;
+        for i in 1..=60 {
+            done += [3_000, 0, 0, 1_600, 400][(i - 1) % 5];
+            let rate = speed.sample(start + Duration::from_secs(i as u64), done);
+            if i >= 5 {
+                assert!((650..1_450).contains(&rate), "second {i}: {rate}");
+                assert_eq!(speed.eta(60_000), Some(60));
+            }
+        }
+    }
+
+    #[test]
+    fn replay_bursty_transfer_at_engine_tick_rate() {
+        // Rounded one-second increments in hundredths of a MiB. Replay the
+        // same bytes over five ticks per second, including two empty seconds.
+        const TRACE: [u64; 90] = [
+            73, 130, 186, 38, 25, 33, 56, 112, 153, 28, 20, 41, 150, 75, 69, 156, 178, 69, 2, 5,
+            20, 155, 183, 150, 77, 23, 27, 59, 22, 86, 91, 198, 78, 103, 103, 11, 56, 14, 70, 111,
+            211, 78, 41, 52, 150, 19, 0, 23, 73, 114, 117, 66, 17, 30, 95, 44, 108, 94, 41, 23,
+            138, 100, 48, 27, 0, 33, 28, 122, 191, 261, 103, 0, 8, 34, 12, 41, 0, 0, 30, 169, 153,
+            44, 50, 136, 319, 102, 0, 12, 38, 0,
+        ];
+        const MIB: u64 = 1024 * 1024;
+        let mut speed = Speed::default();
+        let mut time = Instant::now();
+        let mut done = 0;
+        speed.sample(time, done);
+        for (second, delta) in TRACE.iter().enumerate() {
+            let start = done;
+            for tick in 1..=5 {
+                time += Duration::from_millis(200);
+                done = start + delta * MIB * tick / 500;
+                let displayed = speed.sample(time, done);
+                if second >= 5 {
+                    assert!((MIB / 4..MIB * 3 / 2).contains(&displayed));
+                    let seconds_left = speed.eta(26 * 1024 * MIB - done).unwrap();
+                    assert!((7 * 3600..12 * 3600).contains(&seconds_left));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sustained_changes_replace_old_rates_but_one_slow_window_does_not() {
+        let mut speed = Speed::default();
+        let mut time = Instant::now();
+        let mut done = 0;
+        speed.sample(time, done);
+        let mut advance = |seconds, rate| {
+            let mut displayed = 0;
+            for _ in 0..seconds {
+                time += Duration::from_secs(1);
+                done += rate;
+                displayed = speed.sample(time, done);
+            }
+            (displayed, speed.eta(60_000).unwrap())
+        };
+        assert_eq!(advance(30, 1_000), (1_000, 60));
+        let (_, eta) = advance(5, 100);
+        assert!((60..80).contains(&eta));
+        assert_eq!(advance(5, 100), (100, 600));
+        assert_eq!(advance(10, 2_000), (2_000, 30));
     }
 
     #[test]

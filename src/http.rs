@@ -15,7 +15,7 @@ use crate::{
     work,
 };
 pub(crate) use adaptive::Connections;
-use adaptive::{Balancer, Block};
+use adaptive::{Balancer, Block, Tuner};
 use anyhow::{Context, Result, anyhow, ensure};
 use budget::{Budget, Turn};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -43,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 pub struct Pool {
     pub client: Client,
     pub limiter: Arc<Limiter>,
+    pub(crate) auto_mirrors: bool,
     file_limiter: Option<Arc<Limiter>>,
     budget: Arc<Budget>,
     hosts: Arc<Mutex<VecDeque<HostLimit>>>,
@@ -60,6 +61,7 @@ impl Pool {
         Self {
             client,
             limiter: Arc::new(Limiter::new(limit)),
+            auto_mirrors: true,
             file_limiter: None,
             budget: Arc::default(),
             hosts: Default::default(),
@@ -389,14 +391,14 @@ impl SegmentSession<'_> {
         block: &Block,
         source: &Source,
         permit: &budget::Permit<'_>,
+        request_size: Option<u64>,
     ) -> Result<StreamEnd> {
-        let span = block.span();
         let counter = &block.written;
-        let Some(rest) = span.remaining(counter.load(Relaxed)) else {
+        let Some(rest) = block.request(request_size) else {
             return Ok(StreamEnd::Complete);
         };
         let request = || {
-            self.pool
+            source
                 .client
                 .get(&source.url)
                 .header(RANGE, format!("bytes={}-{}", rest.start, rest.end))
@@ -504,6 +506,7 @@ impl SegmentSession<'_> {
             _ = cancel.cancelled() => return Ok(()),
             result = Sources::discover(self, max, pending.len()) => result,
         };
+        let mut checking = sources.automatic_pending;
         self.live.update(|j| {
             j.status = Status::Downloading;
             j.done = saved;
@@ -521,7 +524,16 @@ impl SegmentSession<'_> {
         let mut tasks = FuturesUnordered::new();
         let mut retry = None;
         let mut checkpoint: Option<Checkpoint> = None;
-        let mut lanes = max;
+        // A retry already has a conservative starting point and its own
+        // recovery rule. Never race that rule or a configured rate cap.
+        let mut tuner = if max == ceiling && self.pool.effective_rate() == 0 {
+            Tuner::new(max, pending.len())
+        } else {
+            None
+        };
+        let mut lanes = tuner.as_ref().map_or(max, |t| t.lanes);
+        let checks = Sources::discover_automatic(self, lanes);
+        tokio::pin!(checks);
         let mut successes = 0;
         let mut refused = 0usize;
         let mut finished = 0usize;
@@ -530,22 +542,34 @@ impl SegmentSession<'_> {
         let mut balance = tokio::time::interval(Duration::from_millis(200));
         balance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let result = loop {
-            while tasks.len() < lanes && retry.is_none() {
+            // Start the primary immediately. Keep at most two slots for
+            // verification and leave a range for the first matching source
+            // unless the primary is already ready to start the final range.
+            let target = if checking {
+                let available = lanes - (lanes / 2).min(2);
+                available
+                    .min((pending.len() + tasks.len()).saturating_sub(1))
+                    .max(1)
+            } else {
+                lanes
+            };
+            while tasks.len() < target && retry.is_none() {
                 let Some(&index) = pending.front() else {
                     break;
                 };
-                let Some((origin, source, permit)) = sources.admit(turn) else {
+                let Some((origin, source, permit)) = sources.admit(turn, &blocks[index]) else {
                     break;
                 };
                 pending.pop_front();
                 let block = blocks[index].clone();
                 let stop = balancer.start(index, &block);
+                let size = tuner.as_mut().and_then(|t| t.request_size(tasks.len()));
                 tasks.push(async move {
                     let _connection = self.live.connections.track(index, &block);
                     let outcome = tokio::select! {
                         biased;
                         _ = stop.cancelled() => None,
-                        result = self.fetch(&block, &source, &permit) => match result {
+                        result = self.fetch(&block, &source, &permit, size) => match result {
                             Ok(StreamEnd::Shared) => None,
                             Ok(StreamEnd::Complete) => Some(Ok(())),
                             Err(error) => Some(Err(error)),
@@ -554,7 +578,7 @@ impl SegmentSession<'_> {
                     (index, origin, outcome)
                 });
             }
-            let queued = tasks.len() < lanes && !pending.is_empty() && retry.is_none();
+            let queued = tasks.len() < target && !pending.is_empty() && retry.is_none();
             if !queued {
                 turn.withdraw();
             }
@@ -575,11 +599,22 @@ impl SegmentSession<'_> {
                     // existing ranges finish without dropping buffered bytes.
                     streams.initial = *streams.preference.borrow_and_update();
                     (lanes, ceiling) = streams.limits(self.pool, &self.origin);
+                    // Respect an explicit live choice for this transfer.
+                    tuner = None;
                     turn.retune();
                     successes = 0;
                 }
+                // Keep polling the verifier's deadline while in-flight
+                // requests drain, so its budget permits are always released.
+                alternates = &mut checks, if checking => {
+                    checking = false;
+                    if retry.is_none() {
+                        sources.extend(alternates);
+                        self.live.update(|j| j.matched_mirrors = sources.len() - 1);
+                    }
+                }
                 _ = turn.wait(), if queued => {}
-                _ = balance.tick(), if retry.is_none() && !tasks.is_empty() && tasks.len() < lanes
+                _ = balance.tick(), if retry.is_none() && !tasks.is_empty() && tasks.len() < target
                     && pending.is_empty() && self.pool.effective_rate() == 0 => {
                     if sources.has_spare(turn)
                         && let Some(suffix) = balancer.assist(&blocks, Instant::now())
@@ -591,6 +626,13 @@ impl SegmentSession<'_> {
                     }
                 }
                 _ = tick.tick() => {
+                    if let Some(t) = &mut tuner
+                        && !checking && retry.is_none() && !pending.is_empty() {
+                        let comparable = self.pool.effective_rate() == 0 && !turn.contended();
+                        let done = blocks.iter().map(|block| block.done()).sum();
+                        t.observe(Instant::now(), done, tasks.len(), comparable);
+                        lanes = t.lanes;
+                    }
                     if checkpoint.as_ref().is_some_and(|h|!h.is_finished()){continue;}
                     if let Some(h) = checkpoint.take() {
                         match h.await? {
@@ -606,6 +648,7 @@ impl SegmentSession<'_> {
                     };
                     let block = &blocks[index];
                     balancer.finish(index, block, matches!(result, Some(Ok(()))), source);
+                    sources.finish(block, matches!(result, Some(Ok(()))), self.pool.effective_rate() == 0);
                     match result {
                     None => {
                         if let Some(faster) = balancer.preferred { sources.prefer(faster); }
@@ -613,9 +656,12 @@ impl SegmentSession<'_> {
                     }
                     Some(Ok(()))=>{
                         sources.prefer(source);
+                        // A measured trial request may cover just the first
+                        // part of a block. Continue at its first unwritten byte.
+                        if block.remaining() > 0 { pending.push_front(index); }
                         finished += 1;
                         successes += 1;
-                        if successes >= 2 * lanes && lanes < ceiling {
+                        if tuner.is_none() && successes >= 2 * lanes && lanes < ceiling {
                             lanes += 1;
                             successes = 0;
                         }

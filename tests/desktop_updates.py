@@ -54,10 +54,13 @@ def exercise(page, online):
     loc("#menu button").filter(has_text="Changelog").click()
     expect(loc("#dialog-title")).to_have_text("Changelog")
     expect(loc("#release-history summary").first).to_have_text(f"Rill {VERSION} · Installed")
-    expect(loc("#release-history .release-notes").first).to_contain_text("Check for updates")
-    assert loc("#release-history details").count() >= 3
-    loc("#release-history summary").nth(1).click()
-    expect(loc("#release-history .release-notes").nth(1)).to_be_visible()
+    expect(loc("#release-history .release-notes").first).to_contain_text("Internet Archive torrents")
+    assert loc("#release-history details").count() >= 4
+    for version, text in [("0.6.2", "Adaptive connections"), ("0.6.1", "Check for updates")]:
+        release = loc("#release-history details").filter(has=loc("summary").filter(has_text=version))
+        release.locator("summary").click()
+        expect(release.locator(".release-notes")).to_be_visible()
+        expect(release.locator(".release-notes")).to_contain_text(text)
     loc("#cancel").click()
 
     if online:

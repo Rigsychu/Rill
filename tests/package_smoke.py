@@ -7,9 +7,11 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
+import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8"))["package"]["version"]
 DIST = ROOT / "dist"
 ID = (ROOT / "assets/extension-id.txt").read_text("ascii")
 
@@ -90,9 +92,9 @@ def verify():
             for file in source.iterdir():
                 assert (root / "extension" / file.name).read_bytes() == file.read_bytes()
             assert (root / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
-            assert json.loads((root / "extension/manifest.json").read_text("utf-8"))["version"] == "0.6.1"
+            assert json.loads((root / "extension/manifest.json").read_text("utf-8"))["version"] == VERSION
             assert request(exe,state,{"action":"ping"},"a"*32)["ok"] is False
-            assert request(exe,state,{"action":"ping"}) == {"ok":True,"media":full,"version":"0.6.1","queue":True,
+            assert request(exe,state,{"action":"ping"}) == {"ok":True,"media":full,"version":VERSION,"queue":True,
                                                        "controls":True,"review_links":True,"source_pages":True}
             if store := (ROOT / "assets/store-extension-id.txt").read_text("ascii").strip():
                 assert request(exe,state,{"action":"ping"},store)["ok"]
