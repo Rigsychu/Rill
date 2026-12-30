@@ -355,17 +355,37 @@ impl Target<'_> {
             for chunk in data.chunks(quantum) {
                 self.pool.acquire(chunk.len()).await;
                 buf.extend_from_slice(chunk);
-                if buf.len() >= buffer.bytes || last.elapsed() >= Duration::from_millis(85) {
-                    let len = buf.len();
+                // A helper can shorten our range while we await the network.
+                // Finish our new prefix without waiting for a full disk buffer
+                // or consuming more of the helper's bytes.
+                let prefix_ready = self.part.is_some_and(|(block, end)| {
+                    block.span().end < end && buf.len() as u64 >= block.remaining()
+                });
+                if prefix_ready
+                    || buf.len() >= buffer.bytes
+                    || last.elapsed() >= Duration::from_millis(85)
+                {
                     let before = Instant::now();
+                    let adaptive = large && self.pool.acceleration.disk.load(Relaxed);
+                    let grow = adaptive
+                        && !prefix_ready
+                        && buf.len() >= buffer.bytes
+                        && buffer.can_grow(
+                            before.duration_since(last),
+                            self.expected.map(|n| n - received),
+                        );
                     self.flush(&mut buf)?;
                     last = Instant::now();
                     buffer.wrote(
-                        len,
+                        grow,
                         last.duration_since(before),
-                        large && self.pool.acceleration.disk.load(Relaxed),
+                        adaptive,
                         &self.progress.connections.1,
                     );
+                    if buffer.bytes > buf.capacity() {
+                        // Grow while empty, leaving room for the last chunk.
+                        buf.reserve_exact(buffer.bytes + quantum);
+                    }
                     if let Some((block, end)) = self.part {
                         if block.remaining() == 0 && block.span().end < end {
                             return Ok(StreamEnd::Complete);
@@ -846,7 +866,11 @@ impl SegmentSession<'_> {
                             outcome.ok()?.ok().map(|data| Winner { index, span, data })
                         });
                     } else if sources.has_spare(turn)
-                        && let Some(suffix) = balancer.assist(&blocks, Instant::now())
+                        && let Some(suffix) = balancer.assist(
+                            &blocks,
+                            Instant::now(),
+                            features.predictive.load(Relaxed) && !streaming && !checking && !turn.contended(),
+                        )
                     {
                         if let Some(source) = balancer.preferred { sources.prefer(source); }
                         pending.push_back(blocks.len());
@@ -897,6 +921,19 @@ impl SegmentSession<'_> {
                         // A measured trial request may cover just the first
                         // part of a block. Continue at its first unwritten byte.
                         if block.remaining() > 0 { pending.push_front(index); }
+                        if features.predictive.load(Relaxed) && !streaming && !checking
+                            && retry.is_none() && self.pool.effective_rate() == 0 && !turn.contended()
+                        {
+                            // Keep the baseline across a partial last wave.
+                            // Another lane may be free just milliseconds later.
+                            if pending.len() >= target {
+                                balancer.sample_busy(&blocks, Instant::now());
+                            } else if pending.is_empty() && tasks.len() + 1 == target {
+                                // Evaluate the first free slot as soon as it
+                                // opens, then resume the normal tick cadence.
+                                balance.reset_immediately();
+                            }
+                        }
                         finished += 1;
                         successes += 1;
                         if tuner.is_none() && successes >= 2 * lanes && lanes < ceiling {

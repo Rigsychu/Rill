@@ -1,8 +1,9 @@
-use std::path::Path;
+use std::{fmt::Write, io::Read, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use sha2::{Digest, Sha256};
-use tokio::{fs::File, io::AsyncReadExt};
+use ring::digest::{Context as HashContext, SHA256};
+use tokio::fs::File;
+use tokio_util::sync::CancellationToken;
 
 const BUFFER_SIZE: usize = 256 * 1024;
 
@@ -25,28 +26,62 @@ pub async fn sha256(path: &Path) -> Result<String> {
     digest(file, path).await
 }
 
-pub(crate) async fn digest(mut file: File, path: &Path) -> Result<String> {
-    let mut hasher = Sha256::new();
+pub(crate) async fn digest(file: File, path: &Path) -> Result<String> {
+    // Keep the same staged handle. Read and hash on one worker, avoiding a
+    // buffer copy and a round trip to the async runtime for every chunk.
+    let file = file.into_std().await;
+    let cancel = CancellationToken::new();
+    let _guard = cancel.clone().drop_guard();
+    tokio::task::spawn_blocking(move || digest_reader(file, &cancel))
+        .await?
+        .with_context(|| format!("Failed to read {} for hashing", path.display()))
+}
+
+fn digest_reader(mut file: impl Read, cancel: &CancellationToken) -> std::io::Result<String> {
+    let mut hasher = HashContext::new(&SHA256);
     let mut buffer = vec![0; BUFFER_SIZE];
 
     loop {
-        let count = file
-            .read(&mut buffer)
-            .await
-            .with_context(|| format!("Failed to read {} for hashing", path.display()))?;
+        if cancel.is_cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let count = match file.read(&mut buffer) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if count == 0 {
             break;
         }
         hasher.update(&buffer[..count]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    let mut hex = String::with_capacity(64);
+    for byte in hasher.finish().as_ref() {
+        write!(&mut hex, "{byte:02x}").unwrap();
+    }
+    Ok(hex)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn cancelled_verification_stops_before_another_read() {
+        struct StopAfterRead(CancellationToken);
+        impl Read for StopAfterRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(!self.0.is_cancelled());
+                self.0.cancel();
+                Ok(buf.len())
+            }
+        }
+        let token = CancellationToken::new();
+        let error = digest_reader(StopAfterRead(token.clone()), &token).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    }
 
     #[test]
     fn normalizes_case_and_surrounding_whitespace() {

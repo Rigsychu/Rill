@@ -186,9 +186,16 @@ impl Default for Buffer {
 }
 
 impl Buffer {
+    /// A larger allocation should last through at least two sampling
+    /// windows and still fill before the progress timer flushes it.
+    pub fn can_grow(&self, fill: Duration, remaining: Option<u64>) -> bool {
+        fill <= Duration::from_millis(40)
+            && remaining.is_none_or(|n| n >= 8 * (2 * self.bytes) as u64)
+    }
+
     /// Target short synchronous writes. Grow only on full buffers and
     /// shrink on slow writes. The 85 ms progress cutoff remains in force.
-    pub fn wrote(&mut self, len: usize, elapsed: Duration, adaptive: bool, metrics: &Metrics) {
+    pub fn wrote(&mut self, grow: bool, elapsed: Duration, adaptive: bool, metrics: &Metrics) {
         let ms = elapsed.as_secs_f64() * 1000.;
         self.average = if self.samples == 0 {
             ms
@@ -201,7 +208,7 @@ impl Buffer {
         } else if self.samples.is_multiple_of(4) {
             if self.average > 8. {
                 self.bytes = (self.bytes / 2).max(32 * 1024);
-            } else if self.average < 2. && len >= self.bytes {
+            } else if self.average < 2. && grow {
                 self.bytes = (self.bytes * 2).min(1024 * 1024);
             }
         }
@@ -259,17 +266,20 @@ mod tests {
     #[test]
     fn adaptive_buffer_bounds_and_shadow_policy() {
         let mut size = Buffer::default();
+        assert!(!size.can_grow(Duration::from_millis(55), None));
+        assert!(!size.can_grow(Duration::from_millis(5), Some(512 * 1024)));
+        assert!(size.can_grow(Duration::from_millis(5), Some(8 * 1024 * 1024)));
         let metrics = Metrics::default();
         metrics.start(8, 8, 0);
         for _ in 0..100 {
-            size.wrote(size.bytes, Duration::from_micros(100), true, &metrics);
+            size.wrote(true, Duration::from_micros(100), true, &metrics);
         }
         assert_eq!(size.bytes, 1024 * 1024);
         for _ in 0..100 {
-            size.wrote(size.bytes, Duration::from_millis(15), true, &metrics);
+            size.wrote(true, Duration::from_millis(15), true, &metrics);
         }
         assert_eq!(size.bytes, 32 * 1024);
-        size.wrote(size.bytes, Duration::from_millis(15), false, &metrics);
+        size.wrote(true, Duration::from_millis(15), false, &metrics);
         assert_eq!(size.bytes, 128 * 1024);
         let mut s = metrics.snapshot().unwrap();
         assert!(s.write_ms > 10.);

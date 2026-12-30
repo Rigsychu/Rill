@@ -422,9 +422,29 @@ impl Balancer {
         Some((index, f.source, block.request(None)?))
     }
 
+    // At a wave boundary a fast prefix can hide a recent slowdown. Keep a
+    // progress baseline while all lanes are occupied, without starting any
+    // requests or changing the stall timer on a lane that hasn't moved.
+    pub fn sample_busy(&mut self, blocks: &[Arc<Block>], now: Instant) {
+        for (&i, flight) in &mut self.active {
+            let done = blocks[i].done();
+            if done > flight.observed
+                && now.duration_since(flight.last) >= Duration::from_millis(150)
+            {
+                flight.observed = done;
+                flight.last = now;
+            }
+        }
+    }
+
     // Observe all lanes, but spend a spare connection only when another
     // successful response demonstrated enough headroom to save useful time.
-    pub fn assist(&mut self, blocks: &[Arc<Block>], now: Instant) -> Option<Arc<Block>> {
+    pub fn assist(
+        &mut self,
+        blocks: &[Arc<Block>],
+        now: Instant,
+        predictive: bool,
+    ) -> Option<Arc<Block>> {
         if self.best == 0. || self.assists >= 32 || blocks.len() >= MAX_BLOCKS {
             return None;
         }
@@ -462,9 +482,16 @@ impl Balancer {
             };
             flight.observed = block.done();
             flight.last = now;
+            // A large, sustained gap can justify helping on the first
+            // observation. Keep the full warmup for closer calls.
+            let warmup = if predictive && flight.rate * 4. <= self.best && delta >= MIN_TAIL {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_millis(300)
+            };
             if left < 2 * MIN_TAIL
                 || flight.rate * 1.65 > self.best
-                || now.duration_since(flight.start) < Duration::from_millis(300)
+                || now.duration_since(flight.start) < warmup
             {
                 continue;
             }
@@ -720,6 +747,64 @@ mod tests {
     }
 
     #[test]
+    fn predictive_help_requires_a_clear_gap_during_warmup() {
+        for (predictive, bytes, help) in [
+            (false, M / 2, false),
+            (true, M / 2, true),
+            (true, MIN_TAIL / 2, false),
+            (true, 3 * M, false),
+        ] {
+            let mut b = Balancer {
+                best: 32. * M as f64,
+                ..Default::default()
+            };
+            let blocks = [Block::new(
+                0,
+                Span {
+                    start: 0,
+                    end: 8 * M - 1,
+                },
+                0,
+            )];
+            b.start(0, &blocks[0], 0);
+            let now = b.active[&0].start + Duration::from_millis(250);
+            blocks[0].written.store(bytes, Relaxed);
+            assert_eq!(b.assist(&blocks, now, predictive).is_some(), help);
+        }
+    }
+
+    #[test]
+    fn a_fast_prefix_does_not_hide_a_slow_last_wave() {
+        let mut b = Balancer {
+            best: 32. * M as f64,
+            ..Default::default()
+        };
+        let blocks = [Block::new(
+            0,
+            Span {
+                start: 0,
+                end: 8 * M - 1,
+            },
+            0,
+        )];
+        b.start(0, &blocks[0], 0);
+        let start = b.active[&0].start;
+        blocks[0].written.store(3 * M, Relaxed);
+        b.sample_busy(&blocks, start + Duration::from_millis(250));
+        assert_eq!(blocks[0].remaining(), 5 * M);
+        blocks[0].written.store(3 * M + M / 2, Relaxed);
+        let suffix = b
+            .assist(&blocks, start + Duration::from_millis(500), true)
+            .unwrap();
+        assert!(blocks[0].remaining() < M / 2);
+        assert!(crate::ranges::validate(
+            8 * M,
+            &[blocks[0].span(), suffix.span()]
+        ));
+        assert_eq!(blocks[0].done(), 3 * M + M / 2);
+    }
+
+    #[test]
     fn rebalances_only_slow_ranges_and_preserves_progress() {
         let mut b = Balancer {
             best: 24. * M as f64,
@@ -748,7 +833,7 @@ mod tests {
         assert_eq!(slow.record(M), (0, 0.25));
         fast.written.store(7 * M, Relaxed);
         let suffix = b
-            .assist(&blocks, Instant::now() + Duration::from_millis(400))
+            .assist(&blocks, Instant::now() + Duration::from_millis(400), false)
             .unwrap();
         assert!(suffix.start > 2 * M && suffix.start < 5 * M);
         assert!(crate::ranges::validate(
@@ -775,16 +860,22 @@ mod tests {
         )];
         let stop = b.start(0, &blocks[0], 0);
         let now = Instant::now();
-        assert!(b.assist(&blocks, now + Duration::from_secs(5)).is_none());
+        assert!(
+            b.assist(&blocks, now + Duration::from_secs(5), false)
+                .is_none()
+        );
         assert!(!stop.is_cancelled());
         b.best = M as f64;
         blocks[0].written.store(M, Relaxed);
         assert!(
-            b.assist(&blocks, now + Duration::from_millis(700))
+            b.assist(&blocks, now + Duration::from_millis(700), false)
                 .is_none()
         );
         assert!(!stop.is_cancelled());
-        assert!(b.assist(&blocks, now + Duration::from_secs(4)).is_none());
+        assert!(
+            b.assist(&blocks, now + Duration::from_secs(4), false)
+                .is_none()
+        );
         assert!(stop.is_cancelled());
         assert_eq!(blocks[0].remaining(), 7 * M);
     }
