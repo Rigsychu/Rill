@@ -156,7 +156,7 @@ The features in this section are available in the development build after 0.7.0.
 | Disk-aware buffering | Rill adjusts the write buffer in response to observed disk write times. |
 | Shadow scheduler | Download Doctor estimates an alternative connection count from measured samples. The estimate doesn't start another transfer. |
 | Protocol racing | Rill compares response times on different scheduled ranges. Standard builds include HTTP/1.1 and HTTP/2. For an experimental HTTP/3 build, set `RUSTFLAGS="--cfg reqwest_unstable"` and add `--features http3` to the Cargo build command. |
-| Gaming mode | Enter an extra delay target of 5–250 ms. Sustained increases in HTTP response time reduce direct download throughput. Server delays also affect the estimate. Rill doesn't measure your game ping. Set 0 to disable. |
+| Gaming mode | Start with **Balanced** (40 ms) for most games. **Competitive** (15 ms) slows downloads sooner, while **Speed first** (100 ms) lets downloads run faster for longer. Choose **Off** to disable it. **Advanced** lets you set a custom delay from 5 to 250 ms. |
 | Primary and secondary network | Select addresses on two different connections. Only eligible ranges use the second address. The allowance is in MiB per running app session and includes canceled or failed requests. Restarting resets the allowance. It excludes protocol overhead, probes, full streams and traffic routed by the OS. Either connection may incur charges. |
 
 The last route, gaming cap and HTTP delay in Download Doctor describe app-wide activity. For a direct download, open **New download → Mirrors & SHA-256 · Finish by** and enter a local time. You can also right-click a row to set, change or clear its deadline. Earlier deadlines take priority for free slots. Once the size is known, Rill paces the remaining bytes with 15% headroom and releases the pacing target in the last 30 seconds. Existing speed limits remain in effect. A deadline can't guarantee completion.
@@ -167,7 +167,7 @@ Right-click an unfinished download and choose **Download Doctor**.
 
 - **Can it finish on time?** With 3.6 GB left and one hour to go, you need an average of 1 MB/s. Check **Average needed** against your current speed and file limit. If your limit is 500 KB/s, move the deadline or raise the limit. Rill won't override it.
 - **Would more connections help?** Enable **Shadow scheduler** before a large, uncapped direct download. Rill needs enough ranges and time to compare two connection counts. **Shadow estimate** uses those measurements without downloading a second copy. A short transfer may finish before a comparison is possible.
-- **Why did speed fall during a game?** Check **Added HTTP delay** and **Gaming cap**. A slow server can trigger the same response as a busy connection. Set the delay target to zero to turn off Gaming mode. Any speed limits you set separately still apply.
+- **Why did speed fall during a game?** Check **Added HTTP delay** and **Gaming cap**. Rill measures download server response times. A slow server can trigger the same response as a busy connection. Choose **Off** under Gaming mode to stop automatic slowdowns. Any speed limits you set separately still apply.
 
 ### Repair or update a file
 

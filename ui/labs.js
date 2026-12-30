@@ -11,6 +11,13 @@ window.RillLabs = function RillLabs(options) {
     ["protocols", "Protocol racing", "Compare response times on separate ranges and prefer the faster route."],
   ];
 
+  const gamingPresets = [
+    [0, "Off", "Downloads run normally. Choose Balanced if you’re unsure where to start."],
+    [15, "Competitive", "Rill slows downloads sooner to keep fast-paced games responsive."],
+    [40, "Balanced", "Good for most games. Rill eases off when your connection slows down."],
+    [100, "Speed first", "Keep downloads fast. Rill only slows them down when delays get large."],
+  ];
+
   function open() {
     const labs = state().settings.labs;
     const option = ([key, title, description]) => `<label class="lab-option">
@@ -20,9 +27,19 @@ window.RillLabs = function RillLabs(options) {
       <div><p class="hint">Optional experiments for direct downloads. Results depend on the server and your connection.</p>
         <div class="lab-list">${features.map(option).join("")}</div>
         <p class="hint" id="lab-network" role="status">Checking available routes…</p></div>
-      <div><label class="lbl" for="lab-gaming">Gaming mode <span>Extra delay in ms · 0 turns it off</span></label>
-        <input type="number" min="0" max="250" id="lab-gaming" value="${labs.gaming_ms}">
-        <p class="hint">Set 5–250 ms to slow transfers when HTTP responses take longer. Server load can affect this reading.</p></div>
+      <div>
+        <div class="lbl"><strong id="gaming-title">Gaming mode</strong>
+          <button type="button" class="textlink" id="gaming-advanced" aria-controls="gaming-custom">Advanced</button></div>
+        <div class="gaming-presets" id="gaming-presets" role="radiogroup" aria-labelledby="gaming-title" aria-describedby="gaming-hint">
+          ${gamingPresets.map(([ms, label]) => `<label><input type="radio" name="gaming" value="${ms}">${label}</label>`).join("")}
+        </div>
+        <p class="hint" id="gaming-hint" role="status"></p>
+        <div id="gaming-custom" hidden>
+          <label class="lbl" for="lab-gaming">Extra delay <span>5–250 ms · 0 turns it off</span></label>
+          <input type="number" min="0" max="250" id="lab-gaming" value="${labs.gaming_ms}">
+          <p class="hint">Lower values slow downloads sooner. Rill measures how quickly download servers respond.</p>
+        </div>
+      </div>
       <div><div class="lab-pair">${["Primary", "Secondary"].map((name, i) => `<div>
           <label class="lbl" for="lab-link-${i}">${name} network</label>
           <select id="lab-link-${i}"></select></div>`).join("")}</div>
@@ -31,6 +48,29 @@ window.RillLabs = function RillLabs(options) {
         <input type="number" min="1" max="4294967295" id="lab-budget" value="${labs.secondary_mib || 256}">
         <p class="hint">Counts ranges requested on the secondary address, even on cancellation. Excludes overhead, probes, full streams and system routing. Both networks may incur charges.</p></div>`,
       buttons("Save", "check"), true);
+    const delay = $("lab-gaming");
+    const advanced = $("gaming-advanced");
+    const radios = $("gaming-presets").querySelectorAll("input");
+    function showAdvanced(visible) {
+      $("gaming-custom").hidden = !visible;
+      advanced.setAttribute("aria-expanded", String(visible));
+      advanced.textContent = visible ? "Hide advanced" : "Advanced";
+    }
+    function syncGaming() {
+      const ms = delay.valueAsNumber;
+      const preset = gamingPresets.find(([value]) => value === ms);
+      for (const radio of radios) radio.checked = Number(radio.value) === ms;
+      $("gaming-hint").textContent = preset ? preset[2] :
+        Number.isInteger(ms) && ms >= 5 && ms <= 250 ? `Custom delay of ${ms} ms.` : "Choose a preset or enter a valid delay.";
+      return preset;
+    }
+    showAdvanced(!syncGaming());
+    click("gaming-advanced", () => showAdvanced($("gaming-custom").hidden));
+    delay.oninput = syncGaming;
+    for (const radio of radios) radio.onchange = () => {
+      delay.value = radio.value;
+      syncGaming();
+    };
     const status = $("lab-network");
     function populate(addresses) {
       for (let i = 0; i < 2; i++) {
@@ -52,8 +92,10 @@ window.RillLabs = function RillLabs(options) {
       const interfaces = [0, 1].map(i => $("lab-link-" + i).value).filter(Boolean);
       if (interfaces.length && new Set(interfaces).size !== 2) throw Error("Choose two different addresses or turn both off.");
       const gaming_ms = $("lab-gaming").valueAsNumber;
-      if (!Number.isInteger(gaming_ms) || gaming_ms !== 0 && (gaming_ms < 5 || gaming_ms > 250))
+      if (!Number.isInteger(gaming_ms) || gaming_ms !== 0 && (gaming_ms < 5 || gaming_ms > 250)) {
+        showAdvanced(true);
         throw Error("Use 0 or a delay from 5 to 250 ms.");
+      }
       const secondary_mib = interfaces.length ? $("lab-budget").valueAsNumber : 0;
       if (interfaces.length && (!Number.isInteger(secondary_mib) || !$("lab-budget").checkValidity()))
         throw Error("Enter a positive secondary allowance in MiB.");
