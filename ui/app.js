@@ -3,6 +3,8 @@
   const $ = (id) => document.getElementById(id);
   const $$ = (selector) => [...document.querySelectorAll(selector)];
   const platform = window.rillPlatform || "windows";
+  const appName = window.rillPreview ? "Rill Labs" : "Rill";
+  const quitLabel = "Quit " + appName;
   const mac = platform === "macos", windows = platform === "windows";
   const system = windows ? "Windows" : mac ? "macOS" : "Linux";
   const manager = windows ? "Explorer" : mac ? "Finder" : "your file manager";
@@ -59,7 +61,6 @@
     downloading: "Downloading",
     queued: "Queued",
     scheduled: "Scheduled",
-    verifying: "Finishing",
     failed: "Failed",
     completed: "Completed",
     paused: "Paused",
@@ -130,7 +131,7 @@
     if (!window.ipc) throw new Error("Rill lost its desktop connection. Reopen the app and try again.");
     window.ipc.postMessage(body);
   };
-  const mini = RillMini({ send, run, act, closeMenu, selected, one, jobs: () => data.jobs, labels: t });
+  const mini = RillMini({ appName, send, run, act, closeMenu, selected, one, jobs: () => data.jobs, labels: t });
   function rpc(cmd, args = {}) {
     return new Promise((resolve, reject) => {
       const id = ++seq;
@@ -176,6 +177,7 @@
   }
   async function integration() {
     links = await rpc("integrations");
+    if (window.rillPreview) return;
     visible("linked", !!links.connected);
     if ($("bridge-heading")) text($("bridge-heading"), links.connected ? "Extension detected" : "Connect your browser");
     $("integrations").title = links.native ? "Browser bridge enabled" : "Set up browser integration";
@@ -464,7 +466,14 @@
     click("import-links", loadList);
     click("restore", () => act("restore", []));
     click("settings", () => settings());
-    click("integrations", () => browserSetup());
+    if (window.rillPreview) {
+      text(document.querySelector(".brand h1"), appName);
+      $("integrations").innerHTML = label("sparkle", "Transfer tuning", 16);
+      click("integrations", () => experiments().open());
+      visible("check-updates", false);
+    } else {
+      click("integrations", () => browserSetup());
+    }
     click("check-updates", () => { refreshDialog = updates.open(); });
     click("connect-button", () => browserSetup());
     click("dismiss", () => {
@@ -611,7 +620,10 @@
     text(q(".amount"), fmt.bytes(j.total));
     text(q(".rate"), j.status === "downloading" ? fmt.speed(j.speed) : "—");
     q(".rate").title = j.speed_limit && canLimit(j) ? "File limit · " + fmt.speed(j.speed_limit) : "";
-    text(q(".time"), j.status === "downloading" && j.eta ? fmt.duration(j.eta) : "—");
+    const time = q(".time"), range = fmt.etaRange(j, data.performance);
+    text(time, j.status === "downloading" && j.eta ? fmt.duration(j.eta) : "—");
+    const tip = range ? "At recent speeds · " + range : "";
+    if (time.title !== tip) time.title = tip;
     const finished = j.status === "completed",
       failed = j.status === "failed";
     const phase = q(".phase"),
@@ -644,11 +656,10 @@
       main.ariaLabel = main.title = title;
       main.disabled = false;
     }
-    let statusText = (j.torrent && active(j) && torrentPhases.get(j.note)) || t[j.status];
+    let statusText = (j.torrent && active(j) && torrentPhases.get(j.note)) || fmt.phase(j, t);
     if (j.note === "Waiting for network") statusText = "Offline";
     else if (j.note === "Waiting for a connection to this site") statusText = "Waiting";
     else if (j.retry_at && j.status === "queued") statusText = "Retry pending";
-    else if (j.status === "verifying" && j.expected) statusText = "Verifying";
     const showProgress = !finished && (!failed || j.done > 0) && j.status !== "queued" && j.status !== "scheduled";
     const percentage = showProgress && j.total ? fmt.percent(j.done, j.total) : "";
     text(phase.querySelector("b"), percentage);
@@ -846,7 +857,7 @@
     const search = !!filter.search;
     visible("empty-art", fresh);
     visible("empty-symbol", !fresh);
-    visible("connect", fresh && !links.connected && !dismissed);
+    visible("connect", !window.rillPreview && fresh && !links.connected && !dismissed);
     $("empty-symbol").innerHTML = ico(
       search
         ? "search"
@@ -1027,7 +1038,7 @@
       ["palette", "Themes", () => settings("appearance")],
       ["clock", "Changelog", updates.changelog],
       ["shortcuts", "Keyboard shortcuts", shortcuts, false, "?"],
-      ["power", "Quit Rill", quit, false, "Ctrl Q"],
+      ["power", quitLabel, quit, false, "Ctrl Q"],
     ]);
   }
   function jobMenu(j, el, event) {
@@ -1465,9 +1476,9 @@
       return;
     }
     confirmBox(
-      "Quit Rill",
-      "Active transfers will stop. Scheduled downloads need Rill running to start on time.",
-      "Quit Rill",
+      quitLabel,
+      "Active transfers will stop. Scheduled downloads need " + appName + " running to start on time.",
+      quitLabel,
       "power",
       exit,
     );
@@ -1488,7 +1499,7 @@
       ["Move in queue", "Alt ↑  ↓"],
       ["Remove from list", "Delete"],
       ["Settings", "Ctrl ,"],
-      ["Quit Rill", "Ctrl Q"],
+      [quitLabel, "Ctrl Q"],
     ];
     modalBox(
       "shortcuts",
@@ -2339,14 +2350,15 @@
       <div class="division"></div>
       ${toggle("auto", "Resume unfinished downloads on startup", "Manually paused files stay paused.", s.auto_resume)}
       ${toggle("tray-setting", mac ? "Use the menu bar" : "Use the system tray",
-        trayAvailable ? "Start quietly for browser downloads and keep working when the window closes."
-          : "No tray is available. Closing this window will quit Rill.", trayAvailable && s.tray)}
+        !trayAvailable ? "No tray is available. Closing this window will quit " + appName + "."
+          : window.rillPreview ? "Keep downloads running when the window closes."
+          : "Start quietly for browser downloads and keep working when the window closes.", trayAvailable && s.tray)}
       ${toggle("notifications", "Download notifications", "Show one summary when a batch finishes, including any failures.", s.notifications !== false)}
       ${toggle("keep-awake", "Prevent sleep while downloading", "The display can still turn off. Paused or scheduled jobs allow sleep.", s.keep_awake)}
       </div>
       <div class="settings-panel" id="panel-routing" role="tabpanel" aria-labelledby="tab-routing" hidden></div>
       <div class="settings-panel" id="panel-appearance" role="tabpanel" aria-labelledby="tab-appearance" hidden>${look.html}</div>`,
-      buttons("Save changes", "check", "primary", `<span class="grow code">Rill ${esc(data.version)}</span>`),
+      buttons("Save changes", "check", "primary", `<span class="grow code">${window.rillPreview ? "Rill Labs · Preview" : "Rill " + esc(data.version)}</span>`),
       true,
     );
     $("tray-setting").disabled = !trayAvailable;
@@ -2598,7 +2610,7 @@
       const badge = dialog.querySelector(".file-badge");
       RillFiles.paint(badge, j);
       updateBadge(badge, j);
-      text($("detail-status"), t[j.status] + (j.status === "downloading" ? " · " + fmt.speed(j.speed) : ""));
+      text($("detail-status"), fmt.phase(j, t) + (j.status === "downloading" ? " · " + fmt.speed(j.speed) : ""));
       text($("detail-progress"), done ? "100%" : fmt.percent(j.done, j.total));
       if (j.fusion && $("detail-fusion")) text($("detail-fusion"), fmt.bytes(j.fusion.reused) + " local · " + fmt.bytes(j.fusion.peers) + " from peers");
       let ratios = j.parts.length ? j.parts : [done ? 1 : j.total ? j.done / j.total : 0];
@@ -2670,7 +2682,8 @@
       text($("detail-time-kind"), done ? "Finished" : j.scheduled ? "Scheduled" : "Time left");
       text(
         $("detail-time"),
-        done ? fmt.date(j.finished) : j.scheduled ? fmt.date(j.scheduled) : fmt.duration(j.eta),
+        done ? fmt.date(j.finished) : j.scheduled ? fmt.date(j.scheduled) :
+          fmt.etaRange(j, data.performance) || fmt.duration(j.eta),
       );
       text($("sha"), hash || j.sha256 || (j.expected ? "Expected " + j.expected : done ? "" : "—"));
       const folder = !!j.torrent?.multi;
@@ -2895,6 +2908,6 @@
   send({ cmd: "ready" });
   run(integration);
   window.addEventListener("focus", () => {
-    if (modal === "integrations" || (!links.connected && !dialog.open)) run(integration);
+    if (!window.rillPreview && (modal === "integrations" || (!links.connected && !dialog.open))) run(integration);
   });
 })();

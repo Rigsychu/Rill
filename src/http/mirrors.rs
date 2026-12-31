@@ -32,141 +32,138 @@ pub(super) struct Sources {
     // crediting a different one. At most 16 lanes exist across all sources.
     items: Vec<Option<Mirror>>,
     preferred: Option<usize>,
-    pub automatic_pending: bool,
+    pub checking: bool,
     limited: bool,
     turn: usize,
 }
 
 impl Sources {
-    fn new(primary: Source, automatic_pending: bool, limited: bool) -> Self {
+    fn new(primary: Source, checking: bool, limited: bool) -> Self {
         Self {
             items: vec![Some(Mirror::new(primary))],
             preferred: None,
-            automatic_pending,
+            checking,
             limited,
             turn: 0,
         }
     }
 
-    fn eligible(session: &SegmentSession<'_>, lanes: usize, remaining: usize) -> bool {
-        !session.job.primary_only && remaining >= 2 && lanes >= 2 && session.total >= 1024 * 1024
+    fn eligible(session: &SegmentSession<'_>, lanes: usize) -> bool {
+        !session.job.primary_only && lanes >= 2 && session.total >= 1024 * 1024
     }
 
-    fn automatic(session: &SegmentSession<'_>, lanes: usize, remaining: usize) -> bool {
+    pub(super) fn automatic(session: &SegmentSession<'_>, lanes: usize) -> bool {
         session.job.mirrors.is_empty()
-            && Self::eligible(session, lanes, remaining)
+            && Self::eligible(session, lanes)
             && discovery::available(session)
     }
 
-    pub async fn discover(session: &SegmentSession<'_>, lanes: usize, remaining: usize) -> Self {
-        let mut result = Self::new(
+    pub fn discover(session: &SegmentSession<'_>, lanes: usize, remaining: usize) -> Self {
+        let checking = remaining >= 2
+            && Self::eligible(session, lanes)
+            && (!session.job.mirrors.is_empty() || Self::automatic(session, lanes));
+        Self::new(
             Source::primary(session, session.pool),
-            Self::automatic(session, lanes, remaining),
+            checking,
             session.pool.effective_rate() != 0,
-        );
-        if session.job.mirrors.is_empty() || !Self::eligible(session, lanes, remaining) {
-            return result;
-        }
-        session
-            .live
-            .update(|j| j.note = Some("Checking alternate links…".into()));
-        let mut verified = Vec::new();
-        let check = Self::verify(
-            session,
-            session.pool,
-            &session.job.mirrors,
-            lanes,
-            &mut verified,
-        );
-        let _ = tokio::time::timeout(Duration::from_secs(4), check).await;
-        result.extend(verified);
-        session.live.update(|j| j.note = None);
-        result
+        )
     }
 
-    /// Polled alongside the primary transfers. The timeout covers finding
-    /// candidates and validating them. No worker outlives the download.
-    pub async fn discover_automatic(session: &SegmentSession<'_>, lanes: usize) -> Vec<Source> {
-        let mut verified = Vec::new();
-        let check = async {
-            let Some(client) = crate::client::direct_client() else {
-                return;
+    /// Emit each check as it finishes so a stalled mirror cannot hold up a
+    /// healthy copy. The stream owns the shared deadline and every in-flight
+    /// permit. Dropping it on pause or a lower limit cancels all checks.
+    pub fn checks<'a>(
+        session: &'a SegmentSession<'_>,
+        slots: usize,
+    ) -> stream::BoxStream<'a, Option<Source>> {
+        let manual = !session.job.mirrors.is_empty();
+        let timeout = Duration::from_secs(if manual { 4 } else { 7 });
+        let preparation = async move {
+            let (pool, urls) = if manual {
+                (session.pool.clone(), session.job.mirrors.clone())
+            } else {
+                // Discovery and all subsequent requests to automatic copies
+                // must stay on approved hosts without following redirects.
+                let pool = Pool {
+                    client: crate::client::direct_client()?.clone(),
+                    ..session.pool.clone()
+                };
+                (pool, discovery::candidates(session, slots).await)
             };
-            // Share the very same rate limits and per-origin budget, but
-            // keep discovery, sampling and every alternate range on the
-            // approved hosts by disallowing redirects.
-            let pool = Pool {
-                client: client.clone(),
-                ..session.pool.clone()
-            };
-            let checks = (lanes / 2).clamp(1, 2);
-            let urls = discovery::candidates(session, checks).await;
-            if !urls.is_empty() {
-                Self::verify(session, &pool, &urls, checks, &mut verified).await;
+            if urls.is_empty() {
+                return None;
             }
+            let primary = Source::primary(session, &pool);
+            let reference = primary.samples(&pool, session.total).await.ok()?;
+            Some((urls, Arc::new((pool, reference))))
         };
-        // The primary is already writing data. Allow for TLS and several
-        // round trips to distant mirrors, without delaying a finished file.
-        let _ = tokio::time::timeout(Duration::from_secs(7), check).await;
-        verified
+        // Redirects can lead two manual links to the same final URL.
+        // Never reintroduce a copy that has already been retired.
+        let mut seen = std::collections::HashSet::new();
+        stream::once(preparation)
+            .filter_map(std::future::ready)
+            .flat_map(move |(urls, reference)| {
+                stream::iter(urls)
+                    .map(move |url| {
+                        let reference = reference.clone();
+                        async move {
+                            Self::verify_one(session, &reference.0, &url, &reference.1).await
+                        }
+                    })
+                    .buffer_unordered(slots)
+            })
+            .map(move |candidate| candidate.filter(|s| seen.insert(s.url.clone())))
+            .take_until(tokio::time::sleep(timeout))
+            .boxed()
     }
 
-    async fn verify(
+    async fn verify_one(
         session: &SegmentSession<'_>,
         pool: &Pool,
-        urls: &[String],
-        lanes: usize,
-        verified: &mut Vec<Source>,
-    ) {
-        let total = session.total;
-        let primary = Source::primary(session, pool);
-        let Ok(reference) = primary.samples(pool, total).await else {
-            return;
+        url: &str,
+        reference: &[u8],
+    ) -> Option<Source> {
+        let meta = {
+            let origin = reqwest::Url::parse(url).ok()?.origin();
+            let mut turn = Turn::new(pool);
+            let _slot = turn.enter(&origin).await;
+            probe::probe(&pool.client, url).await.ok()?
         };
-        let check_one = |url: &String| {
-            let url = url.clone();
-            let reference = &reference;
-            async move {
-                let meta = {
-                    let origin = reqwest::Url::parse(&url).ok()?.origin();
-                    let mut turn = Turn::new(pool);
-                    let _slot = turn.enter(&origin).await;
-                    probe::probe(&pool.client, &url).await.ok()?
-                };
-                let tag = meta.validator?;
-                if !meta.ranges
-                    || meta.total != Some(total)
-                    || meta.final_url == session.meta.final_url
-                    || (session.meta.final_url.starts_with("https:")
-                        && !meta.final_url.starts_with("https:"))
-                    || (session.job.expected.is_none()
-                        && (!tag.starts_with('"') || tag != session.tag))
-                {
-                    return None;
-                }
-                let source = Source {
-                    client: pool.client.clone(),
-                    origin: reqwest::Url::parse(&meta.final_url).ok()?.origin(),
-                    url: meta.final_url,
-                    tag,
-                };
-                (source.samples(pool, total).await.ok()? == *reference).then_some(source)
-            }
-        };
-        let mut checks = stream::iter(urls.iter().map(check_one)).buffer_unordered(lanes);
-        while let Some(candidate) = checks.next().await {
-            if let Some(source) = candidate
-                && !verified.iter().any(|other| other.url == source.url)
-            {
-                verified.push(source);
-            }
+        let tag = meta.validator?;
+        if !meta.ranges
+            || meta.total != Some(session.total)
+            || meta.final_url == session.meta.final_url
+            || (session.meta.final_url.starts_with("https:")
+                && !meta.final_url.starts_with("https:"))
+            || (session.job.expected.is_none() && (!tag.starts_with('"') || tag != session.tag))
+        {
+            return None;
         }
+        let source = Source {
+            client: pool.client.clone(),
+            origin: reqwest::Url::parse(&meta.final_url).ok()?.origin(),
+            url: meta.final_url,
+            tag,
+        };
+        (source.samples(pool, session.total).await.ok()? == reference).then_some(source)
     }
 
-    pub fn extend(&mut self, alternates: Vec<Source>) {
-        self.automatic_pending = false;
-        self.items
-            .extend(alternates.into_iter().map(|s| Some(Mirror::new(s))));
+    /// Return the count ever matched, including sources retired since.
+    pub fn accept(&mut self, source: Source) -> usize {
+        self.items.push(Some(Mirror::new(source)));
+        self.items.len() - 1
+    }
+
+    #[cfg(test)]
+    fn extend(&mut self, alternates: Vec<Source>) {
+        for source in alternates {
+            self.accept(source);
+        }
+        self.finish_checks();
+    }
+
+    pub fn finish_checks(&mut self) {
+        self.checking = false;
         if self.items.len() == 1
             && let Some(primary) = &mut self.items[0]
         {
@@ -182,7 +179,7 @@ impl Sources {
     /// Retired mirrors still contributed to earlier throughput samples.
     /// Only an unassisted primary can teach us this origin's useful limits.
     pub fn unassisted(&self) -> bool {
-        self.items.len() == 1 && !self.automatic_pending
+        self.items.len() == 1 && !self.checking
     }
 
     /// Prefer the highest useful rate per additional lane, but never wait
@@ -203,7 +200,7 @@ impl Sources {
         now: Instant,
     ) -> Option<(usize, Arc<Source>, Permit<'a>)> {
         // The common direct download has no mirror bookkeeping.
-        if self.items.len() == 1 && !self.automatic_pending {
+        if self.unassisted() {
             let source = &self.items[0].as_ref()?.source;
             return Some((0, source.clone(), turn.try_enter(&source.origin)?));
         }
@@ -263,7 +260,7 @@ impl Sources {
     }
 
     fn finish_at(&mut self, block: &Arc<Block>, success: bool, unlimited: bool, now: Instant) {
-        if self.items.len() == 1 && !self.automatic_pending {
+        if self.unassisted() {
             return;
         }
         if !self.limited && !unlimited {
@@ -624,7 +621,7 @@ mod tests {
         assert!(!sources.unassisted());
         sources.extend(Vec::new());
         assert!(sources.unassisted());
-        assert!(!sources.automatic_pending);
+        assert!(!sources.checking);
         assert_eq!(Arc::strong_count(&a), 1);
         sources.finish(&a, true, true);
         let (next, source, _) = sources.admit(&mut turn, &range(0)).unwrap();

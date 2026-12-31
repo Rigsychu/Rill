@@ -8,8 +8,8 @@ const ETA_WINDOW: Duration = Duration::from_secs(5);
 const HISTORY_SECONDS: f64 = 30.0;
 
 /// Timed byte counts keep a burst and the quiet time before it together.
-/// The ETA uses a longer history than the displayed speed, without storing
-/// samples or repeatedly averaging already-rounded speeds.
+/// The ETA uses a longer history than the displayed speed. Only completed
+/// windows enter the range, regardless of how often the meter is polled.
 #[derive(Debug, Default)]
 struct Forecast {
     elapsed: Duration,
@@ -17,6 +17,7 @@ struct Forecast {
     previous: Option<(f64, f64)>, // elapsed seconds and rate of the previous window
     history: f64,
     rate: f64,
+    recent: [f64; 6], // newest first, zero marks an unmeasured window
 }
 
 impl Forecast {
@@ -24,11 +25,23 @@ impl Forecast {
     fn progress(&mut self, elapsed: Duration, bytes: u64) -> Option<f64> {
         self.elapsed += elapsed;
         self.bytes += bytes;
+        // More than eight windows' worth of bytes could include a restored
+        // checkpoint. Drop the range immediately. Wait for a second fast
+        // window before counting a jump toward the point estimate.
+        let jump =
+            self.rate > 0.0 && self.bytes as f64 > self.rate * ETA_WINDOW.as_secs_f64() * 8.0;
+        if jump {
+            self.recent.fill(0.0);
+        }
         if self.elapsed < ETA_WINDOW {
             return None;
         }
         let seconds = std::mem::take(&mut self.elapsed).as_secs_f64();
         let rate = std::mem::take(&mut self.bytes) as f64 / seconds;
+        if !jump {
+            self.recent.rotate_right(1);
+            self.recent[0] = rate;
+        }
         let Some((last_seconds, last_rate)) = self.previous.replace((seconds, rate)) else {
             self.history = seconds;
             self.rate = rate;
@@ -37,9 +50,16 @@ impl Forecast {
 
         // A single slow or fast window is common with segmented transfers.
         // Require two independent windows on the same side of a 1.5x change.
-        if rate.min(last_rate) > self.rate * 1.5 || rate.max(last_rate) * 1.5 < self.rate {
+        let huge = self.rate * 8.0;
+        if rate > huge && last_rate <= huge {
+            return None;
+        }
+        if (rate.min(last_rate) > self.rate * 1.5 && (last_rate <= huge || rate > huge))
+            || rate.max(last_rate) * 1.5 < self.rate
+        {
             self.history = last_seconds + seconds;
             self.rate = (last_rate * last_seconds + rate * seconds) / self.history;
+            self.recent[2..].fill(0.0);
             return Some(self.rate);
         }
 
@@ -120,6 +140,41 @@ impl Speed {
     /// Withhold a prediction until a full window has been measured.
     pub fn eta(&self, remaining: u64) -> Option<u64> {
         eta(remaining, self.forecast.rate.round() as u64)
+    }
+
+    /// Seconds left at recent faster and slower paces. Trim one window on
+    /// each side so a single burst or lull cannot create a range by itself.
+    pub(crate) fn eta_range(&self, remaining: u64) -> Option<(u64, u64)> {
+        let expected = self.eta(remaining)?;
+        let mut rates = self.forecast.recent;
+        let count = rates.partition_point(|&rate| rate > 0.0);
+        if count < 4 || expected < 15 {
+            return None;
+        }
+        rates[..count].sort_unstable_by(f64::total_cmp);
+        let (low, high) = (rates[1], rates[count - 2]);
+        // Avoid giving a minutes-to-hours range for a link that alternates
+        // between near-stalls and full speed.
+        if high < low * 1.25 || high > low * 4.0 {
+            return None;
+        }
+
+        let fast = (remaining as f64 / high).floor() as u64;
+        let slow = (remaining as f64 / low).ceil() as u64;
+        if fast < 5 || slow - fast < 5 || !(fast..=slow).contains(&expected) {
+            return None;
+        }
+        // Round outwards. Longer waits don't warrant second-level precision.
+        let step = |seconds| match seconds {
+            0..120 => 5,
+            120..600 => 15,
+            600..3600 => 60,
+            3600..86400 => 300,
+            _ => 3600,
+        };
+        let fast = fast - fast % step(fast);
+        let slow = slow.checked_next_multiple_of(step(slow))?;
+        Some((fast, slow))
     }
 }
 
@@ -251,8 +306,115 @@ mod tests {
             if i >= 5 {
                 assert!((650..1_450).contains(&rate), "second {i}: {rate}");
                 assert_eq!(speed.eta(60_000), Some(60));
+                assert_eq!(speed.eta_range(60_000), None);
             }
         }
+    }
+
+    fn measure_windows(rates: &[u64], tick_ms: u64) -> (Speed, Instant, u64) {
+        let mut speed = Speed::default();
+        let mut time = Instant::now();
+        let mut done = 0;
+        speed.sample(time, done);
+        for rate in rates {
+            let start = done;
+            for tick in 1..=5_000 / tick_ms {
+                time += Duration::from_millis(tick_ms);
+                done = start + rate * tick * tick_ms / 1_000;
+                speed.sample(time, done);
+            }
+        }
+        (speed, time, done)
+    }
+
+    #[test]
+    fn eta_range_needs_independent_windows_at_any_poll_cadence() {
+        for tick in [20, 100, 200, 500, 1_000] {
+            let (mut short, time, done) = measure_windows(&[1_000, 3_000, 1_000], tick);
+            for _ in 0..100 {
+                short.sample(time, done);
+                assert_eq!(short.eta_range(60_000), None);
+            }
+            let (speed, _, _) = measure_windows(&[1_000, 3_000, 1_000, 3_000], tick);
+            assert_eq!(speed.eta(60_000), Some(30));
+            assert_eq!(speed.eta_range(60_000), Some((20, 60)));
+            assert_eq!(speed.eta_range(62_000), Some((20, 65)));
+            assert_eq!(speed.eta_range(6_200_000), Some((2_040, 6_300)));
+            assert_eq!(speed.eta_range(20_000), None);
+            assert_eq!(speed.eta_range(0), None);
+        }
+    }
+
+    #[test]
+    fn eta_range_ignores_noise_outliers_and_obsolete_paces() {
+        for rates in [
+            [1_000; 6],
+            [1_000, 1_100, 900, 900, 1_100, 1_000],
+            [1_000, 1_000, 1_000, 1_000, 1_000, 5_000],
+            [1_000, 1_000, 1_000, 1_000, 1_000, 100],
+            [1_000, 3_000, 1_000, 3_000, 5_000, 5_000],
+            [1_000, 3_000, 1_000, 3_000, 2_000, 10_000],
+        ] {
+            let (speed, _, _) = measure_windows(&rates, 200);
+            assert_eq!(speed.eta_range(120_000), None, "{rates:?}");
+        }
+        let (speed, _, _) = measure_windows(
+            &[
+                1_000, 3_000, 1_000, 3_000, 2_000, 2_000, 2_000, 2_000, 2_000,
+            ],
+            200,
+        );
+        assert_eq!(speed.eta_range(120_000), None);
+    }
+
+    #[test]
+    fn eta_range_does_not_span_orders_of_magnitude() {
+        for rates in [
+            [1_000_000, 1_000, 1_000_000, 1_000],
+            [1_000, 1_000_000, 1_000, 1_000_000],
+            [1_000, 4_001, 1_000, 4_001],
+        ] {
+            assert_eq!(measure_windows(&rates, 200).0.eta_range(60_000_000), None);
+        }
+        let (speed, _, _) = measure_windows(&[1_000, 4_000, 1_000, 4_000], 200);
+        assert_eq!(speed.eta_range(60_000), Some((15, 60)));
+    }
+
+    #[test]
+    fn eta_range_drops_on_stall_sleep_counter_reset_or_jump() {
+        let volatile = || measure_windows(&[1_000, 3_000, 1_000, 3_000], 200);
+        let (mut speed, time, done) = volatile();
+        assert_eq!(speed.eta_range(60_000), Some((20, 60)));
+        for second in 1..=3 {
+            speed.sample(time + Duration::from_secs(second), done);
+        }
+        assert_eq!(speed.eta_range(60_000), None);
+        for second in 1..=5 {
+            speed.sample(
+                time + Duration::from_secs(second + 3),
+                done + second * 1_000,
+            );
+        }
+        assert_eq!(speed.eta(60_000), Some(60));
+        assert_eq!(speed.eta_range(60_000), None);
+
+        let (mut speed, time, done) = volatile();
+        speed.sample(time + Duration::from_secs(10), done + 500);
+        assert_eq!(speed.eta_range(60_000), None);
+        let (mut speed, time, _) = volatile();
+        speed.sample(time, 0);
+        assert_eq!(speed.eta_range(60_000), None);
+        let (mut speed, time, done) = volatile();
+        speed.sample(time + TICK, done + 1_000_000);
+        assert_eq!(speed.eta(60_000), Some(30));
+        assert_eq!(speed.eta_range(60_000), None);
+        for tick in 2..=40 {
+            speed.sample(time + TICK * tick, done + 1_000_000 + u64::from(tick) * 500);
+            assert_eq!(speed.eta(60_000), Some(30));
+            assert_eq!(speed.eta_range(60_000), None);
+        }
+        let (speed, _, _) = measure_windows(&[1_000, 1_000, 20_000, 20_000], 200);
+        assert_eq!(speed.eta(60_000), Some(3));
     }
 
     #[test]
@@ -270,6 +432,7 @@ mod tests {
         let mut speed = Speed::default();
         let mut time = Instant::now();
         let mut done = 0;
+        let mut saw_range = false;
         speed.sample(time, done);
         for (second, delta) in TRACE.iter().enumerate() {
             let start = done;
@@ -279,11 +442,17 @@ mod tests {
                 let displayed = speed.sample(time, done);
                 if second >= 5 {
                     assert!((MIB / 4..MIB * 3 / 2).contains(&displayed));
-                    let seconds_left = speed.eta(26 * 1024 * MIB - done).unwrap();
+                    let remaining = 26 * 1024 * MIB - done;
+                    let seconds_left = speed.eta(remaining).unwrap();
                     assert!((7 * 3600..12 * 3600).contains(&seconds_left));
+                    if let Some((fast, slow)) = speed.eta_range(remaining) {
+                        assert!(second >= 19 && (fast..=slow).contains(&seconds_left));
+                        saw_range = true;
+                    }
                 }
             }
         }
+        assert!(saw_range);
     }
 
     #[test]

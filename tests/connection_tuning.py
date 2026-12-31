@@ -123,18 +123,88 @@ class ConnectionTuning(queue.QueueTests):
             self.action("pause", job)
             self.wait_job(job, "paused")
 
+    def test_a_slow_first_probe_keeps_room_for_both_files(self):
+        self.check_slow_probe(SIZE)
+
+    def test_short_files_without_tuning_leave_room_for_a_slow_probe(self):
+        self.check_slow_probe(5 * MIB + 17)
+
+    def check_slow_probe(self, size):
+        url = f"/range/tuning.bin?size={size}"
+        peer = url.replace("tuning.bin", "probing.bin")
+        probing, release = threading.Event(), threading.Event()
+
+        def stagger(request):
+            if request.headers.get("If-Range"):
+                return False
+            if request.path == peer:
+                probing.set()
+                release.wait(8)
+            else:
+                probing.wait(5)
+            return False
+
+        self.origin.before_request = stagger
+        with self.origin.hold_responses(5, segments=True) as fifth:
+            first, second = self.add(url, peer)
+            try:
+                self.assertTrue(probing.wait(5))
+                self.wait_for_lanes(first, 2)
+                # The first transfer has passed the short launch grace
+                # period. No throughput sample exists yet.
+                self.assertFalse(fifth.wait(.12))
+                self.assertEqual(len([r for r in self.origin.requests if r["if_range"]]), 2)
+            finally:
+                release.set()
+            self.wait_for_lanes(second, 2)
+            self.wait_for_lanes(first, 2)
+            self.assertFalse(fifth.is_set(), self.origin.requests)
+            self.action("pause_all")
+            for job in (first, second):
+                self.wait_job(job, "paused")
+
+    def test_two_stalled_slots_can_go_to_a_late_large_file(self):
+        # An explicit file cap starts the first job with the full allowance.
+        peer = URL.replace("tuning.bin", "late.bin")
+        with self.origin.hold_responses(6, segments=True) as ready:
+            first, = self.add(URL, speed_limit=MIB)
+            self.wait_for_lanes(first, 4)
+            second, = self.add(peer)
+            self.assertTrue(ready.wait(6), self.origin.requests)
+            self.wait_for_lanes(first, 2)
+            self.wait_for_lanes(second, 2)
+            self.assertEqual(len([r for r in self.origin.requests if r["if_range"]]), 6)
+            self.action("pause_all")
+            for job in (first, second):
+                self.wait_job(job, "paused")
+
     def test_a_peer_leaving_returns_capacity_without_waiting_for_completed_ranges(self):
+        self.check_early_pause(after_tick=True)
+
+    def test_pausing_a_peer_during_startup_wakes_the_survivor(self):
+        self.check_early_pause(after_tick=False)
+
+    def check_early_pause(self, after_tick):
         second = URL.replace("tuning.bin", "peer.bin")
+        probes = threading.Barrier(2, timeout=5)
+
+        def together(request):
+            if not request.headers.get("If-Range"):
+                probes.wait()
+            return False
+
+        self.origin.before_request = together
         with self.origin.hold_responses(6, segments=True) as ready:
             first, peer = self.add(URL, second)
             self.wait_for_lanes(first, 2)
             self.wait_for_lanes(peer, 2)
-            # Allow one complete two-second scheduling tick under contention.
-            self.assertFalse(ready.wait(2.5))
+            if after_tick:
+                self.assertFalse(ready.wait(2.5))
             self.action("pause", peer)
             self.wait_job(peer, "paused")
             self.assertTrue(ready.wait(5), self.origin.requests)
             self.wait_for_lanes(first, 4)
+            self.assertEqual(len([r for r in self.origin.requests if r["if_range"]]), 6)
             self.action("pause", first)
             self.wait_job(first, "paused")
 

@@ -34,6 +34,13 @@ fn desktop_scripts() {
 }
 
 fn main() {
+    // Set only at build time. The local test executable keeps its own
+    // profile even if it is renamed or launched directly from Explorer.
+    println!("cargo:rustc-check-cfg=cfg(rill_labs_preview)");
+    println!("cargo:rerun-if-env-changed=RILL_LABS_PREVIEW");
+    if env::var("RILL_LABS_PREVIEW").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=rill_labs_preview");
+    }
     desktop_scripts();
     println!("cargo:rerun-if-changed=assets/rill.ico");
     println!("cargo:rerun-if-changed=assets/rill.manifest");

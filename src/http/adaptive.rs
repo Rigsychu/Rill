@@ -60,6 +60,32 @@ impl Tuner {
         self.compare_down = self.lanes == self.ceiling;
     }
 
+    /// A short file can be nearly finished before the first two-second
+    /// tick. When a completed range shows that even half capacity would
+    /// finish inside one comparison window, release the remaining slots.
+    /// Leave very fast transfers alone: opening more connections may take
+    /// as long as the remaining download.
+    /// Starting a fresh baseline avoids teaching the cache from a burst.
+    pub fn short_transfer(&mut self, now: Instant, done: u64, total: u64) -> bool {
+        let Some((start, before)) = self.start else {
+            return false;
+        };
+        let seconds = now.saturating_duration_since(start).as_secs_f64();
+        let bytes = done.saturating_sub(before);
+        if !matches!(self.phase, Phase::Baseline)
+            || self.lanes >= self.ceiling
+            || !(0.1..2.).contains(&seconds)
+            || bytes < self.lanes as u64 * 1024 * 1024
+            || (total.saturating_sub(done) as f64) * seconds < bytes as f64
+            || total.saturating_sub(done) as f64 * seconds > bytes as f64 * 12.
+        {
+            return false;
+        }
+        self.lanes = self.ceiling;
+        self.start = None;
+        true
+    }
+
     /// On long segments the additional lanes could take minutes to drain
     /// after a failed trial. Give these requests about six seconds' worth of
     /// real work at the previous rate. Their suffixes remain resumable.
@@ -262,6 +288,9 @@ pub(super) struct Block {
     start: u64,
     length: AtomicU64,
     pub written: AtomicU64,
+    // Header wait on this request only. An idle helper would pay that
+    // cost too, so don't mistake it for a slow response body.
+    header_wait_us: AtomicU64,
     // All suffixes still belong to the same cell in the live progress display.
     group: Arc<Group>,
 }
@@ -272,6 +301,7 @@ impl Block {
             start: span.start,
             length: span.length().into(),
             written: saved.into(),
+            header_wait_us: 0.into(),
             group: Arc::new(Group {
                 index,
                 length: span.length(),
@@ -287,6 +317,9 @@ impl Block {
     }
     pub fn done(&self) -> u64 {
         self.written.load(Relaxed)
+    }
+    pub fn headers_after(&self, wait: Duration) {
+        self.header_wait_us.store(wait.as_micros() as u64, Relaxed);
     }
     pub fn request(&self, size: Option<u64>) -> Option<Span> {
         let mut rest = self.span().remaining(self.done())?;
@@ -310,6 +343,7 @@ impl Block {
             start: self.start + next,
             length: (old - next).into(),
             written: 0.into(),
+            header_wait_us: 0.into(),
             group: self.group.clone(),
         })
     }
@@ -337,6 +371,7 @@ pub(super) struct Balancer {
 }
 impl Balancer {
     pub fn start(&mut self, index: usize, block: &Block, source: usize) -> CancellationToken {
+        block.headers_after(Duration::ZERO);
         let stop = CancellationToken::new();
         let now = Instant::now();
         self.active.insert(
@@ -471,6 +506,10 @@ impl Balancer {
                 }
                 continue;
             }
+            let body_time = now
+                .duration_since(flight.start)
+                .saturating_sub(Duration::from_micros(block.header_wait_us.load(Relaxed)));
+            let elapsed = elapsed.min(body_time.as_secs_f64());
             if elapsed < 0.15 {
                 continue;
             }
@@ -489,10 +528,7 @@ impl Balancer {
             } else {
                 Duration::from_millis(300)
             };
-            if left < 2 * MIN_TAIL
-                || flight.rate * 1.65 > self.best
-                || now.duration_since(flight.start) < warmup
-            {
+            if left < 2 * MIN_TAIL || flight.rate * 1.65 > self.best || body_time < warmup {
                 continue;
             }
             let seconds = left as f64 / flight.rate;
@@ -514,6 +550,62 @@ impl Balancer {
 mod tests {
     use super::*;
     const M: u64 = 1024 * 1024;
+
+    #[test]
+    fn header_latency_does_not_make_a_fast_body_look_stalled() {
+        let blocks = [Block::new(
+            0,
+            Span {
+                start: 0,
+                end: 16 * M - 1,
+            },
+            0,
+        )];
+        let mut b = Balancer {
+            best: (40 * M) as f64,
+            ..Default::default()
+        };
+        b.start(0, &blocks[0], 0);
+        let start = b.active[&0].start;
+        blocks[0].headers_after(Duration::from_millis(180));
+        blocks[0].written.store(M, Relaxed);
+        assert!(
+            b.assist(&blocks, start + Duration::from_millis(205), true)
+                .is_none()
+        );
+        blocks[0].written.store(13 * M, Relaxed);
+        assert!(
+            b.assist(&blocks, start + Duration::from_millis(420), true)
+                .is_none()
+        );
+        assert_eq!(b.assists, 0);
+        // A retry at normal latency must still get help if it really is slow.
+        b.start(0, &blocks[0], 0);
+        let start = b.active[&0].start;
+        blocks[0].written.fetch_add(M / 2, Relaxed);
+        assert!(
+            b.assist(&blocks, start + Duration::from_millis(400), true)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn quick_finish_uses_only_new_bytes_and_never_learns_a_trial_from_a_burst() {
+        let mut t = Tuner::new(8, 64).unwrap();
+        let start = Instant::now();
+        t.observe(start, 500 * M, 4, true);
+        let at = start + Duration::from_millis(500);
+        assert!(!t.short_transfer(at, 503 * M, 600 * M));
+        assert!(!t.short_transfer(at, 508 * M, 513 * M));
+        assert!(!t.short_transfer(at, 508 * M, 900 * M));
+        assert!(t.short_transfer(at, 508 * M, 600 * M));
+        assert_eq!(t.lanes, 8);
+        assert!(!t.short_transfer(at, 516 * M, 600 * M));
+        t.observe(at, 516 * M, 8, true);
+        t.observe(at + Duration::from_secs(4), 548 * M, 8, true);
+        assert!(t.trial_result.is_none());
+        assert_eq!(t.lanes, 8);
+    }
 
     #[test]
     fn remembered_ceiling_is_rechecked_and_a_near_tie_keeps_fewer_lanes() {

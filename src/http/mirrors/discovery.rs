@@ -211,6 +211,7 @@ mod tests {
     use super::super::{Pool, Sources};
     use super::*;
     use crate::model::{Add, Live, Settings};
+    use futures_util::StreamExt;
 
     /// Optional compatibility check against the Archive documentation's
     /// example item. Only one-byte probes and 4 KiB samples, no saved file.
@@ -239,15 +240,18 @@ mod tests {
             job: &job,
             origin: Url::parse(&meta.final_url)?.origin(),
         };
-        assert!(Sources::automatic(&session, 8, 4));
+        assert!(Sources::automatic(&session, 8));
         let before = std::time::Instant::now();
-        let matches = Sources::discover_automatic(&session, 8).await;
+        let matches = Sources::checks(&session, 2)
+            .filter_map(std::future::ready)
+            .count()
+            .await;
         eprintln!(
             "Verified {} alternate(s) in {:?}",
-            matches.len(),
+            matches,
             before.elapsed()
         );
-        assert!(!matches.is_empty());
+        assert!(matches > 0);
         Ok(())
     }
 

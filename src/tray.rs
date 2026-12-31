@@ -35,7 +35,9 @@ pub enum Action {
     Quit,
 }
 
-const IDLE_TIP: &str = "Rill · Show downloads";
+fn idle_tip() -> String {
+    format!("{} · Show downloads", crate::APP_NAME)
+}
 
 pub struct Transfer<'a> {
     pub id: Uuid,
@@ -64,6 +66,7 @@ impl Transfer<'_> {
             "connecting" => "Connecting".to_owned(),
             "retrying" => "Retrying".to_owned(),
             "verifying" => "Verifying".to_owned(),
+            "finishing" => "Finishing".to_owned(),
             "pausing" => "Pausing".to_owned(),
             _ if self.speed >= 1024 * 1024 => format!("{:.1} MB/s", self.speed as f64 / 1048576.0),
             _ if self.speed >= 1024 => format!("{} KB/s", self.speed / 1024),
@@ -73,7 +76,7 @@ impl Transfer<'_> {
             .percent()
             .map(|n| format!("{n}% · "))
             .unwrap_or_default();
-        let header = format!("Rill · {progress}{phase}\n");
+        let header = format!("{} · {progress}{phase}\n", crate::APP_NAME);
         // NOTIFYICONDATAW has 128 UTF-16 units including the terminator.
         // When space is tight, retain both the beginning and file extension.
         let left = 127 - header.encode_utf16().count();
@@ -110,9 +113,10 @@ impl Entry {
         let builder = TrayIconBuilder::new();
         #[cfg(target_os = "linux")]
         let (menu, show) = unix::indicator_menu(menu, builder.id())?;
+        let tip = idle_tip();
         let icon = builder
             .with_icon(image)
-            .with_tooltip(IDLE_TIP)
+            .with_tooltip(&tip)
             .with_menu(Box::new(menu.clone()))
             .with_menu_on_left_click(false)
             .with_menu_on_right_click(true)
@@ -123,7 +127,7 @@ impl Entry {
             #[cfg(target_os = "linux")]
             show,
             badge: None,
-            tip: IDLE_TIP.to_owned(),
+            tip,
             next_tip: Instant::now(),
         })
     }
@@ -155,13 +159,13 @@ impl Entry {
         }
         let now = Instant::now();
         if changed || now >= self.next_tip {
-            let tip = file.map_or_else(|| IDLE_TIP.to_owned(), |(job, _)| job.tooltip());
+            let tip = file.map_or_else(idle_tip, |(job, _)| job.tooltip());
             if self.tip != tip && self.icon.set_tooltip(Some(&tip)).is_ok() {
                 #[cfg(target_os = "linux")]
                 self.show.set_text(if file.is_some() {
                     tip.replace('\n', " · ").replace('&', "&&")
                 } else {
-                    "Show Rill".to_owned()
+                    format!("Show {}", crate::APP_NAME)
                 });
                 self.tip = tip;
             }
@@ -212,10 +216,10 @@ impl Tray {
         #[cfg(target_os = "linux")]
         ensure!(unix::tray_available(), "No desktop tray available");
         let image = Icon::from_rgba(icon_pixels(theme), 64, 64).context("Invalid tray icon")?;
-        let show = MenuItem::new("Show Rill", true, None);
+        let show = MenuItem::new(format!("Show {}", crate::APP_NAME), true, None);
         let pause = MenuItem::new("Pause all", true, None);
         let resume = MenuItem::new("Resume all", true, None);
-        let quit = MenuItem::new("Quit Rill", true, None);
+        let quit = MenuItem::new(format!("Quit {}", crate::APP_NAME), true, None);
         let menu = Menu::with_items(&[
             &show,
             &PredefinedMenuItem::separator(),
@@ -407,7 +411,11 @@ mod tests {
     fn percent_is_rounded_and_handles_unknown_or_large_sizes() {
         let mut j = job(1);
         assert_eq!(j.percent(), Some(65));
+        assert!(j.tooltip().starts_with(crate::APP_NAME));
+        assert!(idle_tip().starts_with(crate::APP_NAME));
         assert!(j.tooltip().contains("65% · 2.0 MB/s\nproject.zip"));
+        j.status = "finishing";
+        assert!(j.tooltip().contains("65% · Finishing"));
         j.total = Some(u64::MAX);
         j.done = u64::MAX - 1;
         assert_eq!(j.percent(), Some(99));

@@ -10,6 +10,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Features {
+    pub smart_ranges: AtomicBool,
     pub predictive: AtomicBool,
     pub endgame: AtomicBool,
     pub disk: AtomicBool,
@@ -67,6 +68,9 @@ impl History {
 
 impl Features {
     pub fn configure(&self, data_dir: &Path, labs: &Labs) {
+        // A separate network has its own per-request payload allowance.
+        self.smart_ranges
+            .store(labs.smart_ranges && labs.interfaces.is_empty(), Relaxed);
         self.predictive.store(labs.predictive, Relaxed);
         self.disk.store(labs.disk, Relaxed);
         self.endgame
@@ -115,6 +119,12 @@ impl Features {
 
 #[derive(Clone, Copy, Serialize, Default)]
 pub(super) struct Snapshot {
+    pub range_kib: u64,
+    pub head_start: u64,
+    pub checking_mirrors: bool,
+    pub sharing_site: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_bytes: Option<u64>,
     pub lanes: usize,
     pub ceiling: usize,
     pub remembered: usize,
@@ -254,11 +264,14 @@ mod tests {
         let existing = expired.clone();
         labs.memory = false;
         labs.endgame = true;
+        labs.smart_ranges = true;
         expired.configure(dir.path(), &labs);
         assert!(existing.endgame.load(Relaxed));
+        assert!(existing.smart_ranges.load(Relaxed));
         labs.interfaces = vec!["a".into(), "b".into()];
         expired.configure(dir.path(), &labs);
         assert!(!existing.endgame.load(Relaxed));
+        assert!(!existing.smart_ranges.load(Relaxed));
         existing.remember(&origin, 16, 8);
         assert!(!path.exists());
     }

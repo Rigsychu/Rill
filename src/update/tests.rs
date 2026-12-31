@@ -131,7 +131,9 @@ fn installed_version_is_in_the_offline_changelog() {
     assert!(
         CHANGELOG
             .lines()
-            .find(|line| line.starts_with("## "))
+            // The preview can show a separate development section. The
+            // first published release must still be the installed version.
+            .find(|line| line.starts_with("## ") && *line != "## Unreleased")
             .unwrap()
             .starts_with(&format!("## [{CURRENT}]"))
     );

@@ -1,5 +1,14 @@
 # Rill releases
 
+## Unreleased
+
+- Choose Standard, Adaptive or Custom in Rill Labs. Adaptive can start on the original link while Rill checks mirrors, use larger requests on slow sites and adjust the number of connections sooner.
+- Download Doctor shows the last saved resume point and progress during mirror checks. When speeds vary, the sidebar and Details show a range for the time left.
+- Gaming mode can gradually recover after one server settles at a higher delay. Rill keeps backing off if delays rise across multiple sites.
+- Fusion can fetch one copy of a repeated block and fill the other positions locally. Selective ZIP downloads need fewer requests for small files.
+- Downloads show Finishing while Rill saves the last data to disk.
+- Files from the same site share stalled connections more evenly. If several requests fail together, a shorter retry delay can no longer override a longer one.
+
 ## [0.7.2](docs/GUIDE.md#rill-labs)
 
 - Paste Base64-encoded magnet links to review them before downloading. Rill can try up to three more trackers when public magnets stall. For unfamiliar trackers, choose **Retry with public trackers** only if you know the torrent is public.

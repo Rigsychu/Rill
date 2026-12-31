@@ -20,7 +20,7 @@ body.mini-mode > :is(main, .resize, #menu) {display:none}
 }
 #mini-grip>* {pointer-events:none}
 #mini-grip .brand-icon {width:20px;height:20px}
-#mini-grip span {padding-top:2px}
+#mini-grip span {padding-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mini-bar button {height:100%;width:36px;color:var(--sub);border-radius:0}
 .mini-bar button:hover {background:var(--tint);color:var(--accent)}
 .mini-bar button:focus-visible {outline-offset:-3px}

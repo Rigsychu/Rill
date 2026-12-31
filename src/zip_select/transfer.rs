@@ -215,10 +215,11 @@ pub(crate) async fn download(
     cancel: &CancellationToken,
 ) -> Result<(PathBuf, String)> {
     let entry = job.zip.as_ref().context("Missing ZIP selection")?;
-    let (remote, range) = tokio::select! {
+    entry.validate()?;
+    let member = tokio::select! {
         biased;
         _ = cancel.cancelled() => anyhow::bail!("Paused"),
-        r = directory::member(pool, &job.url, entry) => r?,
+        r = directory::member(pool, &job.url, entry, live.get().done == 0) => r?,
     };
     let mut part = {
         let (job, entry, cancel) = (job.clone(), entry.clone(), cancel.clone());
@@ -238,18 +239,17 @@ pub(crate) async fn download(
         j.connections = 1;
         j.parts.clear();
     });
-    if part.done < entry.compressed {
-        let remaining = range.start + part.done..range.end;
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(anyhow::anyhow!("Paused")),
-            r = remote.stream(remaining, |bytes| part.append(bytes, entry.compressed, live)) => r,
-        };
-        if result.is_ok() || part.done < entry.compressed {
-            part.save()?;
-        }
-        result?;
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(anyhow::anyhow!("Paused")),
+        r = member.stream(entry, part.done, |bytes| {
+            part.append(bytes, entry.compressed, live)
+        }) => r,
+    };
+    if result.is_ok() || part.done < entry.compressed {
+        part.save()?;
     }
+    result?;
     live.update(|j| {
         j.status = Status::Verifying;
         j.connections = 0;

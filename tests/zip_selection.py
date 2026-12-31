@@ -41,6 +41,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         start, end = _parse_range(self.headers["Range"], len(data))
         test.requests.append((start, end, match))
+        if test.reject_suffix and self.headers["Range"].startswith("bytes=-"):
+            self.send_error(416)
+            return
+        if test.range_cap and end - start > test.range_cap[0]:
+            _, status, retry = test.range_cap
+            self.send_response(status)
+            if retry is not None:
+                self.send_header("Retry-After", retry)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if test.redirect and self.path.startswith("/package.zip?"):
             self.send_response(302)
             self.send_header("Location", test.redirect)
@@ -69,6 +80,12 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
+def compact_selection():
+    entries = [(f"files/{i}.bin", payload(1024 + i, i + 1), (ZIP_STORED, ZIP_DEFLATED)[i % 2])
+               for i in range(12)]
+    return entries, [i for i in range(12) if i not in (2, 9)]
+
+
 class ZipSelection(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="rill-zip-")
@@ -82,7 +99,8 @@ class ZipSelection(unittest.TestCase):
         self.tag = '"archive-v1"'
         self.modified = None
         self.redirect = self.changed_at = self.wrong_range = None
-        self.ignore = self.interrupt = False
+        self.ignore = self.interrupt = self.reject_suffix = False
+        self.range_cap = None
         self.server = LoopbackServer(("127.0.0.1", 0), Handler)
         self.server.test = self
         self.url = f"http://127.0.0.1:{self.server.server_port}/package.zip?signed=private"
@@ -135,12 +153,12 @@ class ZipSelection(unittest.TestCase):
             z.comment = comment
         self.archive = bytearray(content.getvalue())
 
-    def span(self, name):
+    def span(self, name, *, header=False):
         with ZipFile(io.BytesIO(self.archive)) as z:
             info = z.getinfo(name)
         at = info.header_offset
         start = at + 30 + sum(struct.unpack_from("<HH", self.archive, at + 26))
-        return start, start + info.compress_size
+        return (at if header else start), start + info.compress_size
 
     def preview(self):
         return self.call("inspect_zip", url=self.url)
@@ -207,7 +225,120 @@ class ZipSelection(unittest.TestCase):
             start, end = self.span("unselected.bin")
             self.assertTrue(all(r <= start or l >= end for l, r, _ in self.requests))
             for name in ("files/report.txt", "other/report.txt"):
-                self.assertIn((*self.span(name), self.tag), self.requests)
+                self.assertIn((*self.span(name, header=True), self.tag), self.requests)
+
+    def test_two_preview_ranges_then_one_per_compact_selection(self):
+        entries, selected = compact_selection()
+        self.files(entries)
+        with ZipFile(io.BytesIO(self.archive)) as z:
+            directory = z.start_dir
+        with self.running():
+            preview = self.preview()
+            end = len(self.archive)
+            self.assertEqual(self.requests, [(end - 22, end, None), (directory, end - 22, self.tag)])
+            self.requests.clear()
+            # The old path made two requests for each member, even in a
+            # sequential batch. The new one must leave both gaps untouched.
+            ids = self.add(preview, selected, batch_limit=1)
+            for job_id, i in zip(ids, selected):
+                self.completed(job_id, entries[i][1])
+            self.assertCountEqual(self.requests, [
+                (*self.span(entries[i][0], header=True), self.tag) for i in selected
+            ])
+            self.assertNotIn("archive-v1", json.dumps(preview))
+        self.assertNotIn("archive-v1", (self.state / "queue.json").read_text("utf-8"))
+
+    def test_offset_only_server_and_malformed_suffix(self):
+        self.files([("file.txt", b"data", ZIP_STORED)])
+        end = len(self.archive)
+        with self.running():
+            self.wrong_range = end - 22
+            self.assertIn("different bytes", self.command("inspect_zip", url=self.url)["error"])
+            self.assertEqual(self.requests, [(end - 22, end, None)])
+            self.requests.clear()
+            self.wrong_range = None
+            self.reject_suffix = True
+            preview = self.preview()
+            self.assertEqual(self.requests[:3], [
+                (end - 22, end, None), (0, 1, None), (end - 22, end, self.tag),
+            ])
+            job_id, = self.add(preview, [0])
+            self.completed(job_id, b"data")
+
+    def test_combined_range_above_server_limit_splits_once(self):
+        data = payload(256 * 1024)
+        self.files([("file.bin", data, ZIP_STORED)])
+        start, end = self.span("file.bin")
+        with self.running():
+            preview = self.preview()
+            for status in (400, 413, 416):
+                self.requests.clear()
+                self.range_cap = (len(data), status, None)
+                job_id, = self.add(preview, [0])
+                self.completed(job_id, data)
+                self.assertEqual(self.requests, [
+                    (0, end, self.tag), (0, start, None), (start, end, self.tag),
+                ])
+            # Re-probe the original identity before accepting a split payload.
+            self.requests.clear()
+            self.changed_at = 0
+            job_id, = self.add(preview, [0])
+            self.assertIn("changed", self.wait(job_id, "failed")["error"])
+            self.assertEqual(self.requests, [(0, end, self.tag), (0, start, None)])
+
+    def test_combined_range_respects_retry_after_and_other_errors(self):
+        self.files([("file.bin", payload(256 * 1024), ZIP_STORED)])
+        _, end = self.span("file.bin")
+        with self.running():
+            preview = self.preview()
+            for status, retry in [(400, "30"), (413, "30"), (416, "30"), (403, None), (200, None)]:
+                self.requests.clear()
+                self.range_cap = (256 * 1024, status, retry)
+                job_id, = self.add(preview, [0])
+                self.assertEqual(self.wait(job_id, "failed")["done"], 0)
+                self.assertEqual(self.requests, [(0, end, self.tag)])
+                self.assertFalse((self.folder / "file.bin").exists())
+
+    def test_out_of_order_directory_with_skipped_member_and_local_only_extra(self):
+        self.files([("left.bin", b"left", ZIP_STORED), ("skip.bin", payload(4096), ZIP_BZIP2),
+                    ("last.bin", b"last", ZIP_DEFLATED)])
+        # Give only the final local header an extra field. The offsets in
+        # the directory are unchanged, but the directory itself moves.
+        last, _ = self.span("last.bin", header=True)
+        field = b"\xfe\xca\x04\x00test"
+        name_end = last + 30 + len("last.bin")
+        struct.pack_into("<H", self.archive, last + 28, len(field))
+        self.archive[name_end:name_end] = field
+        record = 46 + len("last.bin")
+        directory = len(self.archive) - 22 - 3 * record
+        struct.pack_into("<I", self.archive, len(self.archive) - 6, directory)
+        # Move last.bin to the front without changing the local file order.
+        self.archive[directory:-22] = (self.archive[directory + 2 * record:-22]
+                                        + self.archive[directory:directory + 2 * record])
+        with self.running():
+            preview = self.preview()
+            self.assertEqual(preview["skipped"], 1)
+            self.assertEqual([e["name"] for e in preview["entries"]], ["last.bin", "left.bin"])
+            self.requests.clear()
+            a, b = self.add(preview, [0, 1])
+            self.completed(a, b"last")
+            self.completed(b, b"left")
+            self.assertCountEqual(self.requests, [
+                (last, name_end, None), (*self.span("last.bin"), self.tag),
+                (*self.span("left.bin", header=True), self.tag),
+            ])
+
+    def test_evicted_preview_reprobes_the_local_header(self):
+        self.files([("file.txt", b"data", ZIP_STORED)])
+        start, end = self.span("file.txt")
+        with self.running():
+            job_id, = self.add(self.preview(), [0], paused=True)
+            for i in range(4):
+                self.call("inspect_zip", url=self.url + str(i))
+            self.requests.clear()
+            self.call("action", action="resume", ids=[job_id])
+            self.completed(job_id, b"data")
+            self.assertEqual(self.requests, [(0, start, None), (start, end, self.tag)])
 
     def test_selection_bound_to_preview_and_url(self):
         self.files([("doc.txt", b"test", ZIP_STORED)])
@@ -282,6 +413,67 @@ class ZipSelection(unittest.TestCase):
             self.completed(job_id, data)
             self.assertIn((start + 65536, end, self.tag), self.requests)
 
+    def test_resume_checks_origin_before_reading_saved_prefix(self):
+        data = payload(512 * 1024)
+        self.files([("file.bin", data, ZIP_STORED)])
+        start, end = self.span("file.bin")
+        with self.running():
+            job_id, = self.add(self.preview(), [0], speed_limit=64 * 1024)
+            self.wait(job_id, "downloading", 8192)
+            self.call("action", action="pause", ids=[job_id])
+            paused = self.wait(job_id, "paused")
+            part = self.folder / (".rill-" + job_id.replace("-", "")) / "zip.part"
+            # A crash can leave bytes after a valid checkpoint. Opening the
+            # staged prefix would hash it and truncate this extra suffix.
+            with part.open("ab") as handle:
+                handle.write(b"uncheckpointed")
+            saved = part.read_bytes()
+            self.requests.clear()
+            self.changed_at = 0
+            self.call("action", action="resume", ids=[job_id])
+            self.assertIn("changed", self.wait(job_id, "failed")["error"])
+            self.assertEqual(self.requests, [(0, start, None)])
+            self.assertEqual(part.read_bytes(), saved)
+            self.changed_at = None
+            self.call("file_limit", ids=[job_id], limit=0)
+            self.call("action", action="resume", ids=[job_id])
+            self.completed(job_id, data)
+            self.assertEqual(self.requests[-1], (start + paused["done"], end, self.tag))
+
+    def test_compact_interrupt_excludes_header_from_checkpoint(self):
+        data = payload(128 * 1024)
+        self.files([("skip", b"skip me", ZIP_STORED), ("file.bin", data, ZIP_STORED)])
+        offset, end = self.span("file.bin", header=True)
+        start, _ = self.span("file.bin")
+        with self.running(retries=1):
+            preview = self.preview()
+            self.requests.clear()
+            self.interrupt = True
+            job_id, = self.add(preview, [1])
+            self.completed(job_id, data)
+            self.assertEqual(self.requests, [
+                (offset, end, self.tag), (offset, start, None), (offset + 65536, end, self.tag),
+            ])
+
+    def test_compact_pause_with_split_header_and_live_file_limit(self):
+        data = payload(48 * 1024)
+        self.files([("nested/file.bin", data, ZIP_DEFLATED)])
+        start, end = self.span("nested/file.bin")
+        with self.running():
+            preview = self.preview()
+            self.requests.clear()
+            # The limiter passes 32-byte chunks, splitting this 45-byte header.
+            job_id, = self.add(preview, [0], speed_limit=2048)
+            self.wait(job_id, "downloading", 256)
+            self.call("action", action="pause", ids=[job_id])
+            paused = self.wait(job_id, "paused")
+            self.assertEqual(self.requests, [(0, end, self.tag)])
+            self.assertLess(paused["done"], end - start)
+            self.call("file_limit", ids=[job_id], limit=0)
+            self.call("action", action="resume", ids=[job_id])
+            self.completed(job_id, data)
+            self.assertEqual(self.requests[1:], [(0, start, None), (start + paused["done"], end, self.tag)])
+
     def test_corrupted_partial_restarts_instead_of_appending(self):
         data = payload(512 * 1024)
         self.files([("file.bin", data, ZIP_DEFLATED)])
@@ -327,6 +519,20 @@ class ZipSelection(unittest.TestCase):
             start, end = self.span("a")
             self.assertTrue(all(r <= start or l >= end for l, r, _ in self.requests))
 
+    def test_zip64_comment_probe_reuses_locator_and_header(self):
+        with patch("zipfile.ZIP64_LIMIT", 64):
+            self.files([("item.bin", payload(2048), ZIP_STORED)], comment=b"c" * 500)
+        with ZipFile(io.BytesIO(self.archive)) as z:
+            directory = z.start_dir
+        self.assertIn(b"PK\x06\x06", self.archive)
+        with self.running():
+            self.assertEqual(self.preview()["entries"][0]["name"], "item.bin")
+            cursor = len(self.archive)
+            for start, end, _ in self.requests:
+                self.assertEqual(end, cursor)
+                cursor = start
+            self.assertEqual(cursor, directory)
+
     def test_invalid_local_name_and_expansion_past_declared_size(self):
         data = b"x" * 200000
         self.files([("file.bin", data, ZIP_DEFLATED)])
@@ -370,18 +576,25 @@ class ZipSelection(unittest.TestCase):
             self.completed(job_id, b"data")
 
     def test_rejects_inconsistent_payload_range_and_version(self):
-        self.files([("file.bin", b"stored bytes", ZIP_STORED)])
-        start, _ = self.span("file.bin")
         with self.running():
-            preview = self.preview()
-            self.changed_at = start
-            job_id, = self.add(preview, [0])
-            self.assertIn("version changed", self.wait(job_id, "failed")["error"])
-            self.changed_at = None
-            self.wrong_range = start
-            job_id, = self.add(preview, [0])
-            self.assertIn("different bytes", self.wait(job_id, "failed")["error"])
-            self.assertFalse((self.folder / "file.bin").exists())
+            for size in (256 * 1024, 256 * 1024 + 1):
+                self.files([("file.bin", payload(size), ZIP_STORED)])
+                start, end = self.span("file.bin", header=size == 256 * 1024)
+                expected = ([(0, start, None)] if start else []) + [(start, end, self.tag)]
+                preview = self.preview()
+                self.requests.clear()
+                self.changed_at = start
+                job_id, = self.add(preview, [0])
+                self.assertIn("version changed", self.wait(job_id, "failed")["error"])
+                self.assertEqual(self.requests, expected)
+                self.requests.clear()
+                self.changed_at = None
+                self.wrong_range = start
+                job_id, = self.add(preview, [0])
+                self.assertIn("different bytes", self.wait(job_id, "failed")["error"])
+                self.assertEqual(self.requests, expected)
+                self.wrong_range = None
+                self.assertFalse((self.folder / "file.bin").exists())
 
     def test_deflate_rejects_trailing_and_truncated_streams(self):
         with self.running():

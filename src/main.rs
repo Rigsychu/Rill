@@ -41,6 +41,9 @@ fn launch() -> Result<()> {
     let mut updated = None;
     let link = match args.as_slice() {
         [] => None,
+        [flag, ..] if cfg!(rill_labs_preview) && flag.starts_with("--") => {
+            bail!("Use the installed version of Rill for browser integration and updates.")
+        }
         [_] if background => None,
         [flag] if flag == "--welcome" => None,
         [flag, id] if flag == "--updated" => {

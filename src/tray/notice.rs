@@ -57,7 +57,7 @@ fn summary(completed: usize, failed: usize) -> Option<NOTIFYICONDATAW> {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         uFlags: NIF_INFO,
         dwInfoFlags: NIIF_RESPECT_QUIET_TIME | level,
-        szInfoTitle: wide("Rill"),
+        szInfoTitle: wide(crate::APP_NAME),
         szInfo: wide(&lines.join("\n")),
         ..Default::default()
     })
@@ -151,7 +151,7 @@ mod tests {
             (2, 1, "2 downloads completed.\n1 download failed."),
         ] {
             let data = summary(done, failed).unwrap();
-            assert_eq!(text(data.szInfoTitle), "Rill");
+            assert_eq!(text(data.szInfoTitle), crate::APP_NAME);
             assert_eq!(text(data.szInfo), expected);
             // Copy fields before borrowing them. The x86 SDK layout is packed.
             let (flags, info_flags) = (data.uFlags, data.dwInfoFlags);

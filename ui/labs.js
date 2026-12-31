@@ -2,14 +2,24 @@ window.RillLabs = function RillLabs(options) {
   "use strict";
   const { $, rpc, modalBox, click, submit, buttons, doneButton,
     esc, toast, refresh, go, saveSettings, localDate, state, watch } = options;
-  const features = [
-    ["memory", "Adaptive memory", "Remember useful connection counts per site on this computer for up to seven days."],
+  const tuning = [
+    ["smart_ranges", "Smart ranges", "Try larger chunks on slow sites, adjust connections sooner and start while Rill checks your mirrors."],
     ["predictive", "Predictive splitting", "Give idle connections part of a slow range before it holds up the whole file."],
-    ["endgame", "Endgame racing", "Race a slow final range. Both requests can use data, including on metered connections."],
     ["disk", "Disk-aware buffering", "Adjust write sizes as the drive responds."],
     ["shadow", "Shadow scheduler", "Estimate an alternative connection count in Download Doctor without extra traffic."],
+  ];
+  // Never enable extra data use, site history or alternate routes as a
+  // side effect of picking a transfer preset.
+  const extras = [
+    ["memory", "Adaptive memory", "Remember useful connection counts per site on this computer for up to seven days."],
+    ["endgame", "Endgame racing", "Race a slow final range. Both requests can use data, including on metered connections."],
     ["protocols", "Protocol racing", "Compare response times on separate ranges and prefer the faster route."],
   ];
+  const profiles = {
+    Standard: "Use Rill’s regular download engine. Your connection and speed limits still apply.",
+    Adaptive: "Adjust connections, chunk sizes and disk writes as the download runs.",
+    Custom: "Pick individual experiments for direct downloads.",
+  };
 
   const gamingPresets = [
     [0, "Off", "Downloads run normally. Choose Balanced if you’re unsure where to start."],
@@ -24,9 +34,14 @@ window.RillLabs = function RillLabs(options) {
       <input type="checkbox" id="lab-${key}" ${labs[key] ? "checked" : ""}>
       <span>${title}<small>${description}</small></span></label>`;
     modalBox("labs", "Rill Labs", "sparkle", `
-      <div><p class="hint">Optional experiments for direct downloads. Results depend on the server and your connection.</p>
-        <div class="lab-list">${features.map(option).join("")}</div>
-        <p class="hint" id="lab-network" role="status">Checking available routes…</p></div>
+      <div>
+        <div class="lbl"><strong id="transfer-title">Transfer tuning</strong><span>Experimental</span></div>
+        <div class="gaming-presets" id="transfer-presets" role="radiogroup" aria-labelledby="transfer-title" aria-describedby="transfer-hint">
+          ${Object.keys(profiles).map(name => `<label><input type="radio" name="tuning" value="${name}">${name}</label>`).join("")}
+        </div>
+        <p class="hint" id="transfer-hint" role="status"></p>
+        <div class="lab-list" id="transfer-custom" hidden>${tuning.map(option).join("")}</div>
+      </div>
       <div>
         <div class="lbl"><strong id="gaming-title">Gaming mode</strong>
           <button type="button" class="textlink" id="gaming-advanced" aria-controls="gaming-custom">Advanced</button></div>
@@ -40,14 +55,36 @@ window.RillLabs = function RillLabs(options) {
           <p class="hint">Lower values slow downloads sooner. Rill measures how quickly download servers respond.</p>
         </div>
       </div>
-      <div><div class="lab-pair">${["Primary", "Secondary"].map((name, i) => `<div>
+      <details class="lab-extra" ${extras.some(([key]) => labs[key]) ? "open" : ""}>
+        <summary>Site memory and racing</summary>
+        <div class="lab-list">${extras.map(option).join("")}</div>
+        <p class="hint" id="lab-network" role="status">Checking available routes…</p>
+      </details>
+      <details class="lab-extra" id="lab-routes" ${labs.interfaces.length ? "open" : ""}>
+        <summary>Use two networks</summary>
+        <div class="lab-pair">${["Primary", "Secondary"].map((name, i) => `<div>
           <label class="lbl" for="lab-link-${i}">${name} network</label>
           <select id="lab-link-${i}"></select></div>`).join("")}</div>
-        <p class="hint">Choose two different networks to split eligible ranges. Leave both off for normal routing.</p></div>
-      <div><label class="lbl" for="lab-budget">Secondary allowance <span>MiB per app session</span></label>
+        <p class="hint">Choose two different networks to split eligible ranges. Smart ranges and endgame racing stay off while both are selected.</p>
+        <label class="lbl" for="lab-budget">Secondary allowance <span>MiB per app session</span></label>
         <input type="number" min="1" max="4294967295" id="lab-budget" value="${labs.secondary_mib || 256}">
-        <p class="hint">Counts ranges requested on the secondary address, even on cancellation. Excludes overhead, probes, full streams and system routing. Both networks may incur charges.</p></div>`,
+        <p class="hint">Counts ranges requested on the secondary address, even on cancellation. Excludes overhead, probes, full streams and system routing. Both networks may incur charges.</p></details>`,
       buttons("Save", "check"), true);
+    const controls = tuning.map(([key]) => $("lab-" + key));
+    const tuningRadios = $("transfer-presets").querySelectorAll("input");
+    let custom;
+    function chooseProfile(name) {
+      if (!$("transfer-custom").hidden) custom = controls.map(input => input.checked);
+      for (const radio of tuningRadios) radio.checked = radio.value === name;
+      controls.forEach((input, i) => {
+        input.checked = name === "Custom" ? (custom?.[i] ?? input.checked) : name === "Adaptive";
+      });
+      $("transfer-custom").hidden = name !== "Custom";
+      $("transfer-hint").textContent = profiles[name];
+    }
+    const enabled = controls.filter(input => input.checked).length;
+    chooseProfile(!enabled ? "Standard" : enabled === controls.length ? "Adaptive" : "Custom");
+    for (const radio of tuningRadios) radio.onchange = () => chooseProfile(radio.value);
     const delay = $("lab-gaming");
     const advanced = $("gaming-advanced");
     const radios = $("gaming-presets").querySelectorAll("input");
@@ -75,7 +112,7 @@ window.RillLabs = function RillLabs(options) {
     function populate(addresses) {
       for (let i = 0; i < 2; i++) {
         const select = $("lab-link-" + i);
-        const saved = select.value || labs.interfaces[i];
+        const saved = select.options.length ? select.value : labs.interfaces[i];
         select.replaceChildren(new Option("Off", ""));
         for (const { name, address } of addresses) select.add(new Option(name + " · " + address, address));
         if (saved && !addresses.some(a => a.address === saved)) select.add(new Option("Unavailable · " + saved, saved));
@@ -90,17 +127,22 @@ window.RillLabs = function RillLabs(options) {
     }).catch(() => { status.textContent = "Network list unavailable. Saved addresses kept."; });
     click("accept", () => submit(async () => {
       const interfaces = [0, 1].map(i => $("lab-link-" + i).value).filter(Boolean);
-      if (interfaces.length && new Set(interfaces).size !== 2) throw Error("Choose two different addresses or turn both off.");
+      if (interfaces.length && new Set(interfaces).size !== 2) {
+        $("lab-routes").open = true;
+        throw Error("Choose two different addresses or turn both off.");
+      }
       const gaming_ms = $("lab-gaming").valueAsNumber;
       if (!Number.isInteger(gaming_ms) || gaming_ms !== 0 && (gaming_ms < 5 || gaming_ms > 250)) {
         showAdvanced(true);
         throw Error("Use 0 or a delay from 5 to 250 ms.");
       }
       const secondary_mib = interfaces.length ? $("lab-budget").valueAsNumber : 0;
-      if (interfaces.length && (!Number.isInteger(secondary_mib) || !$("lab-budget").checkValidity()))
+      if (interfaces.length && (!Number.isInteger(secondary_mib) || !$("lab-budget").checkValidity())) {
+        $("lab-routes").open = true;
         throw Error("Enter a positive secondary allowance in MiB.");
+      }
       const next = { ...labs, interfaces, secondary_mib, gaming_ms };
-      for (const [key] of features) next[key] = $("lab-" + key).checked;
+      for (const [key] of [...tuning, ...extras]) next[key] = $("lab-" + key).checked;
       await saveSettings({ ...state().settings, labs: next });
       toast("Labs saved · New connections use the updated settings");
     }));
@@ -131,8 +173,10 @@ window.RillLabs = function RillLabs(options) {
       if (!j) { panel.textContent = "Download removed"; return; }
       const perf = data.performance || {}, metrics = perf.jobs?.[j.id];
       const stats = [], add = (name, value) => stats.push(`<div class="lab-stat"><span>${name}</span><b>${esc(String(value))}</b></div>`);
-      add("Status", j.status + " · " + fmt.speed(j.speed));
-      add("Saved", fmt.bytes(j.done) + (j.total ? " of " + fmt.bytes(j.total) : ""));
+      add("Status", j.status === "downloading" ? "Downloading · " + fmt.speed(j.speed) : fmt.phase(j));
+      add("Downloaded", fmt.bytes(j.done) + (j.total ? " of " + fmt.bytes(j.total) : ""));
+      const eta = fmt.etaRange(j, perf);
+      if (eta) add("Time left at recent speeds", eta);
       if (j.speed_limit) add("File limit", fmt.speed(j.speed_limit));
       if (!j.torrent && data.effective_limit) add("Direct download limit", fmt.speed(data.effective_limit));
       if (j.deadline && j.status !== "completed") {
@@ -147,7 +191,16 @@ window.RillLabs = function RillLabs(options) {
       }
       if (j.mirrors?.length) add("Matched mirrors", j.matched_mirrors + " / " + j.mirrors.length);
       if (metrics) {
-        add("Connections / ceiling", metrics.lanes + " / " + metrics.ceiling);
+        if (metrics.resume_bytes != null && j.resumable) {
+          // A completed disk save may reach the UI one tick before the
+          // transfer counter catches up.
+          add("Last resume point", metrics.resume_bytes > 0
+            ? fmt.bytes(Math.min(j.done, metrics.resume_bytes)) : "Waiting for first save");
+        }
+        add("Active connections / limit", j.connections + " / " + metrics.ceiling);
+        if (metrics.range_kib) add("Smart range size", "Up to " + fmt.bytes(metrics.range_kib * 1024));
+        if (metrics.checking_mirrors) add("Mirrors", j.connections ? "Checking while downloading" : "Checking alternate links");
+        else if (metrics.head_start) add("Saved during mirror checks", fmt.bytes(metrics.head_start));
         if (metrics.remembered) add("Remembered connections", metrics.remembered);
         if (metrics.write_kib) add("Disk writes", metrics.write_kib + " KiB · " + metrics.write_ms.toFixed(1) + " ms");
         if (metrics.splits) add("Range splits", metrics.splits);
@@ -165,7 +218,8 @@ window.RillLabs = function RillLabs(options) {
         else if (j.speed_limit && j.speed >= 0.95 * j.speed_limit) hint = "This download is near its file speed limit.";
         else if (!j.resumable && !j.torrent && !j.quality && !j.zip)
           hint = "Rill couldn’t confirm safe range requests. It’s using one stream.";
-        else if (metrics && metrics.lanes === metrics.ceiling) hint = "All available connection slots for this transfer are in use.";
+        else if (metrics?.sharing_site) hint = "Several downloads share this site’s connection limit. Rill reuses connections as they become available.";
+        else if (metrics && j.connections >= metrics.ceiling) hint = "All available connection slots for this transfer are in use.";
       }
       const html = `<bdi>${esc(j.name)}</bdi>${stats.join("")}${hint ? `<p class="hint">${esc(hint)}</p>` : ""}`;
       if (panel.innerHTML !== html) panel.innerHTML = html;

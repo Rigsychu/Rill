@@ -2,7 +2,7 @@
 // by window.rill.mini, including restores initiated by the tray.
 window.RillMini = function RillMini(options) {
   "use strict";
-  const { send, run, act, closeMenu, selected, one, jobs, labels } = options;
+  const { appName, send, run, act, closeMenu, selected, one, jobs, labels } = options;
   const $ = (id) => document.getElementById(id);
   const show = (el, value) => {
     if (el.textContent !== value) el.textContent = value;
@@ -49,11 +49,11 @@ window.RillMini = function RillMini(options) {
   function mount() {
     panel = document.createElement("section");
     panel.id = "mini";
-    panel.setAttribute("aria-label", "Rill mini mode, always on top");
+    panel.setAttribute("aria-label", appName + " mini mode, always on top");
     // Only static icons and markup here. Every queue value uses textContent.
     panel.innerHTML = `
       <div class="mini-bar">
-        <div id="mini-grip" title="Drag to move" aria-hidden="true"><span>Rill</span></div>
+        <div id="mini-grip" title="Drag to move" aria-hidden="true"><span></span></div>
         <div id="mini-pages">
           <button id="mini-prev" aria-label="Previous download" title="Previous download (Left)" aria-keyshortcuts="ArrowLeft">${ico("next", 15)}</button>
           <span id="mini-index"></span>
@@ -84,6 +84,7 @@ window.RillMini = function RillMini(options) {
     meter = $("mini-meter");
     bar = meter.firstElementChild;
     const grip = $("mini-grip");
+    grip.querySelector("span").textContent = appName;
     const mark = document.querySelector(".brand-icon").cloneNode(true);
     grip.prepend(mark);
     if (["linux", "macos"].includes(window.rillPlatform) || !CSS.supports("app-region", "drag")) {
@@ -133,8 +134,8 @@ window.RillMini = function RillMini(options) {
     const done = status === "completed";
     const live = status === "downloading";
     const phase = !job ? "No downloads" : job.note === "Waiting for network" ? "Offline"
-      : status === "verifying" && job.expected ? "Verifying" : labels[status];
-    const title = job?.name || "Open Rill to add a download";
+      : fmt.phase(job, labels);
+    const title = job?.name || "Open " + appName + " to add a download";
     const percent = done ? "100%" : job?.total ? fmt.percent(job.done, job.total) : "";
     const amount = !job ? "" : done ? fmt.bytes(job.done)
       : job.total ? fmt.bytes(job.done) + " / " + fmt.bytes(job.total) : fmt.bytes(job.done);
@@ -153,7 +154,7 @@ window.RillMini = function RillMini(options) {
     }
     show($("mini-index"), transfers.length > 1 ? (index + 1) + " / " + transfers.length : "");
     show(name, title);
-    const hint = job ? title + " · Show in Rill" : "Restore full window";
+    const hint = job ? title + " · Show in " + appName : "Restore full window";
     if (name.title !== hint) name.title = hint;
     show($("mini-announcement"), job ? title + " · " + phase : phase);
     show($("mini-status"), showSpeed && percent ? percent : phase);

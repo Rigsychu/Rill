@@ -2,7 +2,9 @@
 
 Test only. No debug port, WebView automation, live sites, or registry changes.
 The test desktop is never switched to the user's screen. Pass a package folder
-as the first argument, or use the local release build.
+as the first argument, or use the local release build. For the standalone Labs
+executable use the preview build folder containing the test bridge, followed
+by --preview and the path of the exact executable to check.
 """
 
 import ctypes as ct
@@ -61,7 +63,7 @@ close_handle = bind(kernel, "CloseHandle", w.BOOL, w.HANDLE)
 stop = bind(kernel, "TerminateProcess", w.BOOL, w.HANDLE, w.UINT)
 
 
-def main_window(desktop, pid):
+def main_window(desktop, pid, title="Rill"):
     matches = []
 
     @enum_window
@@ -71,7 +73,7 @@ def main_window(desktop, pid):
         if owner.value == pid:
             name = ct.create_unicode_buffer(256)
             window_title(hwnd, name, len(name))
-            if name.value == "Rill":
+            if name.value == title:
                 matches.append(hwnd)
         return True
 
@@ -121,7 +123,7 @@ def release_tempdir():
                 time.sleep(0.1)
 
 
-def run(root, background=False):
+def run(root, background=False, preview=None):
     with release_tempdir() as temp, fixture() as server:
         base = Path(temp)
         state, files = base / "state", base / "files"
@@ -148,7 +150,7 @@ def run(root, background=False):
             env = {**os.environ, "RILL_DATA_DIR": str(state), "NO_PROXY": "*"}
             block = ct.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in sorted(env.items())) + "\0")
             def start_app(process, quiet):
-                exe = root / "Rill.exe"
+                exe = preview or root / "Rill.exe"
                 extra = " --background" if quiet else ""
                 args = ct.create_unicode_buffer(f'"{exe}"{extra}')
                 if not create_process(str(exe), args, None, None, False, 0x400, block,
@@ -157,7 +159,8 @@ def run(root, background=False):
                 close_handle(process.thread)
 
             start_app(proc, background)
-            window = eventually(lambda: main_window(desktop, proc.pid), proc.process)
+            title = "Rill Labs" if preview else "Rill"
+            window = eventually(lambda: main_window(desktop, proc.pid, title), proc.process)
             length = 4 * 1024 * 1024 + 9
             link = f"{server.base_url}/slow/shipping.zip?size={length}&delay=5"
             result = request(root / "rill-bridge.exe", state,
@@ -215,5 +218,8 @@ def run(root, background=False):
 
 if __name__ == "__main__":
     folder = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "target/release"
-    run(folder, background=True)
-    run(folder)
+    if len(sys.argv) == 4 and sys.argv[2] == "--preview":
+        run(folder, preview=Path(sys.argv[3]).resolve(strict=True))
+    else:
+        run(folder, background=True)
+        run(folder)

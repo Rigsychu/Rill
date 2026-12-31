@@ -123,7 +123,7 @@ window.RillOverview = function RillOverview(options) {
     text($("series-name"), job.name);
     field("name", job.name);
     field("progress", done ? "100%" : job.total ? fmt.percent(job.done, job.total) : fmt.bytes(job.done));
-    field("state", job.status === "downloading" && job.speed ? fmt.speed(job.speed) : labels[job.status]);
+    field("state", job.status === "downloading" && job.speed ? fmt.speed(job.speed) : fmt.phase(job, labels));
     const note = job.error || job.note || (job.retry_at ? "Retry at " + fmt.date(job.retry_at)
       : job.total == null && job.status === "downloading" ? "Waiting for a file size" : "");
     visible("inspect-note", !!note);
@@ -131,7 +131,8 @@ window.RillOverview = function RillOverview(options) {
     drawChannels(job, state.channels?.[job.id]);
     field("saved", fmt.bytes(job.done) + (!done && job.total != null ? " of " + fmt.bytes(job.total) : ""));
     field("when", done ? "Finished" : job.scheduled ? "Scheduled" : "Time left");
-    field("time", done ? fmt.date(job.finished) : job.scheduled ? fmt.date(job.scheduled) : fmt.duration(job.eta));
+    field("time", done ? fmt.date(job.finished) : job.scheduled ? fmt.date(job.scheduled) :
+      fmt.etaRange(job, state.performance) || fmt.duration(job.eta));
     field("from", source(job));
     field("to", job.folder);
     const resumeInfo = job.resumable || job.torrent ? "Resumes" : "Starts over";

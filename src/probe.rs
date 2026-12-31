@@ -59,7 +59,11 @@ pub async fn open(client: &Client, url: &str) -> Result<(Probe, Option<Response>
                 None,
             ));
         }
-        StatusCode::BAD_REQUEST | StatusCode::RANGE_NOT_SATISFIABLE => {
+        StatusCode::BAD_REQUEST | StatusCode::RANGE_NOT_SATISFIABLE
+            if !response
+                .headers()
+                .contains_key(reqwest::header::RETRY_AFTER) =>
+        {
             // Some servers reject any Range header. A normal GET may still work.
             drop(response);
             response = request(client, &target, false).await?;

@@ -481,7 +481,8 @@ impl Manager {
                 }
                 let updates: Vec<_> = self.queue.jobs.iter()
                     .filter(|job| self.active.contains_key(&job.id))
-                    .map(|job| json!({"id":job.id, "name":job.name, "status":job.status, "speed":job.speed, "done":job.done, "total":job.total}))
+                    .map(|job| json!({"id":job.id, "name":job.name, "status":job.status, "speed":job.speed,
+                        "done":job.done, "total":job.total, "checking_hash":job.expected.is_some() && job.note.is_none()}))
                     .collect();
                 Ok(
                     json!({"updates":updates, "revision":self.revision, "activity":true,
@@ -516,7 +517,31 @@ impl Manager {
                         task.live.connections.diagnostics().map(|stats| (id, stats))
                     })
                     .collect::<HashMap<_, _>>();
-                let performance = json!({"jobs":diagnostics, "transport":self.pool.transport.diagnostics(),
+                // Match the displayed job and ETA from the same engine tick.
+                // A worker's live counters may already be ahead of this poll.
+                let changes: Vec<_> = self
+                    .queue
+                    .jobs
+                    .iter()
+                    .filter(|job| self.active.contains_key(&job.id))
+                    .take(self.active.len())
+                    .collect();
+                let eta_ranges = changes
+                    .iter()
+                    .filter_map(|job| {
+                        if job.status != Status::Downloading || job.eta.is_none() {
+                            return None;
+                        }
+                        let remaining = job
+                            .torrent
+                            .as_ref()
+                            .and_then(|t| t.remaining)
+                            .or_else(|| job.total.map(|n| n.saturating_sub(job.done)))?;
+                        let (fast, slow) = self.active[&job.id].meter.eta_range(remaining)?;
+                        Some((job.id, json!({"fast":fast, "slow":slow})))
+                    })
+                    .collect::<HashMap<_, _>>();
+                let performance = json!({"jobs":diagnostics, "eta_ranges":eta_ranges, "transport":self.pool.transport.diagnostics(),
                     "delay":self.pool.gaming.delay(), "gaming_limit":self.pool.gaming.limiter.rate()});
                 if let Command::Poll { revision } = cmd
                     && revision == self.revision
@@ -524,12 +549,6 @@ impl Manager {
                     if self.active.is_empty() && previous == self.space.0 {
                         return Ok(Value::Null);
                     }
-                    let changes: Vec<_> = self
-                        .queue
-                        .jobs
-                        .iter()
-                        .filter(|job| self.active.contains_key(&job.id))
-                        .collect();
                     return Ok(
                         json!({"updates":changes,"channels":channels,"performance":performance,"revision":self.revision,"free":self.space.0}),
                     );
@@ -1532,6 +1551,97 @@ mod tests {
     }
 
     #[test]
+    fn eta_ranges_follow_snapshot_and_poll_counters_until_pause() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut engine = Manager::new(root.path().into())?;
+        for (url, total) in [
+            ("https://example.invalid/file.bin", Some(100_000)),
+            (
+                "magnet:?xt=urn:btih:0123456789012345678901234567890123456789",
+                Some(160_000),
+            ),
+            ("https://example.invalid/unknown.bin", None),
+        ] {
+            let mut job = Add {
+                urls: url.into(),
+                folder: Some(root.path().into()),
+                ..Add::default()
+            }
+            .prepare(&engine.queue.settings)?
+            .remove(0);
+            job.status = Status::Downloading;
+            job.total = total;
+            let mut meter = Speed::default();
+            let mut time = Instant::now();
+            update_meter(&mut job, &mut meter, time);
+            for rate in [1_000, 3_000, 1_000, 3_000] {
+                for _ in 0..5 {
+                    time += Duration::from_secs(1);
+                    if let Some(info) = &mut job.torrent {
+                        // No whole piece has been checked yet.
+                        info.fetched += rate;
+                        info.remaining = total.map(|n| n - info.fetched);
+                    } else {
+                        job.done += rate;
+                    }
+                    update_meter(&mut job, &mut meter, time);
+                }
+            }
+            engine.active.insert(
+                job.id,
+                Active {
+                    live: Live::new(job.clone()),
+                    batch_id: None,
+                    limit: Arc::new(Limiter::new(0)),
+                    torrents: None,
+                    cancel: CancellationToken::new(),
+                    meter,
+                },
+            );
+            engine.queue.jobs.push(job);
+        }
+        let direct = engine.queue.jobs[0].id;
+        let torrent = engine.queue.jobs[1].id;
+        // Workers can have advanced since the last engine tick. Do not
+        // pair these newer byte counts with an older displayed ETA.
+        engine.active[&direct].live.update(|job| job.done += 55_000);
+        engine.active[&torrent].live.update(|job| {
+            job.torrent.as_mut().unwrap().remaining = Some(5_000);
+        });
+        let expected = json!({
+            (direct.to_string()): {"fast":20, "slow":60},
+            (torrent.to_string()): {"fast":40, "slow":120},
+        });
+        let snapshot = engine.dispatch(Command::Snapshot)?;
+        assert_eq!(snapshot["performance"]["eta_ranges"], expected);
+        assert_eq!(snapshot["jobs"][0]["eta"], 30);
+        assert_eq!(snapshot["jobs"][1]["eta"], 60);
+        assert!(snapshot["jobs"][2]["eta"].is_null());
+        assert!(snapshot["jobs"][0].get("eta_ranges").is_none());
+
+        // A long inactive queue must not enlarge either live map or updates.
+        let mut waiting = engine.queue.jobs[0].clone();
+        waiting.stop(Status::Paused);
+        for id in 1..=1_000 {
+            waiting.id = Uuid::from_u128(id);
+            engine.queue.jobs.push(waiting.clone());
+        }
+        let revision = engine.revision;
+        let poll = engine.dispatch(Command::Poll { revision })?;
+        assert_eq!(poll["performance"]["eta_ranges"], expected);
+        assert_eq!(poll["updates"], snapshot["jobs"]);
+        let activity = engine.dispatch(Command::Activity { revision })?;
+        assert!(activity.get("performance").is_none());
+        engine.queue.jobs.truncate(engine.active.len());
+
+        // The active meters survive until cancellation finishes.
+        engine.act(Action::Pause, vec![direct, torrent])?;
+        let paused = engine.dispatch(Command::Snapshot)?;
+        assert_eq!(paused["performance"]["eta_ranges"], json!({}));
+        Ok(())
+    }
+
+    #[test]
     fn empty_commands_only_accept_their_tag() {
         for cmd in ["snapshot", "shutdown"] {
             assert!(serde_json::from_value::<Command>(json!({"cmd":cmd})).is_ok());
@@ -1718,6 +1828,7 @@ mod tests {
     fn idle_poll_does_not_resend_history_and_close_reads_current_queue() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut engine = Manager::new(root.path().into())?;
+        engine.queue.settings.tray = true;
         let revision = engine.revision;
         assert!(engine.dispatch(Command::Poll { revision })?.is_null());
         assert_eq!(engine.dispatch(Command::KeepRunning)?, false);

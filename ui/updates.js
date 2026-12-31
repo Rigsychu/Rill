@@ -34,10 +34,13 @@ window.RillUpdates = function RillUpdates(options) {
     for (const section of source.split(/^## /m).slice(1)) {
       const [title, ...body] = section.split("\n");
       const number = title.match(/^\[?(\d+\.\d+\.\d+)/)?.[1];
-      if (!number) continue;
+      const preview = window.rillPreview && title.trim() === "Unreleased";
+      if (!number && !preview) continue;
       const group = append(container, "details", "");
       group.open = container.childElementCount === 1;
-      append(group, "summary", "Rill " + number + (number === state().version ? " · Installed" : ""));
+      const installed = !window.rillPreview && number === state().version;
+      append(group, "summary", preview ? "Rill Labs · Preview" :
+        "Rill " + number + (installed ? " · Installed" : ""));
       const entry = append(group, "div", "");
       entry.className = "release-notes";
       notes(entry, body.join("\n"));

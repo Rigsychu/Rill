@@ -107,6 +107,9 @@ struct Input {
     ticket: Uuid,
     created: Instant,
     url: String,
+    // Only a direct URL's strong ETag, in the bounded in-memory preview.
+    // Neither this tag nor a redirect target belongs in a saved job.
+    tag: Option<String>,
     entries: Vec<Entry>,
 }
 
@@ -125,7 +128,7 @@ pub async fn inspect(pool: &Pool, url: &str) -> Result<Preview> {
     let _slot = PREVIEWS
         .try_acquire()
         .context("Two ZIP previews are already in progress")?;
-    let (size, entries, skipped) = directory::read(pool, &url).await?;
+    let (remote, entries, skipped) = directory::read(pool, &url).await?;
     ensure!(
         !entries.is_empty(),
         "This ZIP contains no supported regular files. Choose an unencrypted ZIP with stored or Deflate files."
@@ -133,7 +136,7 @@ pub async fn inspect(pool: &Pool, url: &str) -> Result<Preview> {
     let ticket = Uuid::new_v4();
     let preview = Preview {
         ticket,
-        size,
+        size: remote.size,
         entries: entries
             .iter()
             .map(|entry| Item {
@@ -159,6 +162,7 @@ pub async fn inspect(pool: &Pool, url: &str) -> Result<Preview> {
     items.push_back(Input {
         ticket,
         created: Instant::now(),
+        tag: remote.direct_tag(&url),
         url,
         entries,
     });

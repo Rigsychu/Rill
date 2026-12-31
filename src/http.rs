@@ -217,14 +217,23 @@ fn resource_key(original: &str, target: &str, tag: &str) -> String {
     fingerprint(&format!("{original}\n{endpoint}"))
 }
 
-type Checkpoint = tokio::task::JoinHandle<Result<Vec<u64>>>;
+type Checkpoint = tokio::task::JoinHandle<Result<CheckpointStatus>>;
+
+enum CheckpointStatus {
+    Saved(Vec<u64>),
+    // File data is durable but we could not replace the resume map.
+    MissingMap(anyhow::Error),
+}
 
 impl Plan {
-    fn new(tag: String, total: u64, connections: usize, resource: String) -> Self {
+    fn normal_size(total: u64) -> u64 {
+        total.div_ceil(1024).max(8 * 1024 * 1024)
+    }
+
+    fn new(tag: String, total: u64, connections: usize, resource: String, per_block: u64) -> Self {
         // Small files need few requests. On large files, use a queue of
         // balanced blocks so faster connections can take the next piece.
         let initial = ranges::split(total, connections);
-        let per_block = (total.div_ceil(1024)).max(8 * 1024 * 1024);
         let spans: Vec<Span> = initial
             .into_iter()
             .flat_map(|s| {
@@ -279,6 +288,7 @@ impl Plan {
         f: &File,
         path: &Path,
         blocks: &[Arc<Block>],
+        metrics: &acceleration::Metrics,
     ) -> Result<Option<Checkpoint>> {
         // Helpers append out of order. Persist sorted, disjoint intervals and
         // their committed byte counts together, never a half-applied split.
@@ -296,19 +306,46 @@ impl Plan {
         };
         let path = path.to_owned();
         let file = f.try_clone()?;
+        let metrics = metrics.clone();
         // Snapshot after the writes. Flush and atomically replace the sidecar
         // on one blocking worker while the lanes keep receiving data.
         Ok(Some(tokio::task::spawn_blocking(move || {
-            file.sync_data().context("Could not flush file data")?;
-            work::write_json(&path, &snapshot).context("Could not save resume points")?;
-            Ok(snapshot.saved)
+            snapshot.commit(file.sync_data(), &path, &metrics)
         })))
+    }
+
+    fn commit(
+        self,
+        flushed: io::Result<()>,
+        path: &Path,
+        metrics: &acceleration::Metrics,
+    ) -> Result<CheckpointStatus> {
+        // A later successful flush cannot prove a failed write reached
+        // storage. Never advertise those bytes as safe to resume or publish.
+        flushed.context("Could not flush file data")?;
+        if let Err(e) = work::write_json(path, &self).context("Could not save resume points") {
+            return Ok(CheckpointStatus::MissingMap(e));
+        }
+        let written = self.saved.iter().sum();
+        metrics.update(|s| s.resume_bytes = Some(written));
+        Ok(CheckpointStatus::Saved(self.saved))
     }
 }
 
 enum StreamEnd {
     Complete,
     Shared,
+    Narrower,
+}
+
+/// All payload bytes are written. Flushes can still take seconds on a busy
+/// drive. Keep the user informed and stop sampling this as network traffic.
+fn saving(live: &Live) {
+    live.update(|job| {
+        job.status = Status::Verifying;
+        job.connections = 0;
+        job.note = Some("Saving file to disk…".into());
+    });
 }
 
 struct Target<'a> {
@@ -473,26 +510,47 @@ impl SegmentSession<'_> {
             .await
             .map_err(reqwest::Error::without_url)
             .context("Could not request a file segment")?;
+        // A server may accept ranges but reject unusually large ones.
+        // No body was written. Retry under the ordinary ceiling once,
+        // without changing the saved boundaries or ignoring Retry-After.
+        let wide = rest.length() > Plan::normal_size(self.total);
+        if wide
+            && matches!(resp.status().as_u16(), 400 | 413 | 416)
+            && !resp.headers().contains_key(reqwest::header::RETRY_AFTER)
+            && resp.url().as_str() == source.url
+        {
+            return Ok(StreamEnd::Narrower);
+        }
         // A transient non-range reply must never be appended. Give just
         // this lane one more chance before reverting to a full stream.
         if resp.status() == reqwest::StatusCode::OK
+            && !resp.headers().contains_key(reqwest::header::RETRY_AFTER)
             && resp.url().as_str() == source.url
             && probe::validator(resp.headers()).as_deref() == Some(&source.tag)
             && probe::check_full(&resp)? == Some(self.total)
         {
+            if wide {
+                return Ok(StreamEnd::Narrower);
+            }
             drop(resp);
             resp = request()
                 .await
                 .map_err(reqwest::Error::without_url)
                 .context("Could not request a file segment")?;
         }
-        if resp.status() == reqwest::StatusCode::OK
-            || resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+        // A server can ask for a wait on either response. Never switch
+        // immediately to an unconditional GET in that case.
+        if matches!(resp.status().as_u16(), 200 | 416)
+            && !resp.headers().contains_key(reqwest::header::RETRY_AFTER)
         {
             return Err(anyhow!(RangeLost));
         }
         probe::check_range(&resp, rest.start, rest.end, self.total, Some(&source.tag))?;
-        self.pool.gaming.observe(resp.url(), sent.elapsed());
+        let header_wait = sent.elapsed();
+        self.pool.gaming.observe(resp.url(), header_wait);
+        if self.pool.acceleration.smart_ranges.load(Relaxed) {
+            block.headers_after(header_wait);
+        }
         ensure!(
             resp.url().as_str() == source.url,
             "A segment redirected to a different file"
@@ -600,8 +658,19 @@ impl SegmentSession<'_> {
         streams: &mut Streams,
         cancel: &CancellationToken,
         turn: &mut Turn<'_>,
+        probe_time: Duration,
     ) -> Result<()> {
         let (max, mut ceiling) = streams.limits(self.pool, &self.origin);
+        let features = &self.pool.acceleration;
+        // A retry and an explicit cap already have their own pacing rules.
+        let tunable = max == ceiling && self.pool.effective_rate() == 0;
+        let smart = tunable && !streams.single && features.smart_ranges.load(Relaxed);
+        let normal = Plan::normal_size(self.total);
+        let seed = if tunable && max >= 4 {
+            features.recall(&self.origin, ceiling)
+        } else {
+            None
+        };
         let side = self.path.with_file_name("ranges.json");
         let fingerprint = resource_key(&self.job.url, &self.meta.final_url, self.tag);
         let reusable = Plan::load(&side).filter(|p| {
@@ -618,8 +687,31 @@ impl SegmentSession<'_> {
             self.job.renewal.is_none() || self.job.done == 0 || reusable.is_some(),
             "The partial file changed after the link was verified. Add a copy to start over."
         );
-        let mut plan = reusable
-            .unwrap_or_else(|| Plan::new(self.tag.into(), self.total, max, fingerprint.clone()));
+        // The first GET already measured connection setup and response
+        // delay. On slow starts, spend fewer round trips on a fresh file.
+        // Keep the same independent checkpoints for every resumed download.
+        let mut request_limit = if smart
+            && probe_time >= Duration::from_millis(100)
+            && self.total > normal.saturating_mul(max as u64)
+            && self.job.mirrors.is_empty()
+            && !Sources::automatic(self, max)
+            && seed.is_none()
+        {
+            normal.max(16 * 1024 * 1024)
+        } else {
+            normal
+        };
+        let mut plan = reusable.unwrap_or_else(|| {
+            Plan::new(
+                self.tag.into(),
+                self.total,
+                max,
+                fingerprint.clone(),
+                request_limit,
+            )
+        });
+        request_limit =
+            request_limit.min(plan.spans.iter().map(Span::length).max().unwrap_or(normal));
         plan.resource = fingerprint;
         let saved = plan.saved.iter().sum::<u64>();
         #[cfg(windows)]
@@ -666,13 +758,24 @@ impl SegmentSession<'_> {
             .enumerate()
             .filter_map(|(i, b)| (b.remaining() != 0).then_some(i))
             .collect::<VecDeque<_>>();
-        let mut sources = tokio::select! {
-            _ = cancel.cancelled() => return Ok(()),
-            result = Sources::discover(self, max, pending.len()) => result,
+        // Don't serialize a healthy mirror behind a stalled one. Overlap
+        // only when every user-provided URL can still be checked at once
+        // alongside at least one primary request, including during tuning.
+        let mut tuner = if tunable {
+            Tuner::new(max, pending.len())
+        } else {
+            None
         };
-        let mut checking = sources.automatic_pending;
+        let manual = !self.job.mirrors.is_empty();
+        let overlap = smart && self.job.mirrors.len() < tuner.as_ref().map_or(max, |t| t.lanes);
+        let mut sources = Sources::discover(self, max, pending.len());
+        let verify_first = manual && !overlap && sources.checking;
+        const CHECKING: &str = "Checking alternate links…";
         self.live.update(|j| {
             j.status = Status::Downloading;
+            if verify_first {
+                j.note = Some(CHECKING.into());
+            }
             j.done = saved;
             j.connections = 0;
             j.matched_mirrors = sources.len() - 1;
@@ -692,30 +795,28 @@ impl SegmentSession<'_> {
             data: Vec<u8>,
         }
         let mut race = FuturesUnordered::new();
-        let features = &self.pool.acceleration;
         let metrics = &self.live.connections.1;
-        let mut retry = None;
+        let mut retry: Option<(usize, anyhow::Error)> = None;
         let mut checkpoint: Option<Checkpoint> = None;
-        // A retry already has a conservative starting point and its own
-        // recovery rule. Never race that rule or a configured rate cap.
-        let mut tuner = if max == ceiling && self.pool.effective_rate() == 0 {
-            Tuner::new(max, pending.len())
-        } else {
-            None
-        };
         let mut remembered = 0;
         if let Some(t) = &mut tuner
             && sources.unassisted()
-            && let Some(count) = features.recall(&self.origin, ceiling)
+            && let Some(count) = seed
         {
             remembered = count;
             t.seed(count);
         }
         let mut learned = None;
         let mut lanes = tuner.as_ref().map_or(max, |t| t.lanes);
+        let quick_start = smart && remembered == 0 && sources.unassisted();
         metrics.start(lanes, ceiling, remembered);
-        let checks = Sources::discover_automatic(self, lanes);
-        tokio::pin!(checks);
+        metrics.update(|s| s.resume_bytes = Some(saved));
+        let mut slots = if manual {
+            self.job.mirrors.len().min(max)
+        } else {
+            (lanes / 2).clamp(1, 2)
+        };
+        let mut checks = sources.checking.then(|| Sources::checks(self, slots));
         let mut successes = 0;
         let mut refused = 0usize;
         let mut finished = 0usize;
@@ -724,18 +825,30 @@ impl SegmentSession<'_> {
         let mut balance = tokio::time::interval(Duration::from_millis(200));
         balance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let result = loop {
-            // Start the primary immediately. Keep at most two slots for
-            // verification and leave a range for the first matching source
-            // unless the primary is already ready to start the final range.
-            let target = if checking {
-                let available = lanes - (lanes / 2).min(2);
+            let checking = checks.is_some();
+            // When every slot is needed for checks, keep listening for
+            // pause and live limit changes without starting a payload yet.
+            let target = if checking && verify_first {
+                0
+            } else if checking && sources.len() == 1 {
+                // Try to leave a range for the first matching copy.
+                let available = lanes.saturating_sub(slots);
                 available
                     .min((pending.len() + tasks.len()).saturating_sub(1))
                     .max(1)
+            } else if checking {
+                lanes.saturating_sub(slots).max(1)
             } else {
                 lanes
             };
             let streaming = preview.as_ref().is_some_and(|preview| preview.streaming());
+            if request_limit > normal
+                && (!features.smart_ranges.load(Relaxed)
+                    || streaming
+                    || self.pool.effective_rate() != 0)
+            {
+                request_limit = normal;
+            }
             if streaming || self.pool.effective_rate() != 0 {
                 race.clear();
                 learned = None;
@@ -745,7 +858,10 @@ impl SegmentSession<'_> {
             if let Some(preview) = &preview {
                 preview.prioritize(&mut blocks, &mut pending);
             }
-            while tasks.len() < target && retry.is_none() {
+            while tasks.len() < target
+                && retry.is_none()
+                && (streams.single || !streams.preference.has_changed().unwrap_or(false))
+            {
                 let Some(&index) = pending.front() else {
                     break;
                 };
@@ -774,6 +890,7 @@ impl SegmentSession<'_> {
                 } else {
                     tuner.as_mut().and_then(|t| t.request_size(tasks.len()))
                 };
+                let size = Some(size.unwrap_or(request_limit).min(request_limit));
                 let partial = &file;
                 tasks.push(async move {
                     let _connection = self.live.connections.track(index, &block);
@@ -782,7 +899,7 @@ impl SegmentSession<'_> {
                         _ = stop.cancelled() => None,
                         result = self.fetch(partial, &block, &source, &permit, size) => match result {
                             Ok(StreamEnd::Shared) => None,
-                            Ok(StreamEnd::Complete) => Some(Ok(())),
+                            Ok(end) => Some(Ok(end)),
                             Err(error) => Some(Err(error)),
                         },
                         _ = permit.lend_if_stalled(self.pool, &block) => None,
@@ -794,9 +911,21 @@ impl SegmentSession<'_> {
             if !queued {
                 turn.withdraw();
             }
+            let sharing_site = tasks.len() < ceiling
+                && !pending.is_empty()
+                && !checking
+                && retry.is_none()
+                && turn.contended();
             metrics.update(|s| {
                 s.lanes = lanes;
                 s.ceiling = ceiling;
+                s.sharing_site = sharing_site;
+                s.range_kib = if request_limit > normal {
+                    request_limit / 1024
+                } else {
+                    0
+                };
+                s.checking_mirrors = checking;
                 if !features.shadow.load(Relaxed) {
                     s.shadow_lanes = 0;
                     s.shadow_bps = 0;
@@ -805,20 +934,30 @@ impl SegmentSession<'_> {
             self.live.update(|j| {
                 const WAITING: &str = "Waiting for a connection to this site";
                 j.connections = tasks.len() + race.len();
+                if !checking && j.note.as_deref() == Some(CHECKING) {
+                    j.note = None;
+                }
                 if queued && tasks.is_empty() && j.note.is_none() {
                     j.note = Some(WAITING.into());
                 } else if !tasks.is_empty() && j.note.as_deref() == Some(WAITING) {
                     j.note = None;
                 }
             });
+            let waiting_for_mirror = checking && manual && (verify_first || retry.is_some());
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break Ok(()),
-                _ = streams.preference.changed(), if !streams.single && retry.is_none() => {
+                _ = streams.preference.changed(), if !streams.single => {
                     // Add workers immediately. When lowering the limit, let
                     // existing ranges finish without dropping buffered bytes.
                     streams.initial = *streams.preference.borrow_and_update();
                     (lanes, ceiling) = streams.limits(self.pool, &self.origin);
+                    if checking && (lanes == 1 || lanes < slots + tasks.len()) {
+                        // Drop in-flight checks with their permits before
+                        // honoring a lower live connection allowance.
+                        checks = None;
+                        sources.finish_checks();
+                    }
                     // Respect an explicit live choice for this transfer.
                     tuner = None;
                     race.clear();
@@ -828,11 +967,28 @@ impl SegmentSession<'_> {
                 }
                 // Keep polling the verifier's deadline while in-flight
                 // requests drain, so its budget permits are always released.
-                alternates = &mut checks, if checking => {
-                    checking = false;
-                    if retry.is_none() {
-                        sources.extend(alternates);
-                        self.live.update(|j| j.matched_mirrors = sources.len() - 1);
+                next = async { checks.as_mut().unwrap().next().await }, if checking => {
+                    let Some(candidate) = next else {
+                        checks = None;
+                        sources.finish_checks();
+                        let head_start = blocks.iter().map(|b| b.done()).sum::<u64>().saturating_sub(saved);
+                        metrics.update(|s| s.head_start = head_start);
+                        continue;
+                    };
+                    // Overlap reserves exactly one slot per manual URL. A
+                    // finished check releases its slot, even on a mismatch.
+                    if manual && !verify_first {
+                        slots -= 1;
+                    }
+                    if let Some(source) = candidate && (retry.is_none() || manual) {
+                        let matched = sources.accept(source);
+                        self.live.update(|j| j.matched_mirrors = matched);
+                        if let Some((failed, _)) = retry.take() {
+                            // The last working source may have failed while
+                            // another user-supplied link was being checked.
+                            sources.retire(failed);
+                            refused = 0;
+                        }
                     }
                 }
                 _ = turn.wait(), if queued => {}
@@ -883,6 +1039,9 @@ impl SegmentSession<'_> {
                         && !checking && retry.is_none() && !pending.is_empty() {
                         let comparable = self.pool.effective_rate() == 0 && !turn.contended() && !streaming;
                         let done = blocks.iter().map(|block| block.done()).sum();
+                        // Observe contention even on the immediate tick.
+                        // The site budget holds room for pending probes and
+                        // wakes this file if a peer pauses during startup.
                         t.observe(Instant::now(), done, tasks.len(), comparable);
                         lanes = t.lanes;
                         if let Some(samples) = t.trial_result.take() {
@@ -896,31 +1055,45 @@ impl SegmentSession<'_> {
                     }
                     if checkpoint.as_ref().is_some_and(|h|!h.is_finished()){continue;}
                     if let Some(h) = checkpoint.take() {
-                        match h.await? {
-                            Ok(saved) => {plan.saved = saved; self.live.update(|j| j.note = None);}
-                            Err(_) => self.live.update(|j| j.note = Some("Could not save resume points. Retrying soon.".into())),
+                        match h.await?? {
+                            CheckpointStatus::Saved(saved) => {plan.saved = saved; self.live.update(|j| j.note = None);}
+                            CheckpointStatus::MissingMap(_) => self.live.update(|j| j.note = Some("Could not save resume points. Retrying soon.".into())),
                         }
                     }
-                    checkpoint=plan.checkpoint(&file,&side,&blocks)?;
+                    checkpoint = plan.checkpoint(&file, &side, &blocks, metrics)?;
                 },
-                item = tasks.next(), if !queued || !tasks.is_empty() => {
+                item = tasks.next(), if !tasks.is_empty() || (!queued && !waiting_for_mirror) => {
                     race.clear();
                     let Some((index, source, result)) = item else {
-                        break retry.map_or(Ok(()),Err);
+                        break retry.map_or(Ok(()), |(_, error)| Err(error));
                     };
                     let block = &blocks[index];
-                    balancer.finish(index, block, matches!(result, Some(Ok(()))), source);
-                    sources.finish(block, matches!(result, Some(Ok(()))), self.pool.effective_rate() == 0);
+                    let completed = matches!(result, Some(Ok(StreamEnd::Complete)));
+                    balancer.finish(index, block, completed, source);
+                    sources.finish(block, completed, self.pool.effective_rate() == 0);
                     match result {
                     None => {
                         if let Some(faster) = balancer.preferred { sources.prefer(faster); }
                         pending.push_front(index);
                     }
-                    Some(Ok(()))=>{
+                    Some(Ok(StreamEnd::Narrower)) => {
+                        request_limit = normal;
+                        pending.push_front(index);
+                    }
+                    Some(Ok(_))=>{
                         sources.prefer(source);
                         // A measured trial request may cover just the first
                         // part of a block. Continue at its first unwritten byte.
                         if block.remaining() > 0 { pending.push_front(index); }
+                        if quick_start && lanes < ceiling && tasks.len() + 1 == lanes
+                            && !pending.is_empty() && !streaming && retry.is_none()
+                            && features.smart_ranges.load(Relaxed)
+                            && self.pool.effective_rate() == 0 && !turn.contended()
+                            && let Some(t) = &mut tuner
+                            && t.short_transfer(Instant::now(), blocks.iter().map(|b| b.done()).sum(), self.total)
+                        {
+                            lanes = t.lanes;
+                        }
                         if features.predictive.load(Relaxed) && !streaming && !checking
                             && retry.is_none() && self.pool.effective_rate() == 0 && !turn.contended()
                         {
@@ -949,16 +1122,36 @@ impl SegmentSession<'_> {
                     }
                     // Preserve the other in-flight ranges. A retry starts at
                     // the first unwritten byte with fewer connections.
-                    Some(Err(e)) if self.reprobe(&e, lanes) => {
-                        let mode = if self.job.url == self.meta.final_url {
-                            refused += 1;
-                            Reprobe::Single
-                        } else { Reprobe::Refresh };
-                        retry = Some(e.context(mode));
+                    Some(Err(e)) if self.reprobe(&e, lanes) || crate::retry::retryable(&e) => {
+                        if checking && manual && block.remaining() > 0 {
+                            pending.push_front(index);
+                        }
+                        let error = if self.reprobe(&e, lanes) {
+                            let mode = if self.job.url == self.meta.final_url {
+                                refused += 1;
+                                Reprobe::Single
+                            } else { Reprobe::Refresh };
+                            e.context(mode)
+                        } else {
+                            if throttled(&e) { refused += 1; }
+                            e
+                        };
+                        // Other lanes drain after an error. A late response
+                        // must not shorten an already requested server wait.
+                        let prior = retry.as_ref().and_then(|(_, e)| e.downcast_ref::<probe::Wait>());
+                        let wait = error.downcast_ref::<probe::Wait>();
+                        if retry.is_none() || wait.map(|w| w.0) > prior.map(|w| w.0)
+                            || (prior.is_none() && error.is::<Reprobe>()) {
+                            retry = Some((source, error));
+                        }
                     }
-                    Some(Err(e)) if crate::retry::retryable(&e)=>{
-                        if throttled(&e) { refused += 1; }
-                        if retry.is_none() || e.downcast_ref::<probe::Wait>().is_some(){retry=Some(e);}
+                    Some(Err(e)) if e.is::<RangeLost>()
+                        && retry.as_ref().is_some_and(|(_, e)| e.is::<probe::Wait>()) => {
+                        // RangeLost would immediately issue an unconditional
+                        // GET. A queued retry will probe the representation.
+                        if checking && manual && block.remaining() > 0 {
+                            pending.push_front(index);
+                        }
                     }
                     Some(Err(e))=>break Err(e),
                     }
@@ -968,29 +1161,37 @@ impl SegmentSession<'_> {
         turn.withdraw();
         drop(tasks);
         drop(race);
+        drop(checks);
+        metrics.update(|s| s.checking_mirrors = false);
         // A mix of successful and refused lanes is evidence of a request
         // limit. A dead network or an outright denial must not train this.
-        if finished > 0 && refused > 0 && lanes > 1 && !cancel.is_cancelled() {
+        if finished > 0
+            && refused > 0
+            && lanes > 1
+            && sources.unassisted()
+            && !cancel.is_cancelled()
+        {
             self.pool.remember_limit(
                 self.origin.clone(),
                 lanes.saturating_sub(refused).clamp(1, finished),
             );
         }
+        let complete = blocks.iter().all(|block| block.remaining() == 0);
+        if complete && result.is_ok() && !cancel.is_cancelled() {
+            saving(self.live);
+        }
         if let Some(h) = checkpoint
-            && let Ok(saved) = h.await?
+            && let CheckpointStatus::Saved(saved) = h.await??
         {
             plan.saved = saved;
         }
-        let complete = blocks.iter().all(|block| block.remaining() == 0);
-        if let Some(h) = plan.checkpoint(&file, &side, &blocks)? {
-            // A failed final sidecar is harmless after a complete, durable file.
-            // A partial file still needs accurate progress for the next attempt.
-            if let Err(e) = h.await? {
-                if !complete {
-                    return Err(e);
-                }
-                file.sync_data().context("Could not flush file data")?;
-            }
+        // A completed, durable file no longer requires its resume map.
+        // A partial or paused transfer still needs an accurate one.
+        if let Some(h) = plan.checkpoint(&file, &side, &blocks, metrics)?
+            && let CheckpointStatus::MissingMap(e) = h.await??
+            && (!complete || cancel.is_cancelled())
+        {
+            return Err(e);
         }
         result?;
         ensure!(
@@ -1116,10 +1317,12 @@ pub(crate) async fn download(
     let original = reqwest::Url::parse(&job.url)?;
     let mut turn = Turn::new(pool);
     turn.starting(original.origin());
+    let started = Instant::now();
     let (meta, response) = tokio::select! {
         _=cancel.cancelled()=>anyhow::bail!("Paused"),
         r=probe::open(&pool.client,&job.url)=>r?,
     };
+    let probe_time = started.elapsed();
     if let Some(proof) = &job.renewal
         && job.done > 0
     {
@@ -1198,7 +1401,10 @@ pub(crate) async fn download(
             job,
             origin,
         };
-        match session.download(streams, cancel, &mut turn).await {
+        match session
+            .download(streams, cancel, &mut turn, probe_time)
+            .await
+        {
             Ok(()) => {
                 if !cancel.is_cancelled() {
                     check_attachment(&path, &name, check_bytes)?;
@@ -1276,22 +1482,52 @@ pub(crate) async fn download(
         } else {
             file
         };
+        Ok::<_, anyhow::Error>(file)
+    };
+    let file = tokio::select! {
+        _ = cancel.cancelled() => anyhow::bail!("Paused"),
+        result = single => result?,
+    };
+    saving(live);
+    // Join outside the cancellation select. No disk work can outlive the
+    // transfer or race a resume or cleanup of the same staging path.
+    tokio::task::spawn_blocking(move || {
         file.sync_all()?;
         #[cfg(unix)]
         unix_fs::check_path(&path, &file)?;
         drop(file);
         check_attachment(&path, &name, check_bytes)?;
         Ok((path, name))
-    };
-    tokio::select! {
-        _=cancel.cancelled()=>Err(anyhow!("Paused")),
-        r=single=>r,
-    }
+    })
+    .await?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_flushed_file_with_a_saved_map_advances_the_resume_point() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("ranges.json");
+        let metrics = acceleration::Metrics::default();
+        metrics.start(1, 1, 0);
+        let mut plan = Plan::new("tag".into(), 12, 1, "file".into(), 12);
+        plan.saved[0] = 5;
+        assert!(matches!(
+            plan.clone().commit(Ok(()), &path, &metrics)?,
+            CheckpointStatus::Saved(_)
+        ));
+        plan.saved[0] = 12;
+        let failure = io::Error::other("simulated disk write failure");
+        assert!(plan.clone().commit(Err(failure), &path, &metrics).is_err());
+        assert_eq!(Plan::load(&path).unwrap().saved, [5]);
+        assert!(matches!(
+            plan.commit(Ok(()), root.path(), &metrics)?,
+            CheckpointStatus::MissingMap(_)
+        ));
+        assert_eq!(metrics.snapshot().unwrap().resume_bytes, Some(5));
+        Ok(())
+    }
     #[test]
     fn server_limits_respect_the_user_ceiling_and_expire() -> Result<()> {
         let pool = Pool::new(crate::client::build()?, 0, 8);
@@ -1344,7 +1580,7 @@ mod tests {
             200_000_000_000,
             u64::MAX,
         ] {
-            let mut p = Plan::new("t".into(), n, 8, "s".into());
+            let mut p = Plan::new("t".into(), n, 8, "s".into(), Plan::normal_size(n));
             assert!(p.matches("t", n, "s"));
             assert!(!p.matches("t", n, "other"));
             assert!(!p.matches("next", n, "s"));

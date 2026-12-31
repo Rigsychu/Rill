@@ -26,6 +26,13 @@
     return size === missing ? missing : size + "/s";
   }
 
+  function phase(job, labels) {
+    if (job.status !== "verifying") return labels?.[job.status] ?? job.status;
+    // The worker clears the disk-save note when it starts the checksum.
+    // Other finishing steps, such as extraction, have their own notes.
+    return job.expected && !job.note ? "Verifying" : "Finishing";
+  }
+
   function duration(seconds) {
     if (!known(seconds)) return missing;
     const s = Math.ceil(seconds);
@@ -36,6 +43,16 @@
     if (h) return `${h}h ${pad(m % 60)}m`;
     if (m) return `${m}m ${pad(s % 60)}s`;
     return `${s}s`;
+  }
+
+  function etaRange(job, performance) {
+    const bounds = performance?.eta_ranges?.[job.id];
+    if (job.status !== "downloading" || !known(job.eta) || !bounds ||
+        !known(bounds.fast) || !known(bounds.slow) || bounds.fast <= 0 ||
+        job.eta < bounds.fast || job.eta > bounds.slow) return "";
+    const compact = (n) => duration(n).replace(/ 00[smh]$/, "");
+    const first = compact(bounds.fast), last = compact(bounds.slow);
+    return first === last ? "" : first + "–" + last;
   }
 
   function percent(done, total) {
@@ -68,5 +85,5 @@
     return /^[a-z0-9]{1,8}$/i.test(suffix) ? suffix.toUpperCase() : "FILE";
   }
 
-  window.fmt = Object.freeze({ bytes, speed, duration, percent, date, host, extension });
+  window.fmt = Object.freeze({ bytes, speed, phase, duration, etaRange, percent, date, host, extension });
 })();

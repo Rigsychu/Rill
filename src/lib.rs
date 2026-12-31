@@ -46,6 +46,12 @@ pub mod zip_select;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
+pub const APP_NAME: &str = if cfg!(rill_labs_preview) {
+    "Rill Labs"
+} else {
+    "Rill"
+};
+
 pub fn app_dir() -> Result<PathBuf> {
     let dir = if let Some(path) = std::env::var_os("RILL_DATA_DIR") {
         let dir = PathBuf::from(path);
@@ -54,7 +60,7 @@ pub fn app_dir() -> Result<PathBuf> {
     } else {
         dirs::data_local_dir()
             .context("Cannot find local app data")?
-            .join("Rill")
+            .join(APP_NAME)
     };
     #[cfg(unix)]
     {

@@ -8,6 +8,13 @@
   display: grid; grid-template-columns: .65fr 1.2fr 1fr 1fr; gap: 4px;
   background: var(--field); border: 1px solid var(--strong); border-radius: 8px; padding: 3px;
 }
+#transfer-presets { grid-template-columns: repeat(3, 1fr); }
+.lab-extra { border-top: 1px solid var(--rule); padding-top: 14px; }
+.lab-extra summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+.lab-extra summary::marker { color: var(--sub); }
+.lab-extra summary:hover { color: var(--accent); }
+.lab-extra .lab-pair, .lab-extra label[for=lab-budget] { margin-top: 12px; }
+.lab-extra .lab-option:last-child { border-bottom: none; }
 .gaming-presets label {
   position: relative; display: grid; place-items: center; min-height: 32px;
   border-radius: 5px; color: var(--sub); font-weight: 550; font-size: 13px;

@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 const MULTI: &str = "Split ZIP archives are not supported";
 const INVALID: &str = "Invalid ZIP directory";
 const MISMATCH: &str = "The ZIP entry header does not match the preview";
+const SMALL_MEMBER: u64 = 256 * 1024;
 
 // Every caller checks a complete fixed-size record before indexing fields.
 fn u16le(data: &[u8], pos: usize) -> u16 {
@@ -67,6 +68,22 @@ fn find_end(tail: &[u8]) -> Option<usize> {
     })
 }
 
+/// The backwards search for a comment may have fetched some or all of the
+/// ZIP64 records and central directory. Only request the missing prefix.
+async fn metadata(remote: &Remote<'_>, tail: &[u8], range: Range<u64>) -> Result<Vec<u8>> {
+    let tail_start = remote.size - tail.len() as u64;
+    let mut data = if range.start < range.end.min(tail_start) {
+        remote.bytes(range.start..range.end.min(tail_start)).await?
+    } else {
+        Vec::new()
+    };
+    if range.end > tail_start {
+        let start = range.start.saturating_sub(tail_start) as usize;
+        data.extend_from_slice(&tail[start..(range.end - tail_start) as usize]);
+    }
+    Ok(data)
+}
+
 async fn locate(remote: &Remote<'_>, tail: &mut Vec<u8>) -> Result<Index> {
     // A nonempty archive needs at least a local header (30 bytes) and a
     // directory record (46 bytes) before the end record. Do not sweep the
@@ -77,11 +94,13 @@ async fn locate(remote: &Remote<'_>, tail: &mut Vec<u8>) -> Result<Index> {
         .clamp(22, 22 + u16::MAX as u64);
     let mut len = 22;
     let (eocd, end) = loop {
-        let mut prefix = remote
-            .bytes(remote.size - len..remote.size - tail.len() as u64)
-            .await?;
-        prefix.append(tail);
-        *tail = prefix;
+        if len > tail.len() as u64 {
+            let mut prefix = remote
+                .bytes(remote.size - len..remote.size - tail.len() as u64)
+                .await?;
+            prefix.append(tail);
+            *tail = prefix;
+        }
         if let Some(i) = find_end(tail) {
             break (&tail[i..i + 22], remote.size - len + i as u64);
         }
@@ -114,12 +133,12 @@ async fn locate(remote: &Remote<'_>, tail: &mut Vec<u8>) -> Result<Index> {
     // ZIP64 locator immediately precedes the ordinary end record. Some
     // writers emit it even when all fields fit the original representation.
     let locator = end.checked_sub(20).context(INVALID)?;
-    let header = remote.bytes(locator..end).await?;
+    let header = metadata(remote, tail, locator..end).await?;
     ensure!(header.starts_with(b"PK\x06\x07"), INVALID);
     ensure!(u32le(&header, 4) == 0 && u32le(&header, 16) == 1, MULTI);
     let start = u64le(&header, 8);
     ensure!(start.checked_add(56).is_some_and(|v| v <= locator), INVALID);
-    let large = remote.bytes(start..start + 56).await?;
+    let large = metadata(remote, tail, start..start + 56).await?;
     ensure!(
         large.starts_with(b"PK\x06\x06") && u64le(&large, 4) == locator - start - 12,
         INVALID
@@ -270,36 +289,47 @@ fn parse(
     Ok((entries, skipped))
 }
 
-pub(super) async fn read(pool: &Pool, url: &str) -> Result<(u64, Vec<Entry>, usize)> {
-    let (remote, _) = Remote::open(pool, url, 0..1).await?;
-    let mut tail = Vec::new();
+pub(super) async fn read<'a>(pool: &'a Pool, url: &str) -> Result<(Remote<'a>, Vec<Entry>, usize)> {
+    let (remote, mut tail) = Remote::open(pool, url, None).await?;
     let index = locate(&remote, &mut tail).await?;
-    let tail_start = remote.size - tail.len() as u64;
-    let end = index.offset + index.size;
-    let mut data = if index.offset < end.min(tail_start) {
-        remote.bytes(index.offset..end.min(tail_start)).await?
-    } else {
-        Vec::new()
-    };
-    if end > tail_start {
-        data.extend_from_slice(
-            &tail[index.offset.saturating_sub(tail_start) as usize..(end - tail_start) as usize],
-        );
-    }
+    let data = metadata(&remote, &tail, index.offset..index.offset + index.size).await?;
     let (entries, skipped) = parse(&data, &index, remote.size, &remote.version)?;
-    Ok((remote.size, entries, skipped))
+    Ok((remote, entries, skipped))
 }
 
-/// Local extra fields can differ from their central-directory counterparts.
-/// Read the exact header and name, then account for the local extra length.
+pub(super) enum Member<'a> {
+    Combined(Remote<'a>),
+    Separate(Remote<'a>, Range<u64>),
+}
+
+/// Probe before hashing a saved prefix. Only a fresh, small member whose
+/// minimum record size fills its slot can defer its header to the data GET.
 pub(super) async fn member<'a>(
     pool: &'a Pool,
     url: &str,
     entry: &Entry,
+    fresh: bool,
+) -> Result<Member<'a>> {
+    if fresh
+        && (1..=SMALL_MEMBER).contains(&entry.compressed)
+        && entry.offset + 30 + entry.path.len() as u64 + entry.compressed == entry.limit
+        && let Some(remote) = Remote::from_preview(pool, url, entry)
+    {
+        return Ok(Member::Combined(remote));
+    }
+    let (remote, span) = probe_member(pool, url, entry).await?;
+    Ok(Member::Separate(remote, span))
+}
+
+async fn probe_member<'a>(
+    pool: &'a Pool,
+    url: &str,
+    entry: &Entry,
 ) -> Result<(Remote<'a>, Range<u64>)> {
-    entry.validate()?;
+    // Local extra fields can differ from the central directory. Read the
+    // exact header before requesting a payload or its remaining suffix.
     let after_name = entry.offset + 30 + entry.path.len() as u64;
-    let (remote, header) = Remote::open(pool, url, entry.offset..after_name).await?;
+    let (remote, header) = Remote::open(pool, url, Some(entry.offset..after_name)).await?;
     ensure!(
         entry.archive == remote.size && entry.version == remote.version,
         "The ZIP changed since the preview. Preview it again."
@@ -312,6 +342,58 @@ pub(super) async fn member<'a>(
     };
     check_member(&header, &extra, entry)?;
     Ok((remote, span))
+}
+
+impl Member<'_> {
+    pub(super) async fn stream(
+        self,
+        entry: &Entry,
+        done: u64,
+        mut write: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let (remote, span) = match self {
+            Self::Separate(remote, span) => (remote, span),
+            Self::Combined(remote) => {
+                // The verified checkpoint wins over any stale queue progress.
+                if done == 0 && combined(&remote, entry, &mut write).await? {
+                    return Ok(());
+                }
+                probe_member(remote.pool, &remote.url, entry).await?
+            }
+        };
+        if done < entry.compressed {
+            remote.stream(span.start + done..span.end, write).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn combined(
+    remote: &Remote<'_>,
+    entry: &Entry,
+    mut write: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<bool> {
+    // Only buffer the header. A pause or a short response can still
+    // checkpoint the payload at the exact compressed byte received.
+    let header_len = 30 + entry.path.len();
+    let mut header = Vec::with_capacity(header_len);
+    remote
+        .try_combined(entry.offset..entry.limit, |mut bytes| {
+            if header.len() < header_len {
+                let n = (header_len - header.len()).min(bytes.len());
+                header.extend_from_slice(&bytes[..n]);
+                bytes = &bytes[n..];
+                if header.len() == header_len {
+                    member_span(&header, entry, entry.offset + header_len as u64)?;
+                    check_member(&header, &[], entry)?;
+                }
+            }
+            if !bytes.is_empty() {
+                write(bytes)?;
+            }
+            Ok(())
+        })
+        .await
 }
 
 fn member_span(header: &[u8], entry: &Entry, after_name: u64) -> Result<Range<u64>> {

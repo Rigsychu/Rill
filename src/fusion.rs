@@ -95,13 +95,7 @@ async fn transfer(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let map = stage.lock().map.clone();
-    let mut missing = stage
-        .lock()
-        .have
-        .iter()
-        .enumerate()
-        .filter_map(|(i, have)| (!have).then_some(i))
-        .collect::<VecDeque<_>>();
+    let mut missing = stage.lock().requests();
     let urls = std::iter::once(&job.url)
         .chain(&job.mirrors)
         .collect::<Vec<_>>();
@@ -115,7 +109,7 @@ async fn transfer(
     let buffer_slots = (32 * 1024 * 1024 / map.width as usize).clamp(1, 16);
     let mut last_peer = (0, Instant::now());
     loop {
-        if cancel.is_cancelled() || stage.lock().done == map.size {
+        if cancel.is_cancelled() || stage.lock().ready() {
             return Ok(());
         }
         let mut peer_count = 0;
@@ -140,8 +134,7 @@ async fn transfer(
                 // rqbit notifies storage only about newly downloaded pieces.
                 if stats.finished && !peer.mismatched() {
                     let stage = stage.clone();
-                    let token = cancel.clone();
-                    tokio::task::spawn_blocking(move || stage.finish_peers(&token)).await??;
+                    tokio::task::spawn_blocking(move || stage.finish_peers()).await??;
                 }
                 *peers = None;
                 peer_count = 0;
@@ -152,7 +145,7 @@ async fn transfer(
             let Some(index) = missing.pop_front() else {
                 break;
             };
-            if stage.lock().have[index] {
+            if !stage.lock().needs(index) {
                 continue;
             }
             let source = available.pop_front().expect("available source");
@@ -160,7 +153,7 @@ async fn transfer(
             let request = block(pool, urls[source], &map, index);
             active.push(async move { (index, source, request.await) });
         }
-        stage.lock().report(live);
+        stage.lock().report();
         live.update(|j| {
             j.status = Status::Downloading;
             j.connections = active.len() + peer_count;
@@ -173,7 +166,7 @@ async fn transfer(
             });
         });
         if active.is_empty() && peers.is_none() {
-            if stage.lock().done == map.size {
+            if stage.lock().ready() {
                 return Ok(());
             }
             return Err(last_error
@@ -198,7 +191,7 @@ async fn transfer(
                         // Other mirrors can recover a bad range without ever
                         // restarting healthy blocks or trusting a URL alone.
                         available.retain(|i| *i != source);
-                        if !stage.lock().have[index] { missing.push_front(index); }
+                        if stage.lock().needs(index) { missing.push_front(index); }
                         if last_error.as_ref().is_none_or(|e| !crate::retry::retryable(e)) {
                             last_error = Some(error);
                         }
@@ -260,10 +253,7 @@ pub(crate) async fn download(
         Ok::<_, anyhow::Error>((stage, source))
     })
     .await??;
-    let complete = {
-        let s = stage.lock();
-        s.done == s.map.size
-    };
+    let complete = stage.lock().ready();
     let mut peers = match source {
         Some(s) if !complete && !cancel.is_cancelled() && pool.effective_rate() == 0 => {
             s.start(&job.temp(), stage.clone()).await.ok()
@@ -276,11 +266,18 @@ pub(crate) async fn download(
     }
     let final_path = path.clone();
     let complete = result.is_ok() && !cancel.is_cancelled();
-    let done = live.clone();
     tokio::task::spawn_blocking(move || {
+        // Keep copy failures on this task. A storage callback can return an
+        // error to the peer library without the transfer owner observing it.
+        let copied = if complete {
+            stage.fill_repeats(&mut Vec::new())
+        } else {
+            Ok(())
+        };
         let mut stage = stage.lock();
-        stage.report(&done);
-        stage.close(&final_path, complete)
+        stage.report();
+        stage.close(&final_path, complete && copied.is_ok())?;
+        copied
     })
     .await??;
     result?;

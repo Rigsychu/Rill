@@ -184,6 +184,9 @@ pub fn setup_chrome() -> Result<()> {
     Ok(())
 }
 fn integration() -> Value {
+    if cfg!(rill_labs_preview) {
+        return json!({"media":Tools::find().is_some()});
+    }
     // The WebView is recreated when Rill returns from the tray. Show the
     // installer's optional setup panel only once for this desktop process.
     static WELCOME_SHOWN: AtomicBool = AtomicBool::new(false);
@@ -203,6 +206,11 @@ fn string<'a>(arg: &'a Value, field: &str) -> Result<&'a str> {
 }
 async fn handle(service: Service, arg: Value, owner: isize) -> Result<Value> {
     match string(&arg, "cmd")? {
+        "integration" | "install_extension" | "setup_browser" | "check_updates"
+            if cfg!(rill_labs_preview) =>
+        {
+            bail!("Use the installed version of Rill for browser integration and updates.")
+        }
         "check_updates" => return rill::update::check().await,
         "changelog" => return Ok(json!(rill::update::CHANGELOG)),
         "lan" => return rill::lan::command(arg).await,
@@ -564,7 +572,16 @@ fn update_native(window: &Window, tray: Option<&mut tray::Tray>, state: &mut Val
                 transfers.push(tray::Transfer {
                     id,
                     name: job["name"].as_str().unwrap_or("Download"),
-                    status: job["status"].as_str().unwrap_or_default(),
+                    status: match job["status"].as_str() {
+                        Some("verifying")
+                            if !job["checking_hash"].as_bool().unwrap_or_else(|| {
+                                job["expected"].is_string() && job["note"].is_null()
+                            }) =>
+                        {
+                            "finishing"
+                        }
+                        status => status.unwrap_or_default(),
+                    },
                     done: job["done"].as_u64().unwrap_or(0),
                     total: job["total"].as_u64(),
                     speed: job["speed"].as_u64().unwrap_or(0),
@@ -680,7 +697,11 @@ fn build_view(
     };
     let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_focused(!hidden)
-        .with_initialization_script(format!("window.rillPlatform = '{}';", std::env::consts::OS))
+        .with_initialization_script(format!(
+            "window.rillPlatform = '{}'; window.rillPreview = {};",
+            std::env::consts::OS,
+            cfg!(rill_labs_preview)
+        ))
         .with_asynchronous_custom_protocol("rill".into(), move |_, request, responder| {
             if request.uri().path().starts_with("/play/") {
                 player.serve(request, responder);
@@ -803,7 +824,7 @@ pub fn run(
     let mut builder = WindowBuilder::new()
         .with_focused(!hidden && !start_in_tray)
         .with_focusable(!hidden)
-        .with_title("Rill")
+        .with_title(rill::APP_NAME)
         .with_decorations(false)
         .with_min_inner_size(mini::FULL_MIN)
         .with_background_color(theme.background())
@@ -1057,6 +1078,9 @@ pub fn run(
                         });
                     }
                     Some("install_update") => {
+                        if cfg!(rill_labs_preview) {
+                            return report(view, Err(anyhow::anyhow!("Update the installed version of Rill separately.")), id);
+                        }
                         let Some(token) = request["token"].as_str().filter(|s| s.len() == 64 && request["confirmed"] == true) else {
                             return report(view, Err(anyhow::anyhow!("Review the release before installing")), id);
                         };

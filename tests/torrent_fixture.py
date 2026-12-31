@@ -122,6 +122,8 @@ class Swarm:
         self.first_served = None
         self.lock = threading.Lock()
         self.stopping = threading.Event()
+        self.serve_blocks = threading.Event()
+        self.serve_blocks.set()
         self.connections = set()
 
     def write_torrent(self, folder):
@@ -142,6 +144,7 @@ class Swarm:
 
     def close(self):
         self.stopping.set()
+        self.serve_blocks.set()
         with self.lock:
             for conn in self.connections:
                 with suppress(OSError):
@@ -264,6 +267,8 @@ class Peer(BaseRequestHandler):
                 if length == 0 or offset + length > len(piece):
                     raise ValueError("Invalid piece request")
                 swarm.requests.append((index, offset, length))
+                if not swarm.serve_blocks.wait(20) or swarm.stopping.is_set():
+                    return
                 delay = swarm.delay
                 # Short timed condition waits can be rounded up to several
                 # scheduler ticks on macOS. Use a sleep for block pacing,

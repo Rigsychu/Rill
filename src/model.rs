@@ -85,6 +85,8 @@ pub enum FileIcons {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Labs {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub smart_ranges: bool,
     pub memory: bool,
     pub predictive: bool,
     pub endgame: bool,
@@ -140,9 +142,18 @@ pub struct Settings {
 }
 impl Default for Settings {
     fn default() -> Self {
+        let mut folder = destination::default_folder();
+        let mut labs = Labs::default();
+        if cfg!(rill_labs_preview) {
+            folder.push(crate::APP_NAME);
+            labs.smart_ranges = true;
+            labs.predictive = true;
+            labs.disk = true;
+            labs.shadow = true;
+        }
         Self {
-            folder: destination::default_folder(),
-            labs: Labs::default(),
+            folder,
+            labs,
             rules: Vec::new(),
             concurrent: 3,
             connections: 8,
@@ -150,7 +161,7 @@ impl Default for Settings {
             retries: 3,
             limit: 0,
             auto_resume: true,
-            tray: true,
+            tray: !cfg!(rill_labs_preview),
             notifications: true,
             keep_awake: false,
             torrent_upload: false,
@@ -245,7 +256,7 @@ impl Settings {
         read!(file_icons);
         read!(palette);
         if destination::check_syntax(&settings.folder).is_err() {
-            settings.folder = destination::default_folder();
+            settings.folder = Self::default().folder;
             adjusted = true;
         }
         if settings.validate_limits().is_err() {
@@ -886,6 +897,39 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_queues_use_the_builds_folder_tray_and_transfer_defaults() {
+        let settings = Queue::default().settings;
+        let preview = cfg!(rill_labs_preview);
+        let mut folder = destination::default_folder();
+        if preview {
+            folder.push("Rill Labs");
+        }
+        assert_eq!(settings.folder, folder);
+        assert_eq!(settings.tray, !preview);
+        assert_eq!(
+            settings.labs,
+            Labs {
+                smart_ranges: preview,
+                predictive: preview,
+                disk: preview,
+                shadow: preview,
+                ..Labs::default()
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_folder_restores_the_build_default_without_changing_saved_preferences() {
+        let (settings, repaired) = Settings::restore(serde_json::json!({
+            "folder": "relative/path", "tray": true, "labs": {}
+        }));
+        assert!(repaired);
+        assert_eq!(settings.folder, Settings::default().folder);
+        assert!(settings.tray);
+        assert_eq!(settings.labs, Labs::default());
+    }
 
     #[test]
     fn mirror_discovery_is_backward_compatible_and_restores_explicit_opt_out() {

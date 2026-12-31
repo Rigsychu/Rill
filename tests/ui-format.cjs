@@ -15,8 +15,19 @@ test("classic script exposes just the frozen formatter API without a DOM", () =>
   assert.deepEqual(Object.keys(window), ["fmt"]);
   assert.ok(Object.isFrozen(fmt));
   assert.deepEqual(Object.keys(fmt), [
-    "bytes", "speed", "duration", "percent", "date", "host", "extension",
+    "bytes", "speed", "phase", "duration", "etaRange", "percent", "date", "host", "extension",
   ]);
+});
+
+test("Finishing covers disk saves and extraction, Verifying covers the checksum", () => {
+  const job = { status: "verifying", expected: "a".repeat(64), note: "Saving file to disk…" };
+  for (const labels of [undefined, { paused: "Paused" }]) {
+    assert.equal(fmt.phase(job, labels), "Finishing");
+    assert.equal(fmt.phase({ ...job, note: null }, labels), "Verifying");
+    assert.equal(fmt.phase({ ...job, note: null, expected: null }, labels), "Finishing");
+    assert.equal(fmt.phase({ ...job, note: "Extracting verified ZIP" }, labels), "Finishing");
+    assert.equal(fmt.phase({ ...job, status: "paused" }, labels), labels ? "Paused" : "paused");
+  }
 });
 
 test("sizes and rates use compact binary units with no trailing zeroes", () => {
@@ -58,6 +69,19 @@ test("progress reserves 100% for complete transfers", () => {
   assert.equal(fmt.percent(9999, 10000), "99%");
   assert.equal(fmt.percent(10000, 10000), "100%");
   assert.equal(fmt.percent(10001, 10000), "100%");
+});
+
+test("ETA ranges are compact and only accompany the matching live estimate", () => {
+  const job = { status: "downloading", id: "x", eta: 60 };
+  const perf = (fast, slow) => ({ eta_ranges: { x: { fast, slow } } });
+  assert.equal(fmt.etaRange(job, perf(45, 90)), "45s–1m 30s");
+  assert.equal(fmt.etaRange(job, perf(50, 60)), "50s–1m");
+  assert.equal(fmt.etaRange({ ...job, eta: 4000 }, perf(3600, 5400)), "1h–1h 30m");
+  assert.equal(fmt.etaRange({ ...job, status: "paused" }, perf(45, 90)), "");
+  assert.equal(fmt.etaRange({ ...job, id: "other" }, perf(45, 90)), "");
+  for (const p of [null, {}, perf(61, 90), perf(45, 59), perf(0, 80), perf(60, 60), perf(30, NaN)]) {
+    assert.equal(fmt.etaRange(job, p), "");
+  }
 });
 
 test("dates follow the local time zone and locale, including epoch zero", () => {

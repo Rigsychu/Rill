@@ -59,11 +59,15 @@ def exercise(page, online):
     loc("#menu button").filter(has_text="Changelog").click()
     expect(loc("#dialog-title")).to_have_text("Changelog")
     expect(loc("#release-history summary").first).to_have_text(f"Rill {VERSION} · Installed")
-    expect(loc("#release-history .release-notes").first).to_contain_text("Linux and macOS")
-    assert loc("#release-history details").count() >= 4
-    for version, text in [("0.6.3", "Internet Archive torrents"), ("0.6.2", "Adaptive connections"), ("0.6.1", "Check for updates")]:
+    expect(loc("#release-history .release-notes").first).to_be_visible()
+    expect(loc("#release-history summary").filter(has_text="Preview")).to_have_count(0)
+    # A new release moves the older entries down without changing their notes.
+    for version, text in [("0.7.2", "Base64-encoded magnet links"), ("0.7.0", "Linux and macOS"),
+                          ("0.6.3", "Internet Archive torrents"), ("0.6.2", "Adaptive connections"),
+                          ("0.6.1", "Check for updates")]:
         release = loc("#release-history details").filter(has=loc("summary").filter(has_text=version))
-        release.locator("summary").click()
+        if not release.evaluate("item => item.open"):
+            release.locator("summary").click()
         expect(release.locator(".release-notes")).to_be_visible()
         expect(release.locator(".release-notes")).to_contain_text(text)
     loc("#cancel").click()
