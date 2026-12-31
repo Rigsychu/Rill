@@ -698,9 +698,10 @@ fn build_view(
     let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_focused(!hidden)
         .with_initialization_script(format!(
-            "window.rillPlatform = '{}'; window.rillPreview = {};",
+            "window.rillPlatform = '{}'; window.rillPreview = {}; window.rillInstalledLabs = {};",
             std::env::consts::OS,
-            cfg!(rill_labs_preview)
+            cfg!(rill_labs_preview),
+            option_env!("RILL_LABS_PREVIEW") == Some("installed")
         ))
         .with_asynchronous_custom_protocol("rill".into(), move |_, request, responder| {
             if request.uri().path().starts_with("/play/") {

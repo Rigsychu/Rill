@@ -34,8 +34,8 @@ fn desktop_scripts() {
 }
 
 fn main() {
-    // Set only at build time. The local test executable keeps its own
-    // profile even if it is renamed or launched directly from Explorer.
+    // "1" isolates the portable preview, even if the executable is renamed.
+    // "installed" labels a local upgrade that keeps the normal Rill profile.
     println!("cargo:rustc-check-cfg=cfg(rill_labs_preview)");
     println!("cargo:rerun-if-env-changed=RILL_LABS_PREVIEW");
     if env::var("RILL_LABS_PREVIEW").as_deref() == Ok("1") {
@@ -45,7 +45,14 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/rill.ico");
     println!("cargo:rerun-if-changed=assets/rill.manifest");
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
-        winresource::WindowsResource::new()
+        let mut resources = winresource::WindowsResource::new();
+        if env::var("RILL_LABS_PREVIEW").as_deref() == Ok("installed") {
+            resources.set(
+                "ProductVersion",
+                concat!(env!("CARGO_PKG_VERSION"), " Labs"),
+            );
+        }
+        resources
             .set_icon("assets/rill.ico")
             .set_manifest_file("assets/rill.manifest")
             .set("FileDescription", "Rill download manager")

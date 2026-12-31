@@ -51,21 +51,29 @@ MOCK = r"""() => {
 }"""
 
 
-def exercise(page, online):
+def exercise(page, online, installed_labs=False):
     loc = page.locator
     loc("#integrations[title]").wait_for()
+    assert page.evaluate("Boolean(window.rillInstalledLabs)") == installed_labs
+    label = f"Rill {VERSION}" + (" · Labs" if installed_labs else "")
+    loc("#settings").click()
+    expect(loc("#dialog .code").filter(has_text=label)).to_be_visible()
+    loc("#cancel").click()
     page.set_viewport_size({"width": 820, "height": 560})
     loc("#options").click()
     loc("#menu button").filter(has_text="Changelog").click()
     expect(loc("#dialog-title")).to_have_text("Changelog")
-    expect(loc("#release-history summary").first).to_have_text(f"Rill {VERSION} · Installed")
+    expect(loc("#release-history summary").first).to_have_text(f"{label} · Installed")
+    expect(loc("#release-history summary").filter(has_text="Installed")).to_have_count(1)
+    if installed_labs:
+        expect(loc("#release-history .release-notes").first).to_contain_text("Adaptive")
     expect(loc("#release-history .release-notes").first).to_be_visible()
     expect(loc("#release-history summary").filter(has_text="Preview")).to_have_count(0)
     # A new release moves the older entries down without changing their notes.
     for version, text in [("0.7.2", "Base64-encoded magnet links"), ("0.7.0", "Linux and macOS"),
                           ("0.6.3", "Internet Archive torrents"), ("0.6.2", "Adaptive connections"),
                           ("0.6.1", "Check for updates")]:
-        release = loc("#release-history details").filter(has=loc("summary").filter(has_text=version))
+        release = loc("#release-history details").filter(has=loc("summary").filter(has_text=version)).last
         if not release.evaluate("item => item.open"):
             release.locator("summary").click()
         expect(release.locator(".release-notes")).to_be_visible()
@@ -112,6 +120,9 @@ def exercise(page, online):
     loc("#update-retry").click()
     page.evaluate("updateTest.respond({latest:'" + VERSION + "',available:false})")
     expect(loc("#update-headline")).to_have_text("You’re up to date")
+    expect(loc("#update-info")).to_contain_text(label)
+    if installed_labs:
+        expect(loc("#update-info")).to_contain_text("GitHub’s latest release is " + VERSION)
     expect(loc("#release-history summary").first).to_be_visible()
     expect(loc("#update-install")).to_be_hidden()
     screenshot(page, "updates-current")
@@ -151,12 +162,13 @@ def exercise(page, online):
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--online", action="store_true")
+    parser.add_argument("--installed-labs", type=Path, help="debug Rill built with RILL_LABS_PREVIEW=installed")
     args = parser.parse_args()
     with fixture() as server, tempfile.TemporaryDirectory(dir=ROOT / ".qa", ignore_cleanup_errors=True) as temp:
         root = Path(temp)
         (root / "queue.json").write_text(json.dumps(dict(settings=dict(folder=str(root)), jobs=[])), "utf-8")
-        with app(root) as (page, errors):
-            exercise(page, args.online)
+        with app(root, exe=args.installed_labs or ROOT / "target/debug/Rill.exe") as (page, errors):
+            exercise(page, args.online, args.installed_labs is not None)
             loc = page.locator
             loc("#new").click()
             loc("#urls").fill(server.base_url + "/slow/demo.bin?size=48000000&delay=50")

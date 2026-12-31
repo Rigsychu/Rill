@@ -2358,7 +2358,7 @@
       </div>
       <div class="settings-panel" id="panel-routing" role="tabpanel" aria-labelledby="tab-routing" hidden></div>
       <div class="settings-panel" id="panel-appearance" role="tabpanel" aria-labelledby="tab-appearance" hidden>${look.html}</div>`,
-      buttons("Save changes", "check", "primary", `<span class="grow code">${window.rillPreview ? "Rill Labs · Preview" : "Rill " + esc(data.version)}</span>`),
+      buttons("Save changes", "check", "primary", `<span class="grow code">${window.rillPreview ? "Rill Labs · Preview" : "Rill " + esc(data.version) + (window.rillInstalledLabs ? " · Labs" : "")}</span>`),
       true,
     );
     $("tray-setting").disabled = !trayAvailable;

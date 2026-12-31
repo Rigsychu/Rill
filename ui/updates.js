@@ -3,6 +3,8 @@
 window.RillUpdates = function RillUpdates(options) {
   "use strict";
   const { $, rpc, send, click, modalBox, dismiss, busy, state, waiting } = options;
+  // Keep the numeric version for the next stable update and extension sync.
+  const buildLabel = () => state().version + (window.rillInstalledLabs ? " · Labs" : "");
 
   function append(parent, tag, text) {
     const node = document.createElement(tag);
@@ -34,13 +36,13 @@ window.RillUpdates = function RillUpdates(options) {
     for (const section of source.split(/^## /m).slice(1)) {
       const [title, ...body] = section.split("\n");
       const number = title.match(/^\[?(\d+\.\d+\.\d+)/)?.[1];
-      const preview = window.rillPreview && title.trim() === "Unreleased";
+      const preview = (window.rillPreview || window.rillInstalledLabs) && title.trim() === "Unreleased";
       if (!number && !preview) continue;
       const group = append(container, "details", "");
       group.open = container.childElementCount === 1;
-      const installed = !window.rillPreview && number === state().version;
-      append(group, "summary", preview ? "Rill Labs · Preview" :
-        "Rill " + number + (installed ? " · Installed" : ""));
+      const installed = !window.rillPreview && !window.rillInstalledLabs && number === state().version;
+      const previewTitle = window.rillInstalledLabs ? "Rill " + buildLabel() + " · Installed" : "Rill Labs · Preview";
+      append(group, "summary", preview ? previewTitle : "Rill " + number + (installed ? " · Installed" : ""));
       const entry = append(group, "div", "");
       entry.className = "release-notes";
       notes(entry, body.join("\n"));
@@ -107,7 +109,7 @@ window.RillUpdates = function RillUpdates(options) {
       meter.hidden = true;
       mark("download");
       headline.textContent = "Rill " + offer.latest + " is available";
-      info.textContent = "Installed " + state().version + " · " + platform + " · " + fmt.bytes(offer.size);
+      info.textContent = "Installed " + buildLabel() + " · " + platform + " · " + fmt.bytes(offer.size);
       install.hidden = false;
       $("update-help").hidden = false;
       install.textContent = offer.managed ? "Open GitHub release" : "Update and restart";
@@ -119,7 +121,7 @@ window.RillUpdates = function RillUpdates(options) {
     async function check() {
       mark("refresh");
       headline.textContent = "Checking GitHub…";
-      info.textContent = "Installed " + state().version + " · " + platform;
+      info.textContent = "Installed " + buildLabel() + " · " + platform;
       meter.removeAttribute("value");
       meter.hidden = false;
       retry.hidden = true;
@@ -132,7 +134,7 @@ window.RillUpdates = function RillUpdates(options) {
           meter.hidden = true;
           mark("check");
           headline.textContent = "You’re up to date";
-          info.textContent = "Rill " + state().version + (offer.latest === state().version ?
+          info.textContent = "Rill " + buildLabel() + (!window.rillInstalledLabs && offer.latest === state().version ?
             " · Latest stable release" : " · GitHub’s latest release is " + offer.latest);
           local.hidden = false;
           more.hidden = true;

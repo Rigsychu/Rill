@@ -32,9 +32,14 @@ the dependencies again when you switch between the two.
 .EXAMPLE
 .\scripts\release.ps1 -WhatIf
 Shows the target folder and the Rust flags without building.
+
+.EXAMPLE
+.\scripts\release.ps1 -Http3
+Includes the optional HTTP/3 transport. Use scripts/package.py --http3
+for the matching dependency notices.
 #>
 [CmdletBinding(SupportsShouldProcess)]
-param()
+param([switch]$Http3)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -108,6 +113,11 @@ $remaps = foreach ($entry in $names) {
 }
 $flags += $remaps | Sort-Object { $_.From.Length } | ForEach-Object { "--remap-path-prefix=$($_.From)=$($_.To)" }
 $flags += '-Clink-arg=/DEBUG:NONE'
+$features = @()
+if ($Http3) {
+    $flags += '--cfg=reqwest_unstable'
+    $features = @('--features', 'http3')
+}
 
 Write-Host "Target folder: $target"
 Write-Host 'Rust flags:'
@@ -131,7 +141,7 @@ try {
             $nativeMap = '"' + $nativeMap.Replace('\', '\\') + '"'
         }
         $env:CFLAGS_x86_64_pc_windows_msvc = "$oldNativeFlags /experimental:deterministic $nativeMap".Trim()
-        & cargo build --release --locked --bins --target-dir $target
+        & cargo build --release --locked --bins --target-dir $target @features
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE." }
         & python -B tests\release_privacy.py --target-dir $target
         if ($LASTEXITCODE -ne 0) { throw 'The executables failed the privacy check. See the list above.' }

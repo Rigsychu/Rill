@@ -26,9 +26,13 @@
   <a href="https://github.com/Rigsychu/Rill/releases/latest">Release notes &amp; checksums</a>
 </p>
 
+> **[Try Rill Labs for Windows x64](https://raw.githubusercontent.com/Rigsychu/Rill/36b8797803c3b4b743889ef86a75a2935084b74d/Rill-Labs-Windows-x64.zip)** · [Test results](docs/TRANSFER-TRIALS.md) · [SHA-256](https://github.com/Rigsychu/Rill/blob/36b8797803c3b4b743889ef86a75a2935084b74d/Rill-Labs-Windows-x64.zip.sha256)
+>
+> Extract the ZIP and run **Rill Labs.exe** to try Adaptive transfers with a separate queue. Open **Results.html** to compare the local tests. The preview requires WebView2. Use the stable installer above for browser integration, media tools and in-app updates.
+
 ![Rill 0.6.1 in Obsidian with Outline icons, a speed graph and the selected file’s eight connections](docs/images/queue.png)
 
-**New in [Rill 0.7.2](CHANGELOG.md)** ? Paste Base64-encoded magnets directly, try extra trackers for stalled public magnets and choose a Gaming mode preset to keep other apps responsive.
+**New in [Rill 0.7.2](CHANGELOG.md)** · Paste Base64-encoded magnets directly, try extra trackers for stalled public magnets and choose a Gaming mode preset to keep other apps responsive.
 
 Already using Rill on Windows? In 0.6.1 or later, choose **Check for updates** in the left sidebar. Pause or finish active and queued downloads, then choose **Update and restart**. Read earlier changes offline in **More actions → Changelog**.
 
