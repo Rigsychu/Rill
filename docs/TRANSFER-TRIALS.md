@@ -2,6 +2,36 @@
 
 This branch contains experiments based on the public 0.7.2 code. The tests use local HTTP servers, temporary queues and generated data. Nothing here requires a browser account, public torrent, private download link or speed test service.
 
+## What changed in the Windows trials
+
+Start with **Adaptive and eight connections** for a large, resumable file. The biggest gains came when the server took time to answer each request. For a connection already at its bandwidth limit, expect little change. If one slow range is holding up the end of a download, this trial gives no clear reason to switch presets.
+
+Each cell shows the median time to finish in seconds, from Rill 0.7.2 Standard (`881fca4`) to Labs Adaptive (`f5d038d`). Each cell uses six pairs on one Windows PC with optimized queue drivers and simulated servers. Lower is better. The main comparison changes both the code and the preset.
+
+| Workload | 4 connections | 8 connections | 16 connections |
+| --- | ---: | ---: | ---: |
+| Delayed responses | 4.281 → 3.039 | 3.518 → 2.393 | 2.470 → 2.197 |
+| Verified mirror | 4.276 → 3.424 | 2.797 → 2.452 | 2.089 → 2.028 |
+| Slow first request | 3.013 → 2.333 | 2.223 → 2.035 | 2.143 → 2.090 |
+| Slow final range | 2.400 → 2.393 | 1.586 → 1.596 | 1.182 → 1.203 |
+| Shared link with delay | 5.694 → 5.453 | 5.260 → 5.071 | 4.970 → 5.021 |
+| Shared link | 4.507 → 4.448 | 4.557 → 4.422 | 4.656 → 4.607 |
+| Fast local server | 0.937 → 0.880 | 1.073 → 0.924 | 1.030 → 0.972 |
+
+At eight connections, Adaptive used 17 requests instead of 34 in the delayed-response case. It finished sooner in all six pairs. In the mirror test, the median first progress reading arrived after 0.19 s instead of 0.99 s. First progress can also come later. On the shared link with delay at 16 connections, it took 0.59 s instead of 0.39 s and the final median time increased by 0.05 s.
+
+### Control runs
+
+- With a two-connection limit, the preview enabled only Smart ranges. Both 96 MiB cases used 7 requests instead of 13. With delay on every response the median fell from 2.340 s to 1.809 s. With only a slow first response the medians were within 2 ms of each other. Each case ran four pairs.
+- With the same preview build on both sides at eight connections, switching from Standard to Adaptive cut the median from 3.435 s to 2.390 s with delayed responses. The verified mirror time went from 2.546 s to 2.469 s. The slow final range went from 1.635 s to 1.659 s. The shared link with delay went from 5.257 s to 5.062 s. Each case ran four pairs.
+- With **identical** preview builds on Standard, six pairs gave medians of 3.316 s and 3.456 s for delayed responses, and 1.094 s and 1.037 s for the fast local server. The 4–5% gaps illustrate timing variation on this PC. Other workloads can vary by different amounts.
+
+The three main runs and three controls covered 162 pairs. All 324 files passed an independent SHA-256 check after timing. Batch, restart and request-count checks ran separately.
+
+- **Batch starts** used Standard on both builds. In the delayed-probe fixture, 12 of 12 batches started with an even split on the preview, compared with 0 of 12 on 0.7.2. All 108 files matched the expected contents.
+- **Recovery** restored 72 jobs across 12 clean and forced restarts. A separate stalled torrent retained 212,992 bytes and fetched the remaining 1,097,728 bytes after retry. A missing magnet timed out, allowed the next job through and then succeeded when retried with a local seed.
+- **Fusion** requested 131,095 bytes instead of 1,048,599 for a fixture with repeated blocks. **Selective ZIP** fetched ten entries with 12 requests instead of 23, including the preview. The transferred sizes differed by one byte.
+
 ## Try a transfer
 
 In the Windows preview, open **Transfer tuning** in the sidebar. The preview starts in **Adaptive**. Normal builds start in **Standard** and put the same controls under **… → Rill Labs**.
@@ -48,7 +78,17 @@ python -B tests/lab_trials.py --baseline $driver --candidate $driver --adaptive 
 python -B tests/lab_trials.py --baseline $driver --candidate $driver --adaptive --connections 16 --repeats 6 --json .qa/adaptive16.json
 ```
 
-These commands compare Standard and Adaptive in one binary. To compare releases, build a reference driver from the `v0.7.2` tag separately with the same toolchain, compiler profile and features. Pass that executable as `--baseline`. To measure noise, run the same executable on both sides without `--adaptive` or other experiment flags. Use `--smart-ranges --connections 2 --cases rtt probe` to test request sizing without the four-connection tuner.
+These commands compare Standard and Adaptive in one binary. For the comparisons at the top of this page, build a reference driver from the `v0.7.2` tag separately with the same toolchain, compiler profile and features. Set `$old` to its path and keep `$driver` set to the preview driver. The recorded Windows runs used Rust 1.98.1, Python 3.14.7 and the default Cargo features.
+
+```powershell
+foreach ($limit in 8, 4, 16) {
+    python -B tests/lab_trials.py --baseline $old --candidate $driver --adaptive --connections $limit --repeats 6 --json ".qa/final$limit.json"
+    if ($LASTEXITCODE) { throw "Trial failed at $limit connections." }
+}
+python -B tests/lab_trials.py --baseline $old --candidate $driver --smart-ranges --connections 2 --size-mib 96 --cases rtt probe --repeats 4 --json .qa/width2.json
+python -B tests/lab_trials.py --baseline $driver --candidate $driver --adaptive --connections 8 --cases mirror rtt tail shared_rtt --repeats 4 --json .qa/control8.json
+python -B tests/lab_trials.py --baseline $driver --candidate $driver --connections 8 --cases rtt local --repeats 6 --json .qa/same8.json
+```
 
 | Case | Workload |
 | --- | --- |
