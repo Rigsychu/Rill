@@ -1,8 +1,8 @@
 # Rill transfer trials
 
-The experiments use the public 0.7.2 code. The tests use local HTTP servers, temporary queues and generated data. Nothing here requires a browser account, public torrent, private download link or speed test service.
+The changes tested here are in [Rill 0.7.3](https://github.com/Rigsychu/Rill/releases/tag/v0.7.3). To try Adaptive in the stable app, choose **… → Rill Labs → Adaptive → Save**. The original trials used 0.7.2 as the baseline. The tests use local HTTP servers, temporary queues and generated data. Nothing here requires a browser account, public torrent, private download link or speed test service.
 
-**[Download the Windows x64 preview](https://raw.githubusercontent.com/Rigsychu/Rill/36b8797803c3b4b743889ef86a75a2935084b74d/Rill-Labs-Windows-x64.zip)** · [SHA-256](https://github.com/Rigsychu/Rill/blob/36b8797803c3b4b743889ef86a75a2935084b74d/Rill-Labs-Windows-x64.zip.sha256) · [Source for the portable build](https://github.com/Rigsychu/Rill/tree/f5d038d917ab05c8021694759aea9f2e15f3290e)
+**[Archived Windows x64 preview](https://raw.githubusercontent.com/Rigsychu/Rill/36b8797803c3b4b743889ef86a75a2935084b74d/Rill-Labs-Windows-x64.zip)** · [SHA-256](https://github.com/Rigsychu/Rill/blob/36b8797803c3b4b743889ef86a75a2935084b74d/Rill-Labs-Windows-x64.zip.sha256) · [Source for the portable build](https://github.com/Rigsychu/Rill/tree/f5d038d917ab05c8021694759aea9f2e15f3290e)
 
 Extract the ZIP, then run **Rill Labs.exe** on Windows with WebView2. This is an unsigned experimental build. The included **Results.html** works offline. It lets you change the connection limit shown and compare completion times, first progress and request counts. Open **Test method and control runs** to see the same-build tests.
 
@@ -177,6 +177,6 @@ The preview switch is embedded when compiling. Launch the resulting executable w
 
 ### Integrated builds for desktop testing
 
-For maintainers, `RILL_LABS_PREVIEW=installed` marks a full development build as **0.7.2 · Labs** in Settings, Changelog and Check for updates. It uses the **regular** Rill profile, bridge and stable update channel. It keeps the numeric base version for extension compatibility and future updates. This build preserves existing settings. Choose **… → Rill Labs → Adaptive** to enable the preset.
+For maintainers, `RILL_LABS_PREVIEW=installed` marks a full development build as **0.7.3 · Labs** in Settings, Changelog and Check for updates. It uses the **regular** Rill profile, bridge and stable update channel. It keeps the numeric base version for extension compatibility and future updates. This build preserves existing settings. Choose **… → Rill Labs → Adaptive** to enable the preset.
 
 Use `scripts/release.ps1 -Http3` to include the optional HTTP/3 transport and `python -B scripts/package.py --core-only --http3` for its matching notices when building into the default target directory. For a debug build made with the integrated switch, run `python -B tests/desktop_updates.py --installed-labs target/debug/Rill.exe`. The desktop test uses a temporary profile. For everyday testing, the separate preview above keeps your normal queue untouched.

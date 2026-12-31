@@ -26,13 +26,9 @@
   <a href="https://github.com/Rigsychu/Rill/releases/latest">Release notes &amp; checksums</a>
 </p>
 
-> **[Try Rill Labs for Windows x64](https://raw.githubusercontent.com/Rigsychu/Rill/36b8797803c3b4b743889ef86a75a2935084b74d/Rill-Labs-Windows-x64.zip)** · [Test results](docs/TRANSFER-TRIALS.md) · [SHA-256](https://github.com/Rigsychu/Rill/blob/36b8797803c3b4b743889ef86a75a2935084b74d/Rill-Labs-Windows-x64.zip.sha256)
->
-> Extract the ZIP and run **Rill Labs.exe** to try Adaptive transfers with a separate queue. Open **Results.html** to compare the local tests. The preview requires WebView2. Use the stable installer above for browser integration, media tools and in-app updates.
-
 ![Rill 0.6.1 in Obsidian with Outline icons, a speed graph and the selected file’s eight connections](docs/images/queue.png)
 
-**New in [Rill 0.7.2](CHANGELOG.md)** · Paste Base64-encoded magnets directly, try extra trackers for stalled public magnets and choose a Gaming mode preset to keep other apps responsive.
+**New in [Rill 0.7.3](CHANGELOG.md)** · Choose **… → Rill Labs → Adaptive → Save** to let Rill tune connections, request sizes and disk writes. Your existing settings stay in place when you update. [See the transfer tests](docs/TRANSFER-TRIALS.md).
 
 Already using Rill on Windows? In 0.6.1 or later, choose **Check for updates** in the left sidebar. Pause or finish active and queued downloads, then choose **Update and restart**. Read earlier changes offline in **More actions → Changelog**.
 
@@ -42,7 +38,7 @@ Already using Rill on Windows? In 0.6.1 or later, choose **Check for updates** i
 
 **In our [repair test](tests/fusion_transfer.py), Rill downloaded just one 64 KiB block** to fix a damaged file. It reused all seven intact blocks, verified the new copy and left the original untouched.
 
-The features pictured above and listed below are in **Rill 0.7.2**. Network experiments are off by default. If you're using **0.7.0**, you can already [refresh an expired link](docs/GUIDE.md#transfer-settings-and-recovery) without losing compatible partial data and [start five downloads together](docs/GUIDE.md#start-five-downloads-together) with a shared connection budget per server.
+The features pictured above and listed below are in **Rill 0.7.3**. Network experiments are off by default. If you're using **0.7.0**, you can already [refresh an expired link](docs/GUIDE.md#transfer-settings-and-recovery) without losing compatible partial data and [start five downloads together](docs/GUIDE.md#start-five-downloads-together) with a shared connection budget per server.
 
 | When you want to… | Try this in Rill |
 | --- | --- |
@@ -129,7 +125,7 @@ Every package includes the full extension. Load it once in Chrome, Edge or Heliu
 
 Rill starts with eight parallel range requests shared by files on the same site and three simultaneous files. Parallel transfers and resume depend on the server’s range support and file version. The queue waits through network outages detected by your system and resumes when connectivity returns. Each batch has one completion summary.
 
-In Rill 0.7.2, open **… → [Download recipes](docs/GUIDE.md#play-repeat-or-share)** to save a recurring list with checksums, folders and optional verified ZIP extraction. To send a file directly to a nearby computer, choose **… → [Rill LAN](docs/GUIDE.md#play-repeat-or-share)** and share a private, 30-minute invitation.
+Open **… → [Download recipes](docs/GUIDE.md#play-repeat-or-share)** to save a recurring list with checksums, folders and optional verified ZIP extraction. To send a file directly to a nearby computer, choose **… → [Rill LAN](docs/GUIDE.md#play-repeat-or-share)** and share a private, 30-minute invitation.
 
 ## Videos and playlists
 

@@ -70,7 +70,8 @@ def exercise(page, online, installed_labs=False):
     expect(loc("#release-history .release-notes").first).to_be_visible()
     expect(loc("#release-history summary").filter(has_text="Preview")).to_have_count(0)
     # A new release moves the older entries down without changing their notes.
-    for version, text in [("0.7.2", "Base64-encoded magnet links"), ("0.7.0", "Linux and macOS"),
+    for version, text in [("0.7.3", "Adaptive"),
+                          ("0.7.2", "Base64-encoded magnet links"), ("0.7.0", "Linux and macOS"),
                           ("0.6.3", "Internet Archive torrents"), ("0.6.2", "Adaptive connections"),
                           ("0.6.1", "Check for updates")]:
         release = loc("#release-history details").filter(has=loc("summary").filter(has_text=version)).last

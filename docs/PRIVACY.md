@@ -1,6 +1,6 @@
 # How Rill handles your data
 
-**Rill browser extension 0.7.2 for Windows, Linux and macOS**
+**Rill browser extension 0.7.3 for Windows, Linux and macOS**
 
 The extension connects your browser to Rill on this computer through native messaging. This policy covers the Chrome Web Store edition and the unpacked extension bundled with Rill for Windows, Linux and macOS. Rill has no cloud account, advertising or analytics service. Rill does not sell your information.
 

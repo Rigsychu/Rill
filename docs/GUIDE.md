@@ -136,7 +136,7 @@ When one range slows down and no speed cap is active, a free connection can take
 
 ## How Rill compares
 
-Choosing a download manager often comes down to what happens when a transfer slows down or a file needs repair. These examples compare documented features with workflows you can try in Rill 0.7.2. They aren't speed rankings or claims of exclusivity.
+Choosing a download manager often comes down to what happens when a transfer slows down or a file needs repair. These examples compare documented features with workflows you can try in Rill 0.7.3. They aren't speed rankings or claims of exclusivity.
 
 | Familiar feature | What you can do in Rill |
 | --- | --- |
@@ -148,17 +148,17 @@ Choosing a download manager often comes down to what happens when a transfer slo
 
 Open **… → Rill Labs** to change the optional experiments. Compare the result on your own transfers with **right-click → Download Doctor**. A server can impose a fixed speed limit regardless of connection count.
 
-**In the unreleased preview**, try **Transfer tuning**. These three choices control Smart ranges, Predictive splitting, Disk-aware buffering and the Shadow scheduler.
+Under **Transfer tuning**, choose a preset and click **Save**. Updating keeps your existing settings. These three choices control Smart ranges, Predictive splitting, Disk-aware buffering and the Shadow scheduler.
 
 - **Standard** uses Rill’s regular transfer engine with those four options off. This is the default in normal builds.
-- **Adaptive** enables the four together. This is the default in the separate Rill Labs preview.
+- **Adaptive** enables the four together. Try this if you want Rill to adjust connections, request sizes and disk writes automatically.
 - **Custom** lets you choose them individually. If you select all four or clear them all, Rill shows the matching preset next time.
 
 Changing presets leaves Gaming mode, site memory, racing, network routes and manual limits alone. Use **Site memory and racing** and **Use two networks** for the other experiments.
 
 | Control | What changes |
 | --- | --- |
-| Smart ranges (preview) | Rill can request larger chunks when a site responds slowly, open more connections sooner when a brief transfer could benefit, and start on the original link while checking mirrors. Selecting two network addresses disables this feature. |
+| Smart ranges | Rill can request larger chunks when a site responds slowly, open more connections sooner when a brief transfer could benefit, and start on the original link while checking mirrors. Selecting two network addresses disables this feature. |
 | Adaptive memory | Rill learns connection counts from previous transfers. It stores up to 128 hashed origins, timestamps and connection counts in `connection-memory.json`. Entries are used for up to seven days. Turning memory off clears the cache. |
 | Predictive splitting | A free worker can take part of a slow range to shorten a long tail. |
 | Endgame racing | A second verified mirror can race a small remaining range. Both requests may use data. |
@@ -174,8 +174,8 @@ The last route, gaming cap and HTTP delay in Download Doctor describe app-wide a
 
 Right-click an unfinished download and choose **Download Doctor**.
 
-- **How much could I resume?** In the preview, **Last resume point** shows the bytes recorded in the last successfully saved range map. It can trail the live counter. Restarting still requires the same file and a server that supports resume. After all data arrives, **Finishing** includes the time Rill spends saving it to disk.
-- **Why does the sidebar show a range?** When recent speeds fluctuate, the preview shows the time left at faster and slower recent speeds. The table keeps one estimate. Hover over that estimate or open Details to see the range. It clears after a stall or pause.
+- **How much could I resume?** **Last resume point** shows the bytes recorded in the last successfully saved range map. It can trail the live counter. Restarting still requires the same file and a server that supports resume. After all data arrives, **Finishing** includes the time Rill spends saving it to disk.
+- **Why does the sidebar show a range?** When recent speeds fluctuate, Rill shows the time left at faster and slower recent speeds. The table keeps one estimate. Hover over that estimate or open Details to see the range. It clears after a stall or pause.
 - **Did the mirror help?** Watch **Saved during mirror checks** for the amount received from the original link before Rill finished checking other sources. This number measures the original link’s head start. Rill checks the other file’s size, version and sample bytes before asking it for download data.
 - **Can it finish on time?** With 3.6 GB left and one hour to go, you need an average of 1 MB/s. Check **Average needed** against your current speed and file limit. If your limit is 500 KB/s, move the deadline or raise the limit. Rill won't override it.
 - **Would more connections help?** Enable **Shadow scheduler** before a large, uncapped direct download. Rill needs enough ranges and time to compare two connection counts. **Shadow estimate** uses those measurements without downloading a second copy. A short transfer may finish before a comparison is possible.
@@ -186,7 +186,7 @@ Right-click an unfinished download and choose **Download Doctor**.
 1. Obtain a trusted block map from the publisher, or use **… → Fusion & file repair → Create a block map** on a known-good copy. Rill writes a `.rillmap` next to the selected file. A map of an already damaged file would describe the damaged bytes.
 2. Enter a direct link for the desired version and choose its map. Optionally select the old or damaged file for local reuse. Rill can recognize matching blocks at block boundaries even when reordered. The original stays intact.
 3. Optionally add mirrors and a known SHA-256, or select matching public single-file v1 torrent metadata. Peers and trackers can see your IP. Fusion disables uploads and uses HTTP alone when capped.
-4. Start the transfer. Rill verifies blocks and checks the final SHA-256 before publishing the new file. Download details show local and peer contributions. In the preview, repeated blocks of the same length and SHA-256 can share one verified copy. If part of a file is damaged, another intact occurrence can repair it locally.
+4. Start the transfer. Rill verifies blocks and checks the final SHA-256 before publishing the new file. Download details show local and peer contributions. Repeated blocks of the same length and SHA-256 can share one verified copy. If part of a file is damaged, another intact occurrence can repair it locally.
 
 ### Play, repeat or share
 
@@ -230,7 +230,7 @@ The [transfer trials guide](TRANSFER-TRIALS.md) covers the preview build, paired
 
 Paste a single direct `.zip` link in **New download**. Choose **Download** for the whole archive or **Choose files** to inspect a ZIP or ZIP64 archive. Select up to 500 files per batch. In long lists, filter by name and use **All matches** to select the results. **Use whole ZIP** returns to the original download.
 
-In the preview, Rill can fetch the local header and data for a small selected file in one request. If the site rejects the larger request, Rill can retry the two parts separately. The same length and CRC checks still apply.
+Rill can fetch the local header and data for a small selected file in one request. If the site rejects the larger request, Rill can retry the two parts separately. The same length and CRC checks still apply.
 
 Each selected file gets its own queue entry. Rill fetches the required ranges, checks the extracted size and CRC-32, and saves the file without its internal folders. Duplicate names get numbered suffixes. Allow space for both compressed and extracted data.
 

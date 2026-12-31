@@ -1,8 +1,8 @@
 # Rill releases
 
-## Unreleased
+## [0.7.3](docs/GUIDE.md#rill-labs)
 
-- Choose Standard, Adaptive or Custom in Rill Labs. Adaptive can start on the original link while Rill checks mirrors, use larger requests on slow sites and adjust the number of connections sooner.
+- Choose Standard, Adaptive or Custom under **… → Rill Labs**. Updating keeps your current settings. Adaptive can start on the original link while Rill checks mirrors, use larger requests on slow sites and adjust the number of connections sooner.
 - Download Doctor shows the last saved resume point and progress during mirror checks. When speeds vary, the sidebar and Details show a range for the time left.
 - Gaming mode can gradually recover after one server settles at a higher delay. Rill keeps backing off if delays rise across multiple sites.
 - Fusion can fetch one copy of a repeated block and fill the other positions locally. Selective ZIP downloads need fewer requests for small files.

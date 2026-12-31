@@ -33,14 +33,16 @@ window.RillUpdates = function RillUpdates(options) {
   async function history(container) {
     const source = await rpc("changelog");
     if (!container.isConnected) return;
+    const labs = window.rillPreview || window.rillInstalledLabs;
+    const development = labs && /^## Unreleased\s*$/m.test(source);
     for (const section of source.split(/^## /m).slice(1)) {
       const [title, ...body] = section.split("\n");
       const number = title.match(/^\[?(\d+\.\d+\.\d+)/)?.[1];
-      const preview = (window.rillPreview || window.rillInstalledLabs) && title.trim() === "Unreleased";
+      const preview = labs && (development ? title.trim() === "Unreleased" : number === state().version);
       if (!number && !preview) continue;
       const group = append(container, "details", "");
       group.open = container.childElementCount === 1;
-      const installed = !window.rillPreview && !window.rillInstalledLabs && number === state().version;
+      const installed = !labs && number === state().version;
       const previewTitle = window.rillInstalledLabs ? "Rill " + buildLabel() + " · Installed" : "Rill Labs · Preview";
       append(group, "summary", preview ? previewTitle : "Rill " + number + (installed ? " · Installed" : ""));
       const entry = append(group, "div", "");
