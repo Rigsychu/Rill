@@ -215,6 +215,8 @@ header {flex:none;background:
 .item.chosen {background:var(--tint)}
 .item.chosen::before {content:"";position:absolute;inset:0 auto 0 0;width:2px;background:var(--flow-b)}
 .file {display:flex;align-items:center;min-width:0;gap:12px}
+.file[draggable="true"],.inspect-title[draggable="true"] {cursor:grab}
+.file[draggable="true"]:active,.inspect-title[draggable="true"]:active {cursor:grabbing}
 .file .file-desc {min-width:0;flex:1}
 .file-name,.host,.ellipsis,.phase {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;min-width:0;display:block}
 .file-name {font-weight:600;color:var(--text);font-size:14px;line-height:1.35;letter-spacing:-.012em}

@@ -266,6 +266,23 @@ fn receipt(job: &Job, id: Uuid) -> bool {
     job.id == id || job.renewal.as_ref().and_then(|r| r.delivery) == Some(id)
 }
 
+fn queue_save_warning(error: &anyhow::Error) -> String {
+    // The outer context names the failing file. Use the underlying OS error
+    // to distinguish a permissions problem from a temporary file lock.
+    #[cfg(windows)]
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        let reason = match io.raw_os_error() {
+            Some(5) => Some("Windows denied access. Check the folder’s write permissions."),
+            Some(32 | 33) => Some("Another program has the queue file locked."),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            return format!("Queue not saved. {reason} Rill will retry. {error}");
+        }
+    }
+    format!("Could not save your queue. {error}")
+}
+
 fn update_meter(job: &mut Job, meter: &mut Speed, now: Instant) {
     if job.status == Status::Downloading {
         // Torrent progress advances in verified pieces, sometimes several
@@ -443,7 +460,7 @@ impl Manager {
             }
             Err(e) => {
                 self.dirty = true;
-                self.warning = Some(format!("Could not save your queue. {e}"));
+                self.warning = Some(queue_save_warning(&e));
                 Err(e)
             }
         }
@@ -1483,6 +1500,22 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn save_warning_distinguishes_windows_access_denial_from_sharing_errors() {
+        let warning = |code| {
+            let cause = std::io::Error::from_raw_os_error(code);
+            let error = anyhow::Error::new(cause).context("Cannot replace queue.json.bak");
+            queue_save_warning(&error)
+        };
+        assert!(warning(5).contains("Windows denied access"));
+        assert!(warning(5).contains("queue.json.bak"));
+        for code in [32, 33] {
+            assert!(warning(code).contains("locked"));
+        }
+        assert!(warning(112).contains("Cannot replace queue.json.bak"));
+    }
 
     #[test]
     fn reconnects_ignore_restored_bytes_and_restart_the_forecast() -> Result<()> {

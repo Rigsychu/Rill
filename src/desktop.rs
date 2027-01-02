@@ -40,6 +40,8 @@ mod dialogs;
 mod mini;
 #[cfg(debug_assertions)]
 mod smoke;
+#[cfg(windows)]
+mod video_drag;
 #[cfg(debug_assertions)]
 pub(crate) use smoke::check_test_dir;
 
@@ -412,6 +414,8 @@ enum Ui {
     Prepared(u64, Result<Box<rill::update::Staged>>),
     Installed(u64, Result<Value>),
     Completion(Completion),
+    #[cfg(windows)]
+    DragVideo(u64, Result<PathBuf>),
     Reply(u64, Result<Value>),
     New(Option<inbox::Open>),
     Torrent(Result<Value>),
@@ -891,6 +895,8 @@ pub fn run(
     let mut checking_close = false;
     let mut preparing: Option<CancellationToken> = None;
     let mut applying = false;
+    #[cfg(windows)]
+    let mut drag_pending = false;
     if !hidden && !start_in_tray {
         window.set_visible(true);
     }
@@ -1143,6 +1149,19 @@ pub fn run(
                         }
                         send(view, "maximized", json!(window.is_maximized()));
                     }
+                    #[cfg(windows)]
+                    Some("drag_video") => {
+                        if drag_pending || applying || !video_drag::held(window.hwnd()) {
+                            return report(view, Ok(Value::Null), id);
+                        }
+                        drag_pending = true;
+                        let app = service.clone();
+                        let cb = proxy.clone();
+                        runtime.spawn(async move {
+                            let result = video_drag::prepare(app, request["job"].take()).await;
+                            let _ = cb.send_event(Ui::DragVideo(id, result));
+                        });
+                    }
                     Some("window") => match request["action"].as_str() {
                         Some("theme") => new_theme = preview_colors(&request),
                         Some("close") => close = true,
@@ -1177,6 +1196,19 @@ pub fn run(
                         });
                     }
                 }
+            }
+            #[cfg(windows)]
+            Event::UserEvent(Ui::DragVideo(id, result)) => {
+                // OLE owns the mouse until a drop or cancellation. Run on the
+                // window thread, outside the WebView IPC callback.
+                let result = result.and_then(|path| {
+                    if !quitting && !applying && view.is_some() {
+                        video_drag::start(window.hwnd(), &path)?;
+                    }
+                    Ok(Value::Null)
+                });
+                drag_pending = false;
+                report(view, result, id);
             }
             Event::UserEvent(Ui::Reply(id, result)) => report(view, result, id),
             Event::UserEvent(Ui::UpdateProgress(done, total)) if !quitting => {

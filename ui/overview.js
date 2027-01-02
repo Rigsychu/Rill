@@ -121,7 +121,8 @@ window.RillOverview = function RillOverview(options) {
       }
     };
     text($("series-name"), job.name);
-    field("name", job.name);
+    // The title on the whole icon/name area also explains file dragging.
+    text($("inspect-name"), job.name);
     field("progress", done ? "100%" : job.total ? fmt.percent(job.done, job.total) : fmt.bytes(job.done));
     field("state", job.status === "downloading" && job.speed ? fmt.speed(job.speed) : fmt.phase(job, labels));
     const note = job.error || job.note || (job.retry_at ? "Retry at " + fmt.date(job.retry_at)

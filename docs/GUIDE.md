@@ -285,6 +285,8 @@ Trimming downloads the full source first, then re-encodes the selected interval 
 
 ### Other formats and playback
 
+On Windows, drag a finished video's icon or name from the download list or the left sidebar into a Discord chat or another app that accepts files. Rill offers a copy of that one file and leaves the original in its folder. Press **Esc** to cancel. In Discord, review the attachment before sending it.
+
 Choose **Animated GIF** for a looping image. Clips up to 15 seconds use up to 720 pixels on the longest edge at 15 fps. Longer clips up to 45 seconds use 540 pixels at 12 fps. Clips up to two minutes use 420 pixels at 10 fps. Rill keeps smaller frames at their original size. **Audio only** produces M4A when audio exists.
 
 Use **Play in Rill** on a finished MP4, WebM or supported audio file to play and seek locally. Playback depends on the codecs available to WebView2 on Windows, WebKitGTK on Linux or WebKit on macOS. Right-click a completed item and choose **Open file**. Review the app in the confirmation. For media registered to MPC-HC where Windows resolves to its packaged player, Rill offers MPC-HC directly. To pick another app use **Open with…**. If a launch takes unusually long, check for a pending Windows prompt before trying again.
@@ -306,6 +308,8 @@ Rill stores settings, queue records and their backup in your user profile. Work 
 On Unix the per-profile `queue.key` file is readable and writable only by its owner. Keep it with the queue when backing up the profile. Losing it prevents recovery of encrypted records. Anyone who can read the key and queue together can read those records. Rill marks downloads with Windows’ internet zone or macOS quarantine where supported. On Linux it removes executable permissions on saved files.
 
 Rill retries brief file locks. It shows a warning if it recovers the queue from the previous snapshot, repairs settings, or skips invalid rows. Older unencrypted queues are upgraded with pending transfers paused. If both queue copies are unreadable, Rill offers to keep the originals in a recovery subfolder and open a fresh queue. Choose **No** to exit without changes.
+
+**Recovered Windows queues.** If your data folder contains `active-profile.txt`, the desktop app and browser bridge use the subfolder named there. Back up that subfolder and the selector together. The subfolder must be directly inside the data folder and contain `queue.json` or `queue.json.bak`. Rill stops if the selected queue is missing so you can restore it before making changes. An explicit `RILL_DATA_DIR` overrides the selector for that process.
 
 The bridge accepts only the bundled extension ID and, in paired builds, the publisher’s verified Store ID. Rill starts no web server. The separate `rill://` handler is optional and opens a confirmation dialog. To disconnect, switch off both integrations in Rill and remove the extension from Chrome. To remove the app, exit Rill, then remove the application folder and its shortcuts. For a Debian installation use `sudo apt remove rill`. On macOS remove the app from Applications. Leave the data folder intact if you want to keep your queue.
 
