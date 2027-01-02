@@ -285,7 +285,7 @@ Trimming downloads the full source first, then re-encodes the selected interval 
 
 ### Other formats and playback
 
-On Windows, drag a finished video's icon or name from the download list or the left sidebar into a Discord chat or another app that accepts files. Rill offers a copy of that one file and leaves the original in its folder. Press **Esc** to cancel. In Discord, review the attachment before sending it.
+On Windows, drag a completed video, animated GIF or image by its **icon or filename** from the download list or left sidebar into a Discord chat or another app that accepts files. Rill offers one file at a time in its original format, including GIF, PNG, JPEG and WebP. It leaves the saved file in its folder. Press **Esc** to cancel a drag. In Discord, review the attachment before sending it.
 
 Choose **Animated GIF** for a looping image. Clips up to 15 seconds use up to 720 pixels on the longest edge at 15 fps. Longer clips up to 45 seconds use 540 pixels at 12 fps. Clips up to two minutes use 420 pixels at 10 fps. Rill keeps smaller frames at their original size. **Audio only** produces M4A when audio exists.
 

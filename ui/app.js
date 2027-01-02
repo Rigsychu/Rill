@@ -34,12 +34,13 @@
   const resumable = (j) => ["paused", "pausing", "failed", "scheduled"].includes(j.status);
   const playable = (j) =>
     j.status === "completed" && !j.torrent?.multi && /\.(mp4|m4v|webm|m4a|mp3|wav|ogg|opus)$/i.test(j.name);
-  const canDragVideo = (j) =>
-    windows && j?.status === "completed" && j.category === "video" && !j.torrent?.multi;
-  function videoSource(element, job, suffix = "") {
-    const enabled = canDragVideo(job);
+  const canDragMedia = (j) =>
+    windows && j?.status === "completed" && !j.torrent?.multi &&
+    (j.category === "video" || j.category === "images");
+  function mediaDragSource(element, job, suffix = "") {
+    const enabled = canDragMedia(job);
     if (element.draggable !== enabled) element.draggable = enabled;
-    const title = job.name + (enabled ? " · Drag to attach this video to another app" : "") + suffix;
+    const title = job.name + (enabled ? " · Drag to attach this file to another app" : "") + suffix;
     if (element.title !== title) element.title = title;
   }
   const instantPlayable = (j) => j.status === "downloading" && j.resumable && j.total > 0 &&
@@ -624,7 +625,7 @@
       q(".host"),
       source(j) + (j.torrent && active(j) && j.connections ? " · " + plural(j.connections, "peer") : ""),
     );
-    videoSource(q(".file"), j, " · Double-click for full details");
+    mediaDragSource(q(".file"), j, " · Double-click for full details");
     text(q(".amount"), fmt.bytes(j.total));
     text(q(".rate"), j.status === "downloading" ? fmt.speed(j.speed) : "—");
     q(".rate").title = j.speed_limit && canLimit(j) ? "File limit · " + fmt.speed(j.speed_limit) : "";
@@ -858,7 +859,7 @@
     const priority = j && !["completed", "pausing", "verifying"].includes(j.status)
       && counts.active + counts.queued + counts.scheduled > (pausable(j) ? 1 : 0);
     overview.inspect(j, data, priority);
-    if (j) videoSource($("inspect-icon").parentElement, j);
+    if (j) mediaDragSource($("inspect-icon").parentElement, j);
     text($("free"), data.free == null ? "Space unknown" : fmt.bytes(data.free) + " free");
   }
   function empty(title) {
@@ -2878,7 +2879,7 @@
   document.addEventListener("contextmenu", (e) => {
     if (!editable(e.target)) e.preventDefault();
   });
-  let draggingVideo = false;
+  let draggingMedia = false;
   document.addEventListener("dragstart", (e) => {
     const source = e.target.closest('.file[draggable="true"], .inspect-title[draggable="true"]');
     if (!source) return;
@@ -2886,20 +2887,20 @@
     // Never put a download URL or local path in the WebView's DataTransfer.
     e.preventDefault();
     const job = one(source.closest(".item, #inspector")?.dataset.id);
-    if (!e.isTrusted || draggingVideo || dialog.open || e.ctrlKey || e.metaKey || e.shiftKey ||
-        e.altKey || !canDragVideo(job)) return;
-    draggingVideo = true;
+    if (!e.isTrusted || draggingMedia || dialog.open || e.ctrlKey || e.metaKey || e.shiftKey ||
+        e.altKey || !canDragMedia(job)) return;
+    draggingMedia = true;
     run(async () => {
       try {
-        await rpc("drag_video", { job: job.id });
+        await rpc("drag_media", { job: job.id });
       } finally {
-        draggingVideo = false;
+        draggingMedia = false;
       }
     });
   });
   document.addEventListener("dragover", (e) => {
     e.preventDefault();
-    if (draggingVideo || e.dataTransfer.types.includes("Files")) return;
+    if (draggingMedia || e.dataTransfer.types.includes("Files")) return;
     if (!dialog.open && e.dataTransfer.types.some((t) => t === "text/plain" || t === "text/uri-list")) {
       e.dataTransfer.dropEffect = "copy";
       visible("drop", true);
@@ -2911,7 +2912,7 @@
   document.addEventListener("drop", (e) => {
     e.preventDefault();
     visible("drop", false);
-    if (draggingVideo || e.dataTransfer.types.includes("Files")) return;
+    if (draggingMedia || e.dataTransfer.types.includes("Files")) return;
     const raw = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain");
     if (raw.trim()) window.rill.prefill(raw.trim());
   });

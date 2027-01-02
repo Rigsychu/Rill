@@ -129,9 +129,9 @@ Open **… → [Download recipes](docs/GUIDE.md#play-repeat-or-share)** to save 
 
 ## Videos and playlists
 
-> **Drag a video into Discord** · Windows
+> **Drag videos, GIFs and images into Discord** · Windows
 >
-> Drag a finished video's **icon or filename** from the download list or left sidebar into a Discord chat, then review the attachment before sending. Other apps that accept file drops work too. The original stays in its folder. Press **Esc** to cancel a drag.
+> Once a download finishes, drag its **icon or filename** from the list or left sidebar into a Discord chat. Review the attachment before sending. Rill hands over the original file, so animated GIFs keep their animation and your saved copy stays in place. You can also drop it into other apps that accept files. Press **Esc** to cancel a drag.
 >
 > This feature is available in [Windows builds from `main`](#build-from-source). The 0.7.3 installer predates it.
 
